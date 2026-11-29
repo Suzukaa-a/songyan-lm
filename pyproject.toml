@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "songyan-lm"
+version = "0.1.0"
+description = "Dual-mode on-device neural language model for Songyan IME (Reranking + Next-Word/Phrase/Punctuation Prediction + Completion)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "torch>=2.3",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+train = [
+    "datasets>=2.20",
+    "tokenizers>=0.19",
+    "tqdm>=4.66",
+    "pypinyin>=0.51",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

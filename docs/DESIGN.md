@@ -1,0 +1,45 @@
+# SongyanLM Architecture & Rime Integration Design
+
+> Note: Recommended repository/folder name is `songyan-lm` (replacing `songyan-gram`, since this is a dual-mode neural causal language model rather than an n-gram table).
+
+## 1. Design Philosophy: One Compact Causal LM, Five IME Capabilities
+
+Instead of training separate models for reranking, next-word prediction, and punctuation, SongyanLM uses a **single 8.13M-parameter GQA Causal Transformer** (~8.3 MB INT8 `.sylm` mmap file, ~256 KB KV-cache) with **two inference modes sharing the exact same backbone and prefix KV-cache**:
+
+| Mode | Trigger | Computation | Target Latency | Unlocked Features |
+| --- | --- | --- | --- | --- |
+| **Mode 1: Rerank** | During typing (only when keystroke queue is drained — *Coalescing*) | Backbone + **candidate-only dot product** (skips full 8192-vocab softmax via Self-Normalization) + Candidate Prefix-Trie KV sharing | 2–5 ms (single-thread ARM64) | Context disambiguation (CN), CN-EN code-switching, Nine-key (T9) ambiguity resolution, Typo-sentinel trigger |
+| **Mode 2: Predict & Complete** | Post-commit / pause | Reuses already-warm context KV-cache + 1–3 steps of **tied INT8 LM head** (8192×256) with narrow beam search | 1–4 ms (single-thread ARM64) | Next-word & next-phrase prediction (replaces/augments `librime-predict`), smart punctuation (`？`/`！`/`，`/`。`), mid-word / English prefix completion |
+
+## 2. Model Specification (`SongyanLM-v1`)
+
+- **Parameters**: 8,131,840 (~8.13M)
+- **Architecture**: Pre-norm RMSNorm, RoPE ($\theta = 10000$), SwiGLU (`d_ff = 768`), Grouped-Query Attention (`n_layers = 8`, `d_model = 256`, `n_heads = 8`, `n_kv_heads = 2`, `head_dim = 32`), `max_seq_len = 128`, **Tied Input/Output Embeddings**.
+- **KV-Cache Budget**: `8 layers × 128 pos × 2 kv_heads × 32 dim × 4B × 2 (K,V) = 512 KB` (FP32) or `256 KB` (FP16) — easily fits inside iOS `KeyboardExtension` jetsam limits.
+- **Tokenizer (`V = 8192`, Hybrid IME Tokenizer)**:
+  - `0..3`: `<pad>`, `<bos>`, `<eos>`, `<unk>`
+  - `4..259`: 256 raw UTF-8 bytes (0% OOV for emoji, rare CJK, Japanese kana, symbols, URLs, identifiers)
+  - `260..~2460`: Seeded + corpus-learned case-sensitive ASCII/English/tech subwords (`token`, `refresh`, `API`, `PR`, `iOS`, `Android`, `k8s`, `OOM`, `JSON`, etc.)
+  - `~2460..8191`: Top ~5,700 single CJK characters (Simplified + Traditional) + punctuation
+  - **Why CJK char-level + English subwords?** Guarantees maximal KV-cache prefix sharing across Chinese IME candidates (`内存泄漏` / `内存溢出` share `内` → `存`) while representing English tech terms in 1–2 tokens for fast code-switching.
+- **Dual-Mode Training Loss**:
+  $$\mathcal{L} = \mathcal{L}_{\text{CE}} + \lambda_{\text{SN}} \cdot \mathbb{E}\left[(\log \sum_v e^{z_v})^2\right], \quad \lambda_{\text{SN}} = 0.05$$
+  - $\mathcal{L}_{\text{CE}}$ trains calibrated full-vocabulary next-token probabilities for **Predict / Complete / Punctuation**.
+  - $\mathcal{L}_{\text{SN}}$ drives $\log Z \approx 0$ so raw dot products $h^\top e_y \approx \log P(y \mid x_{<t})$ for **Rerank** without running full-vocab softmax.
+
+## 3. Binary Format (`.sylm` v1)
+
+- 128-byte little-endian header (`SYLM`, version, config, offsets)
+- Embedded UTF-8 tokenizer table (no external tokenizer file needed)
+- 64-byte aligned per-row symmetric INT8 quantized weight matrices (`int8[rows, cols]` + `fp32[rows]` scales) + FP32 RMSNorm vectors
+- Read-only `mmap` (`MAP_PRIVATE`, `PROT_READ`): OS can reclaim clean weight pages under memory pressure; zero weight copying at load time (~0.7 ms cold open).
+
+## 4. Integration into `songyan-ios` & `songyan-android`
+
+1. **Single C++ Static Library**: `runtime/src/sylm_engine.cc` has zero third-party dependencies (compiles to ~74 KB with `-O3 -fvisibility=hidden`), linked into `RimeKit.xcframework` (iOS) and `libsongyan_rime.so` (Android) via the existing `native/` sync pipeline.
+2. **Engine-Side Only (Never Frontend Reranking)**:
+   - One `sylm_model_t` + `sylm_session_t` owned by the process-wide `librime` serial thread (`EngineOpQueue` on iOS, single-threaded dispatcher on Android).
+   - **Coalescing**: An atomic `pending_key_count` in the bridge lets the Rime `Filter` skip neural reranking while the user is mid-burst, running only on the final settled keystroke (zero candidate jumping, zero keystroke lag).
+   - **Span Grouping**: Rerank only within candidates covering the same input span (`cand->end()`), preserving original `Candidate` objects so `UserDictionary` learning & `.userdb.txt` backup stay intact.
+   - **Post-Commit Prediction**: Feeds the existing `RimeEngineBackend` prediction channel (already wired for tap-to-commit, auto-dismiss on next key, Escape cancel, and password-field bypass).
+   - **Privacy & Fail-Closed**: Bypass completely on password fields and `IME_FLAG_NO_PERSONALIZED_LEARNING`; call `sylm_session_trim_memory` on `onTrimMemory` / iOS memory warning and seamlessly fall back to native Rime / `octagram`.

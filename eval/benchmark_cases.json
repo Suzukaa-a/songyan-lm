@@ -1,0 +1,252 @@
+{
+  "version": 1,
+  "description": "Multi-dimensional offline IME evaluation benchmark for SongyanLM",
+  "rerank_cn": [
+    {
+      "context": "服务器跑了一晚上突然崩溃了，排查发现是",
+      "target": "内存泄漏",
+      "candidates": ["内存写漏", "内存泄漏", "内村泄漏", "内存鞋楼"]
+    },
+    {
+      "context": "明天上午九点记得去医院",
+      "target": "挂号",
+      "candidates": ["刮胡", "挂号", "寡妇", "瓜豪"]
+    },
+    {
+      "context": "这个季度的财报数据已经",
+      "target": "公布",
+      "candidates": ["工部", "公布", "弓步", "公仆"]
+    },
+    {
+      "context": "晚上加班太晚了，回家路上点了一份",
+      "target": "宵夜",
+      "candidates": ["消业", "宵夜", "小叶", "效验"]
+    },
+    {
+      "context": "请先输入验证码再点击",
+      "target": "登录",
+      "candidates": ["灯笼", "登录", "等路", "登楼"]
+    },
+    {
+      "context": "今天气温骤降，出门记得多穿一件",
+      "target": "外套",
+      "candidates": ["外逃", "外套", "歪头", "外头"]
+    },
+    {
+      "context": "这篇论文的实验部分非常有",
+      "target": "说服力",
+      "candidates": ["税负利", "说服力", "水福利", "说副理"]
+    },
+    {
+      "context": "地铁早高峰实在太挤了，差点没",
+      "target": "赶上",
+      "candidates": ["感伤", "赶上", "干啥", "敢想"]
+    },
+    {
+      "context": "医生建议最近少喝咖啡，注意",
+      "target": "休息",
+      "candidates": ["修习", "休息", "秀戏", "羞涩"]
+    },
+    {
+      "context": "我们在会议室讨论了两个小时，终于定下了最终",
+      "target": "方案",
+      "candidates": ["房案", "方案", "放安", "防癌"]
+    },
+    {
+      "context": "手机电量只剩百分之五了，赶紧找个",
+      "target": "充电器",
+      "candidates": ["重电器", "充电器", "冲点气", "充点钱"]
+    },
+    {
+      "context": "周末打算和朋友一起去郊外",
+      "target": "露营",
+      "candidates": ["录影", "露营", "路引", "炉银"]
+    },
+    {
+      "context": "这段代码逻辑太复杂了，建议抽出来",
+      "target": "重构",
+      "candidates": ["重购", "重构", "虫狗", "充够"]
+    },
+    {
+      "context": "快递显示已经送到楼下驿站，下班顺路去",
+      "target": "取件",
+      "candidates": ["曲涧", "取件", "去见", "驱健"]
+    },
+    {
+      "context": "这家川菜馆的水煮鱼味道特别",
+      "target": "正宗",
+      "candidates": ["政宗", "正宗", "争总", "证总"]
+    },
+    {
+      "context": "新版本发布前一定要把所有单元测试都",
+      "target": "跑通",
+      "candidates": ["炮筒", "跑通", "抛铜", "泡桐"]
+    }
+  ],
+  "rerank_csw": [
+    {
+      "context": "刚才调用接口报 401 了，应该是这个 ",
+      "target": "token",
+      "candidates": ["头肯", "偷啃", "token", "投肯"]
+    },
+    {
+      "context": "这个 token 已经过期了，帮我 ",
+      "target": "refresh",
+      "candidates": ["热敷", "refresh", "惹祸", "re"]
+    },
+    {
+      "context": "代码我刚推到分支上了，有空帮我看下这个 ",
+      "target": "PR",
+      "candidates": ["皮尔", "便宜", "PR", "怕人"]
+    },
+    {
+      "context": "线上的容器又重启了，快看看 ",
+      "target": "k8s",
+      "candidates": ["卡巴斯", "k8s", "看吧", "开吧"]
+    },
+    {
+      "context": "这个页面在深色模式下有点问题，",
+      "target": "UI",
+      "candidates": ["有爱", "UI", "优衣", "油印"]
+    },
+    {
+      "context": "本地编译没问题，但是 ",
+      "target": "CI",
+      "candidates": ["词", "次", "CI", "磁"]
+    },
+    {
+      "context": "输入法在 ",
+      "target": "iOS",
+      "candidates": ["爱哦死", "iOS", "艾欧斯", "ios"]
+    },
+    {
+      "context": "把报错的堆栈发我，我本地 ",
+      "target": "debug",
+      "candidates": ["的八哥", "debug", "得把个", "地堡"]
+    },
+    {
+      "context": "模型推理速度慢，先看下是不是 ",
+      "target": "GPU",
+      "candidates": ["给朋友", "GPU", "狗屁", "股票"]
+    },
+    {
+      "context": "我刚提了一个新的 ",
+      "target": "issue",
+      "candidates": ["一修", "issue", "艺术", "医术"]
+    },
+    {
+      "context": "这个接口返回的是标准 ",
+      "target": "JSON",
+      "candidates": ["杰森", "JSON", "机身", "精神"]
+    },
+    {
+      "context": "内存占用太高，键盘扩展直接 ",
+      "target": "OOM",
+      "candidates": ["哦哦吗", "OOM", "欧美", "偶遇"]
+    }
+  ],
+  "rerank_t9": [
+    {
+      "context": "鉴权失败了，检查一下请求头里的 ",
+      "target": "token",
+      "candidates": ["统考", "同款", "token", "痛苦"]
+    },
+    {
+      "context": "现在已经凌晨四点了，你还不去",
+      "target": "睡觉",
+      "candidates": ["数据", "睡觉", "税局", "书籍"]
+    },
+    {
+      "context": "这件事我也是刚刚才",
+      "target": "知道",
+      "candidates": ["指导", "知道", "制度", "值得"]
+    },
+    {
+      "context": "大家先把手头上的",
+      "target": "事情",
+      "candidates": ["时间", "世界", "事情", "市场"]
+    },
+    {
+      "context": "不好意思，最近实在太忙，没来得及",
+      "target": "回复",
+      "candidates": ["恢复", "回复", "胡说", "花费"]
+    },
+    {
+      "context": "这个功能下周就能上线，到时候再",
+      "target": "通知",
+      "candidates": ["同志", "通知", "投资", "统治"]
+    },
+    {
+      "context": "外面下暴雨了，记得带把",
+      "target": "雨伞",
+      "candidates": ["预算", "雨伞", "运算", "玉石"]
+    },
+    {
+      "context": "手机信号不太好，我先挂了回头再",
+      "target": "联系",
+      "candidates": ["练习", "联系", "联想", "连线"]
+    },
+    {
+      "context": "先把这个需求拆解一下，评估下开发",
+      "target": "周期",
+      "candidates": ["足球", "周期", "早期", "中秋"]
+    },
+    {
+      "context": "如果遇到问题可以随时在群里",
+      "target": "沟通",
+      "candidates": ["共同", "沟通", "高铁", "高通"]
+    }
+  ],
+  "next_word": [
+    {
+      "context": "今天天气",
+      "acceptable": ["不错", "真好", "很", "太", "怎么样", "有点", "晴", "热", "冷", "还行"]
+    },
+    {
+      "context": "不好意思，",
+      "acceptable": ["我", "刚才", "最近", "让你", "今天", "打扰", "久等", "晚了", "刚刚", "请问"]
+    },
+    {
+      "context": "服务器内存",
+      "acceptable": ["泄漏", "占用", "不足", "溢出", "满了", "太高", "使用", "告警", "不够", "飙升"]
+    },
+    {
+      "context": "这个方案我觉得",
+      "acceptable": ["可以", "不错", "很", "没问题", "挺好", "不太", "还是", "需要", "可行", "行"]
+    },
+    {
+      "context": "晚上一起吃",
+      "acceptable": ["饭", "火锅", "烧烤", "什么", "个饭", "顿饭", "点", "吧", "吗"]
+    },
+    {
+      "context": "请问一下这个",
+      "acceptable": ["问题", "怎么", "功能", "接口", "东西", "价格", "是", "能", "文件", "项目"]
+    },
+    {
+      "context": "收到，我马上",
+      "acceptable": ["处理", "看", "去", "改", "发", "检查", "安排", "回", "过去", "跟进"]
+    },
+    {
+      "context": "这个 token 已经",
+      "acceptable": ["过期", "失效", "用完", "被", "刷新", "更新", "生成", "无效", "配置", "在"]
+    },
+    {
+      "context": "代码已经提交了，麻烦帮忙",
+      "acceptable": ["看", "review", "合并", "审核", "检查", "测试", "部署", "跑", "确认"]
+    },
+    {
+      "context": "明天上午十点",
+      "acceptable": ["开会", "见", "有", "左右", "在", "开始", "准时", "出发", "会议", "前"]
+    }
+  ],
+  "punctuation": [
+    {"context": "你今天吃饭了吗", "expected": ["？", "?"]},
+    {"context": "请问这个怎么解决呢", "expected": ["？", "?"]},
+    {"context": "太棒了", "expected": ["！", "!", "，", "。"]},
+    {"context": "好的，收到", "expected": ["。", "！", "，", "了"]},
+    {"context": "如果明天不下雨", "expected": ["，", ","]},
+    {"context": "什么时候有空一起吃个饭呀", "expected": ["？", "?"]},
+    {"context": "这个问题已经修复好了", "expected": ["。", "！", "，"]},
+    {"context": "你觉得这个方案怎么样", "expected": ["？", "?"]}
+  ]
+}

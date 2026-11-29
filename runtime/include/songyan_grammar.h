@@ -1,0 +1,40 @@
+#ifndef SONGYAN_GRAMMAR_H_
+#define SONGYAN_GRAMMAR_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SygrModel SygrModel;
+
+/* Open a read-only mmap'd .sygr (Songyan Grammar v1) binary file.
+ * Returns NULL on failure. Zero heap allocation for N-gram tables. */
+SygrModel* sygr_model_load_mmap(const char* path);
+
+/* Free model and unmap memory. */
+void sygr_model_free(SygrModel* model);
+
+/* Score `word` given preceding `context` (both UTF-8, NUL-terminated) using
+ * true Modified Kneser-Ney backoff + signed negative typo penalties.
+ * Compatible with librime::Grammar::Query(context, word, is_rear). */
+double sygr_query(const SygrModel* model, const char* context, const char* word, int is_rear);
+
+/* Model stats for diagnostics. */
+typedef struct SygrStats {
+  uint32_t version;
+  uint32_t max_order;
+  uint64_t counts[6];   /* 1-gram .. 6-gram entry counts (v1 uses [0..3]) */
+  uint64_t typo_count;  /* signed negative typo penalty entries */
+  uint64_t file_bytes;
+} SygrStats;
+
+void sygr_model_stats(const SygrModel* model, SygrStats* out_stats);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  /* SONGYAN_GRAMMAR_H_ */
