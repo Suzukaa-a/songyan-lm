@@ -26,6 +26,7 @@
 #include <rime/engine.h>
 #include <rime/filter.h>
 #include <rime/gear/grammar.h>
+#include <rime/gear/translator_commons.h>
 #include <rime/key_event.h>
 #include <rime/processor.h>
 #include <rime/registry.h>
@@ -49,7 +50,10 @@ constexpr int kPredictMaxSteps = 2;
 constexpr int kPredictMaxCandidates = 24;
 constexpr size_t kMaxContextBytes = 288;  // ~96 UTF-8 CJK characters
 // Gentle prior preserving Rime/UserDictionary top-rank preference when LM scores are tied.
-constexpr float kRimeRankPriorWeight = 0.25f;
+constexpr float kRimeRankPriorWeight = 0.15f;
+// Natural-log weight gap separating exact matches from heavily penalized typo corrections
+// (librime kCorrectionCredibility = log(0.01) ≈ -4.605).
+constexpr double kCorrectionWeightGap = 3.5;
 
 struct GlobalLmState {
   sylm_model_t* model = nullptr;
@@ -63,8 +67,9 @@ struct GlobalLmState {
   std::atomic<int> pending_keys{0};
   std::string context_utf8;
   std::vector<std::string> last_predictions;
-  size_t last_commit_history_size = 0;
-  std::string last_commit_text;
+  // Pointer to the CommitRecord already appended during the current commit_notifier dispatch,
+  // preventing double-append when both SongyanLmFilter and SongyanLmPredictor are connected.
+  const void* last_commit_record = nullptr;
 };
 
 GlobalLmState& state() {
@@ -122,28 +127,40 @@ void SyncInitialProperties(rime::Context* ctx) {
   if (props.count("songyan_lm.context")) ApplyContextProperty(ctx, "songyan_lm.context");
 }
 
-// Zero-code fallback context tracker: appends newly committed text from librime's own
-// CommitHistory exactly once per commit, even when songyan_lm_predictor is disabled or absent.
-// If the host frontend later pushes ground-truth cursor text via RimeSetProperty("songyan_lm.context")
-// or sylm_rime_set_context(), that cleanly replaces st.context_utf8.
-void SyncCommitHistory(rime::Context* ctx) {
+// Appends a newly committed record from librime's commit_notifier() exactly once per commit.
+// Never called speculatively during typing, so stale commits from an earlier input box cannot
+// leak after the host frontend pushes empty cursor context via sylm_rime_set_context("").
+void OnCommitFromNotifier(rime::Context* ctx) {
   if (!ctx) return;
   auto& st = state();
   if (!st.session || !st.enabled.load(std::memory_order_acquire)) return;
   const auto& history = ctx->commit_history();
   if (history.empty()) return;
   const auto& last = history.back();
-  if (history.size() == st.last_commit_history_size && last.text == st.last_commit_text) {
+  const void* rec_ptr = static_cast<const void*>(&last);
+  if (rec_ptr == st.last_commit_record) {
     return;
   }
-  st.last_commit_history_size = history.size();
-  st.last_commit_text = last.text;
+  st.last_commit_record = rec_ptr;
   if (last.text.empty() || last.type == "raw" || last.type == "thru") {
     return;
   }
   st.context_utf8.append(last.text);
   TrimUtf8Prefix(st.context_utf8, kMaxContextBytes);
   sylm_session_set_context(st.session, st.context_utf8.data(), st.context_utf8.size());
+}
+
+size_t CountUtf8Codepoints(const std::string& s) {
+  size_t n = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0) != 0x80) ++n;
+  }
+  return n;
+}
+
+bool IsAuxCandidateType(const std::string& type) {
+  return type == "completion" || type == "raw" || type == "punct" ||
+         type == "echo" || type == "prediction";
 }
 
 // Allows any desktop/mobile Rime frontend (Squirrel, Weasel, fcitx5-rime, ibus-rime, Trime,
@@ -224,7 +241,7 @@ class SongyanLmFilter : public rime::Filter {
       auto* ctx = engine_->context();
       SyncInitialProperties(ctx);
       commit_conn_ = ctx->commit_notifier().connect([](rime::Context* c) {
-        SyncCommitHistory(c);
+        OnCommitFromNotifier(c);
       });
       prop_conn_ = ctx->property_update_notifier().connect(
           [](rime::Context* c, const std::string& prop) {
@@ -246,9 +263,7 @@ class SongyanLmFilter : public rime::Filter {
         st.pending_keys.load(std::memory_order_acquire) > 0) {
       return translation;
     }
-    if (engine_ && engine_->context()) {
-      SyncCommitHistory(engine_->context());
-    }
+    st.last_commit_record = nullptr;
 
     // Pull top-K candidates while keeping original rime::an<Candidate> pointers intact.
     std::vector<rime::an<rime::Candidate>> pool;
@@ -262,26 +277,32 @@ class SongyanLmFilter : public rime::Filter {
       return rime::New<RerankedTranslation>(std::move(pool), translation);
     }
 
-    // Group contiguous/matching [start, end) spans and rerank within each span group.
+    // Group by [start, end), auxiliary/completion status, and character length so incomplete
+    // abbreviations / completions (e.g. 2-char `s+r` vs 1-char `suan` in Flypy double pinyin)
+    // and different-length candidates never jump ahead of Rime's exact matches.
     struct SpanGroup {
       size_t start;
       size_t end;
+      bool is_aux;
+      size_t char_len;
       std::vector<size_t> indices;
     };
     std::vector<SpanGroup> groups;
     for (size_t i = 0; i < pool.size(); ++i) {
       size_t s = pool[i]->start();
       size_t e = pool[i]->end();
+      bool aux = IsAuxCandidateType(pool[i]->type());
+      size_t clen = CountUtf8Codepoints(pool[i]->text());
       bool placed = false;
       for (auto& g : groups) {
-        if (g.start == s && g.end == e) {
+        if (g.start == s && g.end == e && g.is_aux == aux && g.char_len == clen) {
           g.indices.push_back(i);
           placed = true;
           break;
         }
       }
       if (!placed) {
-        groups.push_back({s, e, {i}});
+        groups.push_back({s, e, aux, clen, {i}});
       }
     }
 
@@ -289,35 +310,75 @@ class SongyanLmFilter : public rime::Filter {
     reranked.reserve(pool.size());
 
     for (auto& g : groups) {
-      if (g.indices.size() <= 1) {
-        reranked.push_back(pool[g.indices[0]]);
-        continue;
-      }
-      std::vector<std::string> texts;
-      std::vector<const char*> cstrs;
-      texts.reserve(g.indices.size());
-      cstrs.reserve(g.indices.size());
-      for (size_t idx : g.indices) {
-        texts.push_back(pool[idx]->text());
-        cstrs.push_back(texts.back().c_str());
-      }
-      std::vector<float> lm_scores(g.indices.size(), -1e9f);
-      if (sylm_score_candidates(st.session, cstrs.data(), cstrs.size(), lm_scores.data(),
-                                /*length_norm=*/0) != 0) {
+      if (g.is_aux || g.indices.size() <= 1) {
         for (size_t idx : g.indices) reranked.push_back(pool[idx]);
         continue;
       }
 
-      std::vector<std::pair<float, size_t>> scored;
-      scored.reserve(g.indices.size());
+      // Extract Rime's natural-log Phrase weight (includes dict freq, userdb, grammar, and
+      // typo-correction penalties like kCorrectionCredibility = -4.605) so typo-corrected
+      // candidates never jump ahead of exact matches.
+      std::vector<double> rime_weights(g.indices.size(), 0.0);
+      bool has_phrase_weights = false;
+      double top_weight = -1e18;
       for (size_t rank = 0; rank < g.indices.size(); ++rank) {
-        float blended = lm_scores[rank] - kRimeRankPriorWeight * static_cast<float>(rank);
-        scored.push_back({blended, g.indices[rank]});
+        auto genuine = rime::Candidate::GetGenuineCandidate(pool[g.indices[rank]]);
+        auto phrase = std::dynamic_pointer_cast<rime::Phrase>(genuine);
+        if (phrase) {
+          has_phrase_weights = true;
+          rime_weights[rank] = phrase->weight();
+          if (rime_weights[rank] > top_weight) {
+            top_weight = rime_weights[rank];
+          }
+        }
       }
-      std::stable_sort(scored.begin(), scored.end(),
-                       [](const auto& a, const auto& b) { return a.first > b.first; });
-      for (const auto& item : scored) {
-        reranked.push_back(pool[item.second]);
+
+      // Split into exact-match tier vs heavily penalized fallback tier (e.g. typo corrections)
+      // when Phrase weights are present, preserving tier order.
+      std::vector<size_t> tiers[2];
+      for (size_t rank = 0; rank < g.indices.size(); ++rank) {
+        int tier = (has_phrase_weights && (top_weight - rime_weights[rank]) >= kCorrectionWeightGap)
+                       ? 1
+                       : 0;
+        tiers[tier].push_back(rank);
+      }
+
+      for (int t = 0; t < 2; ++t) {
+        const auto& tier_ranks = tiers[t];
+        if (tier_ranks.empty()) continue;
+        if (tier_ranks.size() == 1) {
+          reranked.push_back(pool[g.indices[tier_ranks[0]]]);
+          continue;
+        }
+        std::vector<std::string> texts;
+        std::vector<const char*> cstrs;
+        texts.reserve(tier_ranks.size());
+        cstrs.reserve(tier_ranks.size());
+        for (size_t rank : tier_ranks) {
+          texts.push_back(pool[g.indices[rank]]->text());
+          cstrs.push_back(texts.back().c_str());
+        }
+        std::vector<float> lm_scores(tier_ranks.size(), -1e9f);
+        if (sylm_score_candidates(st.session, cstrs.data(), cstrs.size(), lm_scores.data(),
+                                  /*length_norm=*/0) != 0) {
+          for (size_t rank : tier_ranks) reranked.push_back(pool[g.indices[rank]]);
+          continue;
+        }
+
+        std::vector<std::pair<float, size_t>> scored;
+        scored.reserve(tier_ranks.size());
+        for (size_t k = 0; k < tier_ranks.size(); ++k) {
+          size_t rank = tier_ranks[k];
+          float w_prior = has_phrase_weights ? static_cast<float>(rime_weights[rank]) : 0.0f;
+          float blended =
+              lm_scores[k] + w_prior - kRimeRankPriorWeight * static_cast<float>(k);
+          scored.push_back({blended, g.indices[rank]});
+        }
+        std::stable_sort(scored.begin(), scored.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& item : scored) {
+          reranked.push_back(pool[item.second]);
+        }
       }
     }
 
@@ -345,6 +406,10 @@ class SongyanLmPredictor : public rime::Processor {
     if (engine_ && engine_->context()) {
       auto* ctx = engine_->context();
       SyncInitialProperties(ctx);
+      commit_conn_ = ctx->commit_notifier().connect([this](rime::Context* c) {
+        OnCommitFromNotifier(c);
+        pending_predict_ = true;
+      });
       select_conn_ = ctx->select_notifier().connect([this](rime::Context*) {
         last_action_ = kSelect;
       });
@@ -359,6 +424,7 @@ class SongyanLmPredictor : public rime::Processor {
   }
 
   ~SongyanLmPredictor() override {
+    commit_conn_.disconnect();
     select_conn_.disconnect();
     update_conn_.disconnect();
     prop_conn_.disconnect();
@@ -369,6 +435,7 @@ class SongyanLmPredictor : public rime::Processor {
     const int keycode = key_event.keycode();
     if (keycode == XK_BackSpace || keycode == XK_Escape) {
       last_action_ = kDelete;
+      pending_predict_ = false;
       state().last_predictions.clear();
       auto* ctx = engine_->context();
       if (ctx && !ctx->composition().empty() &&
@@ -387,7 +454,7 @@ class SongyanLmPredictor : public rime::Processor {
 
   void OnContextUpdate(rime::Context* ctx) {
     auto& st = state();
-    if (self_updating_ || !ctx || !st.session ||
+    if (self_updating_ || !pending_predict_ || !ctx || !st.session ||
         !st.enabled.load(std::memory_order_acquire) ||
         !st.prediction_enabled.load(std::memory_order_acquire) ||
         !schema_prediction_enabled_ ||
@@ -396,18 +463,17 @@ class SongyanLmPredictor : public rime::Processor {
         last_action_ == kDelete) {
       return;
     }
+    pending_predict_ = false;
+    st.last_commit_record = nullptr;
     if (ctx->commit_history().empty()) {
       return;
     }
     const auto& last_commit = ctx->commit_history().back();
     if (last_commit.text.empty() || last_commit.type == "punct" ||
         last_commit.type == "raw" || last_commit.type == "thru") {
-      SyncCommitHistory(ctx);
       st.last_predictions.clear();
       return;
     }
-
-    SyncCommitHistory(ctx);
 
     sylm_prediction_t raw[kPredictMaxCandidates];
     int n = sylm_predict_next(st.session, kPredictBeamWidth, kPredictMaxSteps,
@@ -434,10 +500,12 @@ class SongyanLmPredictor : public rime::Processor {
     self_updating_ = false;
   }
 
+  rime::connection commit_conn_;
   rime::connection select_conn_;
   rime::connection update_conn_;
   rime::connection prop_conn_;
   Action last_action_ = kUnspecified;
+  bool pending_predict_ = false;
   bool self_updating_ = false;
   bool schema_prediction_enabled_ = true;
 };
@@ -593,8 +661,7 @@ SYLM_API void sylm_rime_unload_model(void) {
   auto& st = state();
   st.last_predictions.clear();
   st.context_utf8.clear();
-  st.last_commit_history_size = 0;
-  st.last_commit_text.clear();
+  st.last_commit_record = nullptr;
   if (st.session) {
     sylm_session_free(st.session);
     st.session = nullptr;
@@ -633,12 +700,14 @@ SYLM_API int sylm_rime_set_context(const char* utf8_before_cursor, size_t byte_l
   if (!st.session || !st.enabled.load(std::memory_order_acquire)) return 0;
   st.context_utf8.assign(utf8_before_cursor ? utf8_before_cursor : "", byte_len);
   TrimUtf8Prefix(st.context_utf8, kMaxContextBytes);
+  st.last_commit_record = nullptr;
   return sylm_session_set_context(st.session, st.context_utf8.data(), st.context_utf8.size());
 }
 
 SYLM_API void sylm_rime_trim_memory(void) {
   state().last_predictions.clear();
   state().context_utf8.clear();
+  state().last_commit_record = nullptr;
   if (state().session) {
     sylm_session_trim_memory(state().session);
   }
