@@ -51,8 +51,11 @@ constexpr int kPredictMaxCandidates = 24;
 constexpr size_t kMaxContextBytes = 288;  // ~96 UTF-8 CJK characters
 // Gentle prior preserving Rime/UserDictionary top-rank preference when LM scores are tied.
 constexpr float kRimeRankPriorWeight = 0.15f;
+// Downweight Rime's cumulative multi-segment Sentence weight relative to SongyanLM so
+// max_sentences alternatives can be promoted without double-counting edge/grammar penalties.
+constexpr float kSentenceRimePriorWeight = 0.25f;
 // Natural-log weight gap separating exact matches from heavily penalized typo corrections
-// (librime kCorrectionCredibility = log(0.01) ≈ -4.605).
+// (librime kCorrectionCredibility = log(0.01) ≈ -4.605). Applied to non-sentence phrases only.
 constexpr double kCorrectionWeightGap = 3.5;
 
 struct GlobalLmState {
@@ -277,13 +280,15 @@ class SongyanLmFilter : public rime::Filter {
       return rime::New<RerankedTranslation>(std::move(pool), translation);
     }
 
-    // Group by [start, end), auxiliary/completion status, and character length so incomplete
-    // abbreviations / completions (e.g. 2-char `s+r` vs 1-char `suan` in Flypy double pinyin)
-    // and different-length candidates never jump ahead of Rime's exact matches.
+    // Group by [start, end), auxiliary/completion status, sentence-vs-phrase kind, and
+    // character length so incomplete abbreviations, different-length candidates, and
+    // multi-segment Sentences (whose cumulative Poet weights live on a different scale than
+    // single-word Phrases) never collide or jump ahead of Rime's exact matches.
     struct SpanGroup {
       size_t start;
       size_t end;
       bool is_aux;
+      bool is_sentence;
       size_t char_len;
       std::vector<size_t> indices;
     };
@@ -292,17 +297,20 @@ class SongyanLmFilter : public rime::Filter {
       size_t s = pool[i]->start();
       size_t e = pool[i]->end();
       bool aux = IsAuxCandidateType(pool[i]->type());
+      auto genuine = rime::Candidate::GetGenuineCandidate(pool[i]);
+      bool is_sent = (genuine && genuine->type() == "sentence");
       size_t clen = CountUtf8Codepoints(pool[i]->text());
       bool placed = false;
       for (auto& g : groups) {
-        if (g.start == s && g.end == e && g.is_aux == aux && g.char_len == clen) {
+        if (g.start == s && g.end == e && g.is_aux == aux &&
+            g.is_sentence == is_sent && g.char_len == clen) {
           g.indices.push_back(i);
           placed = true;
           break;
         }
       }
       if (!placed) {
-        groups.push_back({s, e, aux, clen, {i}});
+        groups.push_back({s, e, aux, is_sent, clen, {i}});
       }
     }
 
@@ -333,11 +341,14 @@ class SongyanLmFilter : public rime::Filter {
         }
       }
 
-      // Split into exact-match tier vs heavily penalized fallback tier (e.g. typo corrections)
-      // when Phrase weights are present, preserving tier order.
+      // Split non-sentence phrases into exact-match tier vs heavily penalized fallback tier
+      // (e.g. typo corrections) when Phrase weights are present, preserving tier order.
+      // Sentence candidates accumulate per-segment edge penalties whose spread easily exceeds
+      // kCorrectionWeightGap without any typo, so keep sentences in a single tier.
       std::vector<size_t> tiers[2];
       for (size_t rank = 0; rank < g.indices.size(); ++rank) {
-        int tier = (has_phrase_weights && (top_weight - rime_weights[rank]) >= kCorrectionWeightGap)
+        int tier = (!g.is_sentence && has_phrase_weights &&
+                    (top_weight - rime_weights[rank]) >= kCorrectionWeightGap)
                        ? 1
                        : 0;
         tiers[tier].push_back(rank);
@@ -369,7 +380,11 @@ class SongyanLmFilter : public rime::Filter {
         scored.reserve(tier_ranks.size());
         for (size_t k = 0; k < tier_ranks.size(); ++k) {
           size_t rank = tier_ranks[k];
-          float w_prior = has_phrase_weights ? static_cast<float>(rime_weights[rank]) : 0.0f;
+          float w_prior = 0.0f;
+          if (has_phrase_weights) {
+            float rel_w = static_cast<float>(rime_weights[rank] - top_weight);
+            w_prior = g.is_sentence ? (kSentenceRimePriorWeight * rel_w) : rel_w;
+          }
           float blended =
               lm_scores[k] + w_prior - kRimeRankPriorWeight * static_cast<float>(k);
           scored.push_back({blended, g.indices[rank]});
@@ -581,8 +596,9 @@ class SongyanGrammarComponent : public rime::Grammar {
 #endif
     }
 
-    // No octagram language configured: allow JNI hot-loaded .sygr when present.
-    use_sygr_ = true;
+    // Neither songyan_grammar/model nor grammar/language is configured: leave grammar off
+    // even if another input method left a .sygr model loaded in process state.
+    use_sygr_ = false;
   }
 
   double Query(const std::string& context, const std::string& word, bool is_rear) override {

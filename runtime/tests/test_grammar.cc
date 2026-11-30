@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
 
@@ -33,6 +34,23 @@ int main(int argc, char** argv) {
   const double s_bad = sygr_query(m, "我", "决得", 0);
   std::printf("  '我觉得'=%.3f vs '我决得'=%.3f\n", s_good, s_bad);
   assert(s_good > s_bad);
+
+  // 2. Non-diluted multi-char LM margin: full 2-char sum_logp preserves strong preference
+  // for 洗了 over 吸了 after 早上 (v1 divided by word_chars and halved the margin).
+  const double s_wash = sygr_query(m, "早上", "洗了", 0);
+  const double s_suck = sygr_query(m, "早上", "吸了", 0);
+  std::printf("  '早上+洗了'=%.3f vs '早上+吸了'=%.3f (delta=%.3f)\n",
+              s_wash, s_suck, s_wash - s_suck);
+  assert(s_wash - s_suck > 2.5);
+
+  // 3. Chain-rule additivity across segmentation boundaries (excluding kEdgeBasePenalty):
+  // scoring a 2-char word equals the sum of its two character transitions.
+  constexpr double kEdgeBasePenalty = -7.0;
+  const double s_ab = sygr_query(m, "今天", "天气", 0) - kEdgeBasePenalty;
+  const double s_a = sygr_query(m, "今天", "天", 0) - kEdgeBasePenalty;
+  const double s_b = sygr_query(m, "今天天", "气", 0) - kEdgeBasePenalty;
+  std::printf("  chain-rule check: '今天+天气'=%.4f vs '天'+'气'=%.4f\n", s_ab, s_a + s_b);
+  assert(std::fabs(s_ab - (s_a + s_b)) < 1e-6);
 
   // 2. Throughput benchmark (100k queries)
   constexpr int kIters = 100000;

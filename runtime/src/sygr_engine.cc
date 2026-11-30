@@ -346,13 +346,16 @@ double sygr_query(const SygrModel* m, const char* context, const char* word, int
   const size_t total_len = seq.size();
   if (total_len == ctx_len) return 0.0;
 
-  constexpr double kEdgeBasePenalty = -12.0;
+  // Unnormalized per-character log-probability sum preserves the exact char-LM chain rule
+  // across candidate segmentations so librime Poet compares full-sentence logP without
+  // diluting multi-character words. kEdgeBasePenalty balances librime's dict_weight scale
+  // across rime-ice and rime-frost without requiring .sygr file format changes.
+  constexpr double kEdgeBasePenalty = -7.0;
   double sum_logp = 0.0;
   for (size_t pos = ctx_len; pos < total_len; ++pos) {
     sum_logp += static_cast<double>(mkn_char_logp(m, seq.data(), pos));
   }
-  const size_t word_chars = total_len - ctx_len;
-  double score = kEdgeBasePenalty + (sum_logp / static_cast<double>(word_chars));
+  double score = kEdgeBasePenalty + sum_logp;
 
   if (m->typos.count > 0) {
     for (size_t span = 2; span <= 4; ++span) {
