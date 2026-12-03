@@ -4,7 +4,7 @@ Streaming verified-permissive Chinese corpus collector for Songyan Grammar (.syg
 Produces exact, unscaled integer char 1..4-gram counts (with '^' clause-start marker),
 preserving true n1/n2/n3/n4 frequencies for Chen & Goodman Modified Kneser-Ney.
 
-Strictly uses verified-permissive clean-room corpora:
+Uses permissive public corpora:
   1. everyday     : LCCC (MIT), Zhihu-QA (ODC-By-1.0), WenetSpeech-Formal (CC-BY-4.0),
                     WildChat-1M (ODC-By-1.0), KdConv (Apache-2.0)
   2. general_edu  : FineWeb-2 Chinese (ODC-By-1.0), ChineseWebText2.0 (Apache-2.0)
