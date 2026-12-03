@@ -348,9 +348,9 @@ double sygr_query(const SygrModel* m, const char* context, const char* word, int
 
   // Unnormalized per-character log-probability sum preserves the exact char-LM chain rule
   // across candidate segmentations so librime Poet compares full-sentence logP without
-  // diluting multi-character words. kEdgeBasePenalty balances librime's dict_weight scale
-  // across rime-ice and rime-frost without requiring .sygr file format changes.
-  constexpr double kEdgeBasePenalty = -7.0;
+  // diluting multi-character words. Default kEdgeBasePenalty (-4.0) is near-optimal across
+  // third-party schemas and can be overridden per schema via `songyan_grammar/edge_penalty`.
+  constexpr double kEdgeBasePenalty = -4.0;
   double sum_logp = 0.0;
   for (size_t pos = ctx_len; pos < total_len; ++pos) {
     sum_logp += static_cast<double>(mkn_char_logp(m, seq.data(), pos));

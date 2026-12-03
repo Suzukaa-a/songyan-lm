@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
 
   // 3. Chain-rule additivity across segmentation boundaries (excluding kEdgeBasePenalty):
   // scoring a 2-char word equals the sum of its two character transitions.
-  constexpr double kEdgeBasePenalty = -7.0;
+  constexpr double kEdgeBasePenalty = -4.0;
   const double s_ab = sygr_query(m, "今天", "天气", 0) - kEdgeBasePenalty;
   const double s_a = sygr_query(m, "今天", "天", 0) - kEdgeBasePenalty;
   const double s_b = sygr_query(m, "今天天", "气", 0) - kEdgeBasePenalty;

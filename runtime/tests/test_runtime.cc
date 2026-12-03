@@ -1,6 +1,7 @@
 #include "songyan_lm.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -27,30 +28,68 @@ int main(int argc, char** argv) {
 
   const char* cands[] = {"内存写漏", "内存泄漏", "内村泄漏", "内存鞋楼"};
   float scores[4] = {};
-
-  // Warmup
   sylm_score_candidates(sess, cands, 4, scores, 0);
 
-  // Benchmark Rerank (16 candidates)
+  // Benchmark Cold vs Warm Rerank (16 candidates)
   const char* cands16[16] = {
       "内存写漏", "内存泄漏", "内村泄漏", "内存鞋楼",
       "内存溢出", "内存占用", "内存不足", "内存告警",
       "系统崩溃", "服务挂了", "进程重启", "接口超时",
       "线程死锁", "磁盘满了", "网络异常", "配置错误",
   };
-  float scores16[16] = {};
-  constexpr int kRuns = 20;
-  auto t0 = std::chrono::steady_clock::now();
-  for (int r = 0; r < kRuns; ++r) {
-    sylm_score_candidates(sess, cands16, 16, scores16, 0);
+  float scores16_cold[16] = {};
+  float scores16_warm[16] = {};
+  constexpr int kColdRuns = 5;
+  double cold_total_ms = 0.0;
+  for (int r = 0; r < kColdRuns; ++r) {
+    sylm_session_trim_memory(sess);
+    sylm_session_set_context(sess, ctx, std::strlen(ctx));
+    auto t0 = std::chrono::steady_clock::now();
+    sylm_score_candidates(sess, cands16, 16, scores16_cold, 0);
+    auto t1 = std::chrono::steady_clock::now();
+    cold_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
   }
-  auto t1 = std::chrono::steady_clock::now();
-  double rerank16_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kRuns;
+  double cold_ms = cold_total_ms / kColdRuns;
 
-  std::printf("[bench] Rerank 16 candidates (self-norm, KV-cache): %.3f ms\n", rerank16_ms);
+  // Warm repeat (100% candidate prefix-trie KV-cache hit)
+  auto tw0 = std::chrono::steady_clock::now();
+  sylm_score_candidates(sess, cands16, 16, scores16_warm, 0);
+  auto tw1 = std::chrono::steady_clock::now();
+  double warm_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+  for (int i = 0; i < 16; ++i) {
+    if (std::fabs(scores16_cold[i] - scores16_warm[i]) > 1e-4f) {
+      std::fprintf(stderr, "FAIL: cold/warm score mismatch at %d: %.5f vs %.5f\n", i,
+                   scores16_cold[i], scores16_warm[i]);
+      return 3;
+    }
+  }
+  std::printf("[bench] Rerank 16 candidates: cold=%.3f ms | warm_hit=%.3f ms\n", cold_ms, warm_ms);
   for (int i = 0; i < 4; ++i) {
     std::printf("  cand[%d] %-12s -> %.4f\n", i, cands[i], scores[i]);
   }
+
+  // Verify cross-keystroke incremental prefix-trie KV-cache parity
+  sylm_session_trim_memory(sess);
+  sylm_session_set_context(sess, ctx, std::strlen(ctx));
+  const char* step1[] = {"内存", "内村"};
+  const char* step2[] = {"内存写", "内存泄", "内村泄", "内存鞋"};
+  float tmp_s[4] = {};
+  sylm_score_candidates(sess, step1, 2, tmp_s, 0);
+  sylm_score_candidates(sess, step2, 4, tmp_s, 0);
+  float inc_scores[4] = {};
+  auto ti0 = std::chrono::steady_clock::now();
+  sylm_score_candidates(sess, cands, 4, inc_scores, 0);
+  auto ti1 = std::chrono::steady_clock::now();
+  double inc_ms = std::chrono::duration<double, std::milli>(ti1 - ti0).count();
+  for (int i = 0; i < 4; ++i) {
+    if (std::fabs(inc_scores[i] - scores[i]) > 0.25f) {
+      std::fprintf(stderr, "FAIL: incremental cache mismatch at %d: %.4f vs %.4f\n", i,
+                   inc_scores[i], scores[i]);
+      return 4;
+    }
+  }
+  std::printf("[ok] Cross-keystroke incremental KV-cache step: %.3f ms (top=%s)\n", inc_ms,
+              inc_scores[1] > inc_scores[0] ? "内存泄漏" : "WRONG");
 
   // Benchmark Next-Word / Phrase Prediction
   const char* pctx = "今天天气";
@@ -77,6 +116,48 @@ int main(int argc, char** argv) {
   std::printf("[csw] context: %s\n", csw_ctx);
   for (int i = 0; i < 4; ++i) {
     std::printf("  cand[%d] %-12s -> %.4f\n", i, csw_cands[i], csw_scores[i]);
+  }
+
+  // Benchmark Tier-3 Constrained Pinyin Generation (cold, +1 syl incremental, repeat hit)
+  sylm_session_set_context(sess, ctx, std::strlen(ctx));
+  const char* t3_syls[4] = {"nei", "cun", "xie", "lou"};
+  const char* t3_allowed[4] = {"内那哪", "存村寸", "泄写鞋谢", "漏楼露"};
+  sylm_hypothesis_t hyps_cold[4] = {};
+  auto tg0 = std::chrono::steady_clock::now();
+  int ng = sylm_generate_from_pinyin(sess, t3_syls, t3_allowed, 4, 4, 4, hyps_cold);
+  auto tg1 = std::chrono::steady_clock::now();
+  if (ng > 0) {
+    double gen_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
+    sylm_hypothesis_t hyps_hit[4] = {};
+    auto th0 = std::chrono::steady_clock::now();
+    int nh = sylm_generate_from_pinyin(sess, t3_syls, t3_allowed, 4, 4, 4, hyps_hit);
+    auto th1 = std::chrono::steady_clock::now();
+    double hit_ms = std::chrono::duration<double, std::milli>(th1 - th0).count();
+    if (nh != ng || std::strcmp(hyps_cold[0].text, hyps_hit[0].text) != 0) {
+      std::fprintf(stderr, "FAIL: Tier-3 repeat cache mismatch\n");
+      return 5;
+    }
+    // Verify incremental <PY> prefix reuse (3 syls -> 4 syls)
+    sylm_session_trim_memory(sess);
+    sylm_session_set_context(sess, ctx, std::strlen(ctx));
+    sylm_hypothesis_t hyps_pre[4] = {};
+    sylm_generate_from_pinyin(sess, t3_syls, t3_allowed, 3, 4, 4, hyps_pre);
+    sylm_hypothesis_t hyps_inc[4] = {};
+    auto tgi0 = std::chrono::steady_clock::now();
+    int ni = sylm_generate_from_pinyin(sess, t3_syls, t3_allowed, 4, 4, 4, hyps_inc);
+    auto tgi1 = std::chrono::steady_clock::now();
+    double inc_gen_ms = std::chrono::duration<double, std::milli>(tgi1 - tgi0).count();
+    if (ni != ng || std::strcmp(hyps_cold[0].text, hyps_inc[0].text) != 0 ||
+        std::fabs(hyps_cold[0].score - hyps_inc[0].score) > 0.25f) {
+      std::fprintf(stderr, "FAIL: Tier-3 incremental prefix mismatch: %s (%.4f) vs %s (%.4f)\n",
+                   hyps_cold[0].text, hyps_cold[0].score, hyps_inc[0].text, hyps_inc[0].score);
+      return 6;
+    }
+    std::printf("[bench] Tier-3 pinyin gen (beam=4, 4 syls): cold=%.3f ms | inc+1=%.3f ms | hit=%.3f ms (n=%d)\n",
+                gen_ms, inc_gen_ms, hit_ms, ng);
+    for (int i = 0; i < ng; ++i) {
+      std::printf("  hyp[%d]  %-12s -> %.4f\n", i, hyps_cold[i].text, hyps_cold[i].score);
+    }
   }
 
   sylm_session_trim_memory(sess);

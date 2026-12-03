@@ -22,6 +22,11 @@ typedef struct sylm_prediction {
   float score;
 } sylm_prediction_t;
 
+typedef struct sylm_hypothesis {
+  char text[192];
+  float score;
+} sylm_hypothesis_t;
+
 /* Load an INT8 .sylm model via read-only mmap. Returns NULL on error. */
 SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path);
 SYLM_API void sylm_model_free(sylm_model_t* model);
@@ -69,6 +74,21 @@ SYLM_API int sylm_complete_prefix(
     int max_steps,
     int top_k,
     sylm_prediction_t* out_preds);
+
+/* Mode 4 (Tier 3 Pinyin-to-Hanzi Supplemental Generation):
+ * Runs constrained syllable-by-syllable beam search from `<ctx><PY>syl_1..syl_n<HZ>`
+ * using batched Trie-GEMM (batch = beam_width). Each `allowed_chars_utf8[i]` is a
+ * concatenated UTF-8 string of valid single characters for `syllables[i]`.
+ * Does not mutate session context cache. Returns number of hypotheses written (<=top_k),
+ * or 0 if the model does not include v9 pinyin tokens. */
+SYLM_API int sylm_generate_from_pinyin(
+    sylm_session_t* session,
+    const char* const* syllables,
+    const char* const* allowed_chars_utf8,
+    size_t syllable_count,
+    int beam_width,
+    int top_k,
+    sylm_hypothesis_t* out_hyps);
 
 #ifdef __cplusplus
 }

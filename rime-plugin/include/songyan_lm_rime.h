@@ -27,6 +27,22 @@ SYLM_API void sylm_rime_set_enabled(int enabled);
  * Also configurable per-schema via `songyan_lm/prediction: false` in Rime YAML. */
 SYLM_API void sylm_rime_set_prediction_enabled(int enabled);
 
+/* Enable/disable Tier-3 constrained pinyin-to-hanzi supplemental candidate generation.
+ * Defaults to schema YAML (`songyan_lm/tier3`, default false) unless overridden here
+ * (1 = force enable, 0 = force disable, -1 = defer to schema YAML). */
+SYLM_API void sylm_rime_set_tier3_enabled(int enabled);
+
+/* Select Tier-3 trigger policy:
+ *   1  = on-demand (mobile): run only when host arms a one-shot trigger after ~100 ms pause;
+ *   0  = sync (desktop): run synchronously when length and Top-1/Top-2 margin gates pass;
+ *  -1  = defer to schema YAML (`songyan_lm/tier3_on_demand`, default false). */
+SYLM_API void sylm_rime_set_tier3_on_demand(int on_demand);
+
+/* Arm a one-shot Tier-3 generation pass for on-demand mode (call on engine serial thread
+ * after a typing pause, then refresh candidates). Automatically disarmed on consumption,
+ * new keystrokes, or pending_keys > 0. Never spawns threads inside the Rime filter. */
+SYLM_API void sylm_rime_trigger_tier3_once(void);
+
 /* Atomic keystroke coalescing hint: when pending_keys > 0 (user mid-burst),
  * songyan_lm_filter skips neural scoring and passes Rime candidates straight through. */
 SYLM_API void sylm_rime_set_pending_keys(int pending_keys);

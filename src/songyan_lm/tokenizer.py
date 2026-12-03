@@ -23,6 +23,46 @@ UNK_ID = 3
 BYTE_OFFSET = 4  # raw UTF-8 bytes 0..255 -> IDs 4..259
 BASE_VOCAB_START = 260
 
+# Pinyin-aware v9 token prefix: all-ASCII (<0x80) so sylm_engine.cc indexes them in ascii_map
+# with ZERO C++ edits, starts with '\t' so sylm_predict_next hard-masks them via is_bad_ime_token,
+# and '\t\x1e' never collides with normal user text or code.
+PINYIN_PREFIX = "\t\x1e"
+CTX_TOKEN = "\t\x1e<CTX>"
+PY_TOKEN = "\t\x1e<PY>"
+HZ_TOKEN = "\t\x1e<HZ>"
+
+# Canonical 413 toneless Mandarin syllables (matching Songyan Unihan/lexicon syllable inventory).
+MANDARIN_SYLLABLES_413: tuple[str, ...] = (
+    "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao",
+    "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce", "cen", "ceng", "cha", "chai", "chan",
+    "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang",
+    "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang",
+    "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du",
+    "duan", "dui", "dun", "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fiao",
+    "fo", "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua",
+    "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng",
+    "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo", "ji", "jia", "jian", "jiang", "jiao",
+    "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun", "ka", "kai", "kan", "kang", "kao", "ke",
+    "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai",
+    "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu",
+    "lo", "long", "lou", "lu", "luan", "lun", "luo", "lv", "lve", "ma", "mai", "man", "mang", "mao", "me", "mei",
+    "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu", "na", "nai", "nan",
+    "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong",
+    "nou", "nu", "nuan", "nun", "nuo", "nv", "nve", "o", "ou", "pa", "pai", "pan", "pang", "pao", "pei", "pen",
+    "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu", "qi", "qia", "qian", "qiang", "qiao",
+    "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun", "ran", "rang", "rao", "re", "ren", "reng",
+    "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang", "sao", "se", "sen",
+    "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua",
+    "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+    "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou",
+    "tu", "tuan", "tui", "tun", "tuo", "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu", "xi", "xia",
+    "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun", "ya", "yan", "yang",
+    "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun", "za", "zai", "zan", "zang",
+    "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng",
+    "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou",
+    "zu", "zuan", "zui", "zun", "zuo",
+)
+
 # Core punctuation, digits, and high-value tech/English terms always seeded into vocab.
 SEED_ASCII_TOKENS = [
     " ", "  ", "\n", "\t",
@@ -94,6 +134,11 @@ class SongyanTokenizer:
         self.unicode_char_to_id: dict[str, int] = {}
         self.ascii_trie: dict[bytes, int] = {}
         self.max_ascii_len: int = 1
+        self.syllable_to_id: dict[str, int] = {}
+        self.ctx_token_id: int | None = None
+        self.py_token_id: int | None = None
+        self.hz_token_id: int | None = None
+        prefix_b = PINYIN_PREFIX.encode("ascii")
 
         for tid in range(BASE_VOCAB_START, self.vocab_size):
             b = self.id_to_bytes[tid]
@@ -103,6 +148,16 @@ class SongyanTokenizer:
                 self.ascii_trie[b] = tid
                 if len(b) > self.max_ascii_len:
                     self.max_ascii_len = len(b)
+                if b == CTX_TOKEN.encode("ascii"):
+                    self.ctx_token_id = tid
+                elif b == PY_TOKEN.encode("ascii"):
+                    self.py_token_id = tid
+                elif b == HZ_TOKEN.encode("ascii"):
+                    self.hz_token_id = tid
+                elif b.startswith(prefix_b) and len(b) > len(prefix_b):
+                    syl = b[len(prefix_b) :].decode("ascii")
+                    if syl.isalpha() and syl.islower():
+                        self.syllable_to_id[syl] = tid
             else:
                 try:
                     ch = b.decode("utf-8")
@@ -110,6 +165,34 @@ class SongyanTokenizer:
                         self.unicode_char_to_id[ch] = tid
                 except UnicodeDecodeError:
                     pass
+
+    @property
+    def is_pinyin_aware(self) -> bool:
+        return self.py_token_id is not None and self.hz_token_id is not None and len(self.syllable_to_id) >= 400
+
+    @classmethod
+    def extend_with_pinyin(
+        cls,
+        base: "SongyanTokenizer",
+        syllables: Iterable[str] = MANDARIN_SYLLABLES_413,
+    ) -> "SongyanTokenizer":
+        """Append <CTX>, <PY>, <HZ> and dedicated Mandarin syllable tokens (0..base-1 untouched)."""
+        id_to_bytes = list(base.id_to_bytes)
+        seen = set(id_to_bytes)
+        extras = [CTX_TOKEN.encode("ascii"), PY_TOKEN.encode("ascii"), HZ_TOKEN.encode("ascii")] + [
+            (PINYIN_PREFIX + s).encode("ascii") for s in syllables
+        ]
+        for b in extras:
+            if b not in seen:
+                seen.add(b)
+                id_to_bytes.append(b)
+        return cls(id_to_bytes)
+
+    @staticmethod
+    def format_pinyin_prompt(ctx: str, syllables: Iterable[str]) -> str:
+        """Build a Tier-2 pinyin-conditioned prefix string compatible with unmodified C++ sylm_engine.cc."""
+        syl_str = "".join(PINYIN_PREFIX + s for s in syllables)
+        return f"{ctx}{PY_TOKEN}{syl_str}{HZ_TOKEN}"
 
     @classmethod
     def train_from_texts(

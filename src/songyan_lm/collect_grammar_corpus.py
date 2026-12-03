@@ -1,15 +1,15 @@
 """
-Streaming everyday-first Chinese corpus collector for Songyan Grammar (.sygr).
+Streaming verified-permissive Chinese corpus collector for Songyan Grammar (.sygr).
 
 Produces exact, unscaled integer char 1..4-gram counts (with '^' clause-start marker),
 preserving true n1/n2/n3/n4 frequencies for Chen & Goodman Modified Kneser-Ney.
 
-Buckets (100% disjoint sources — zero duplicate streaming across buckets, zero LLM instruct slop):
-  1. everyday     : Weibo, Douban movie reviews, Zhihu-KOL Q&A
-  2. general_edu  : FineWeb-2 Chinese (slice 0), Baike QA, Chinese-FineWeb-Edu-v2
-  3. slang_domain : Xiaohongshu (FreshCrawl notes + CHASM RedNote posts/comments + COIG-CQIA xhs),
-                    COIG-CQIA (douban/ruozhiba/segmentfault), Weibo hot search,
-                    FineWeb-2 Chinese (disjoint slice after doc 250,000)
+Strictly uses verified-permissive clean-room corpora:
+  1. everyday     : LCCC (MIT), Zhihu-QA (ODC-By-1.0), WenetSpeech-Formal (CC-BY-4.0),
+                    WildChat-1M (ODC-By-1.0), KdConv (Apache-2.0)
+  2. general_edu  : FineWeb-2 Chinese (ODC-By-1.0), ChineseWebText2.0 (Apache-2.0)
+  3. slang_domain : CHASM RedNote (MIT), Dianping reviews (Apache-2.0),
+                    Bilibili Masterpieces (CC0-1.0), FineWeb-2 Chinese (disjoint slice)
 
 Exact unscaled tier budgets (1x streaming pass):
   - 2m (60% everyday / 25% general_edu / 15% slang_domain)
@@ -32,17 +32,17 @@ ZH_SEG_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 # Source spec: (repo, config_or_data_files, split, fields, skip_docs, cap_chars_override)
 BUCKET_SOURCES: dict[str, list[tuple[str, str | dict | None, str, list[str], int, int | None]]] = {
     "everyday": [
-        ("dirtycomputer/weibo_senti_100k", None, "train", ["review", "text"], 0, None),
-        ("dirtycomputer/douban_movie_review", None, "train", ["Comment"], 0, 75_000_000),
-        ("wangrui6/Zhihu-KOL", None, "train", ["INSTRUCTION", "RESPONSE"], 0, None),
+        ("thu-coai/lccc", None, "train", ["dialog"], 0, None),
+        ("KrisTHL181/zhihu-qa", None, "train", ["question", "answer"], 0, None),
+        ("TaurenMountain/WenetSpeech-Formal", None, "train", ["text"], 0, None),
+        ("allenai/WildChat-1M", None, "train", ["conversation"], 0, None),
+        ("thu-coai/kdconv", None, "train", ["messages"], 0, None),
     ],
     "general_edu": [
         ("HuggingFaceFW/fineweb-2", "cmn_Hani", "train", ["text"], 0, None),
-        ("shaowenchen/baikeqa_zh", None, "train", ["title", "desc", "answer"], 0, None),
-        ("opencsg/chinese-fineweb-edu-v2", None, "train", ["text"], 0, None),
+        ("CASIA-LM/ChineseWebText2.0", None, "train", ["text"], 0, None),
     ],
     "slang_domain": [
-        ("FreshCrawl/rednote-xiaohongshu-notes", None, "train", ["title", "post_text", "tags"], 0, None),
         (
             "Jingyi77/CHASM-Covert_Advertisement_on_RedNote",
             {"train": ["train_part_1.parquet", "train_part_2.parquet"]},
@@ -51,15 +51,8 @@ BUCKET_SOURCES: dict[str, list[tuple[str, str | dict | None, str, list[str], int
             0,
             None,
         ),
-        (
-            "m-a-p/COIG-CQIA",
-            {"train": ["xhs/*.jsonl", "douban/*.jsonl", "ruozhiba/*.jsonl", "segmentfault/*.jsonl"]},
-            "train",
-            ["instruction", "output"],
-            0,
-            None,
-        ),
-        ("LZYFirecn/weibo-hot-search", None, "train", ["话题", "内容"], 0, 2_000_000),
+        ("zm-hf/dianping-classification", None, "train", ["text", "comment"], 0, None),
+        ("wencan2024/bilibili-masterpieces", None, "train", ["title", "desc", "text"], 0, None),
         # Disjoint slice of fineweb-2 (skip first 250,000 docs used by general_edu)
         ("HuggingFaceFW/fineweb-2", "cmn_Hani", "train", ["text"], 250_000, None),
     ],

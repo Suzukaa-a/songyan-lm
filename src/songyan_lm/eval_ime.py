@@ -32,7 +32,7 @@ def evaluate_ime(
     report: dict[str, Any] = {}
 
     # 1-5. Reranking benchmarks (26-key CN, CSW, 9-key T9, 18-key merged, modern internet slang)
-    for split in ("rerank_cn", "rerank_csw", "rerank_t9", "rerank_merged18", "rerank_slang"):
+    for split in ("rerank_cn", "rerank_csw", "rerank_t9", "rerank_merged18", "rerank_slang", "slang_rerank"):
         if split not in data:
             continue
         cases = data[split]
@@ -65,47 +65,50 @@ def evaluate_ime(
         }
 
     # 4. Next-word / Next-phrase prediction (beam search)
-    nw_cases = data["next_word"]
-    nw_hits = 0
-    nw_samples = []
-    for item in nw_cases:
-        ctx_ids = tokenizer.encode(item["context"], add_bos=True)
-        preds = model.predict_next(ctx_ids, beam_width=6, max_steps=3, top_k=8)
-        pred_strs = [tokenizer.decode(seq) for seq, _ in preds]
-        hit = any(
-            any(p.startswith(acc) or acc.startswith(p) for acc in item["acceptable"] if p)
-            for p in pred_strs[:6]
-        )
-        if hit:
-            nw_hits += 1
-        nw_samples.append({"context": item["context"], "top5": pred_strs[:5], "hit": hit})
-    report["next_word"] = {
-        "hit_at_6": round(nw_hits / max(1, len(nw_cases)), 4),
-        "hits": nw_hits,
-        "total": len(nw_cases),
-        "samples": nw_samples[:5],
-    }
+    nw_cases = data.get("next_word", [])
+    if nw_cases:
+        nw_hits = 0
+        nw_samples = []
+        for item in nw_cases:
+            ctx_ids = tokenizer.encode(item["context"], add_bos=True)
+            preds = model.predict_next(ctx_ids, beam_width=6, max_steps=3, top_k=8)
+            pred_strs = [tokenizer.decode(seq) for seq, _ in preds]
+            hit = any(
+                any(p.startswith(acc) or acc.startswith(p) for acc in item["acceptable"] if p)
+                for p in pred_strs[:6]
+            )
+            if hit:
+                nw_hits += 1
+            nw_samples.append({"context": item["context"], "top5": pred_strs[:5], "hit": hit})
+        report["next_word"] = {
+            "hit_at_6": round(nw_hits / max(1, len(nw_cases)), 4),
+            "hits": nw_hits,
+            "total": len(nw_cases),
+            "samples": nw_samples[:5],
+        }
 
     # 5. Smart punctuation prediction
-    punc_cases = data["punctuation"]
-    punc_hits = 0
-    for item in punc_cases:
-        ctx_ids = tokenizer.encode(item["context"], add_bos=True)
-        preds = model.predict_next(ctx_ids, beam_width=5, max_steps=1, top_k=5)
-        pred_strs = [tokenizer.decode(seq) for seq, _ in preds]
-        if any(p in item["expected"] for p in pred_strs[:3]):
-            punc_hits += 1
-    report["punctuation"] = {
-        "hit_at_3": round(punc_hits / max(1, len(punc_cases)), 4),
-        "hits": punc_hits,
-        "total": len(punc_cases),
-    }
+    punc_cases = data.get("punctuation", [])
+    if punc_cases:
+        punc_hits = 0
+        for item in punc_cases:
+            ctx_ids = tokenizer.encode(item["context"], add_bos=True)
+            preds = model.predict_next(ctx_ids, beam_width=5, max_steps=1, top_k=5)
+            pred_strs = [tokenizer.decode(seq) for seq, _ in preds]
+            if any(p in item["expected"] for p in pred_strs[:3]):
+                punc_hits += 1
+        report["punctuation"] = {
+            "hit_at_3": round(punc_hits / max(1, len(punc_cases)), 4),
+            "hits": punc_hits,
+            "total": len(punc_cases),
+        }
 
     # 6. Measure Self-Normalization calibration |log Z|
     device = model.tok_emb.weight.device
     log_z_vals = []
+    cal_cases = data.get("rerank_cn") or data.get("rerank_slang") or []
     with torch.no_grad():
-        for item in data["rerank_cn"][:8]:
+        for item in cal_cases[:8]:
             ctx_ids = tokenizer.encode(item["context"], add_bos=True)
             t = torch.tensor([ctx_ids], dtype=torch.long, device=device)
             h, _, _ = model.forward_hidden(t)

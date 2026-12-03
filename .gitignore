@@ -19,4 +19,7 @@ runtime/build/
 *.npz
 *.sygr
 .scratch/
+.local/
+.env
+*.env
 *.egg-info/

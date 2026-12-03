@@ -12,6 +12,7 @@ import time
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .config import ModelConfig
 from .data import iter_mixed_corpus
@@ -61,6 +62,7 @@ def build_tokenizer_and_corpus(
     seed: int = 42,
     reuse_dir: Path | None = None,
     num_workers: int | None = None,
+    eval_blocklist_path: str | None = None,
 ) -> tuple[SongyanTokenizer, np.ndarray]:
     src_dir = reuse_dir if (reuse_dir and (reuse_dir / "tokenizer.json").exists() and (reuse_dir / "train_tokens.npy").exists()) else out_dir
     tok_path = src_dir / "tokenizer.json"
@@ -74,17 +76,21 @@ def build_tokenizer_and_corpus(
         return tok, np.load(buf_path, mmap_mode="r")
 
     t0 = time.time()
-    workers = max(1, (os.cpu_count() or 1) if num_workers is None else num_workers)
+    workers = min(8, max(1, (os.cpu_count() or 1) if num_workers is None else num_workers))
     print(f"[data] Collecting up to {target_tokens/1e6:.1f}M fresh CN + colloquial + CSW tokens (workers={workers})...", flush=True)
-    sample_docs: list[str] = []
-    stream = iter_mixed_corpus(max_docs_per_source=2_500_000, seed=seed)
-
+    # Fork tokenizer pool BEFORE starting producer threads or allocating the 3 GB token buffer,
+    # avoiding fork-with-threads deadlocks and COW memory bloat.
     saved_tok_path = out_dir / "tokenizer.json"
+    sample_docs: list[str] = []
     if tok_path.exists():
         tokenizer = SongyanTokenizer.load(tok_path)
         if tok_path != saved_tok_path:
             tokenizer.save(saved_tok_path)
+        ctx = mp.get_context("fork") if (workers > 1 and os.name == "posix") else mp
+        pool = ctx.Pool(processes=workers, initializer=_init_tok_worker, initargs=(str(saved_tok_path),)) if workers > 1 else None
+        stream = iter_mixed_corpus(max_docs_per_source=2_500_000, seed=seed, eval_blocklist_path=eval_blocklist_path)
     else:
+        stream = iter_mixed_corpus(max_docs_per_source=2_500_000, seed=seed, eval_blocklist_path=eval_blocklist_path)
         for doc in stream:
             sample_docs.append(doc)
             if len(sample_docs) >= tok_sample_docs:
@@ -97,6 +103,9 @@ def build_tokenizer_and_corpus(
             f"[tok] Built tokenizer (vocab={tokenizer.vocab_size}) from {len(sample_docs)} docs in {time.time()-t0:.1f}s",
             flush=True,
         )
+        # Use spawn when producer threads are already running to stay fork-safe.
+        ctx = mp.get_context("spawn") if workers > 1 else mp
+        pool = ctx.Pool(processes=workers, initializer=_init_tok_worker, initargs=(str(saved_tok_path),)) if workers > 1 else None
 
     tokens = np.empty(target_tokens, dtype=np.uint16)
     pos = 0
@@ -123,17 +132,15 @@ def build_tokenizer_and_corpus(
         yield from sample_docs
         yield from stream
 
-    if workers <= 1:
+    if pool is None:
         _init_tok_worker(str(saved_tok_path))
-        for batch in _iter_batches(chained_docs(), batch_size=512):
+        for batch in _iter_batches(chained_docs(), batch_size=1024):
             arr, used = _encode_doc_batch(batch)
             if not push_arr(arr, used):
                 break
     else:
-        ctx = mp.get_context("fork") if os.name == "posix" else mp
-        pool = ctx.Pool(processes=workers, initializer=_init_tok_worker, initargs=(str(saved_tok_path),))
         try:
-            for arr, used in pool.imap(_encode_doc_batch, _iter_batches(chained_docs(), batch_size=512)):
+            for arr, used in pool.imap_unordered(_encode_doc_batch, _iter_batches(chained_docs(), batch_size=1024), chunksize=1):
                 if not push_arr(arr, used):
                     break
         finally:
@@ -151,9 +158,24 @@ def train(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     reuse_dir = Path(args.reuse_data_dir) if args.reuse_data_dir else None
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        xm = None
+    else:
+        try:
+            import torch_xla.core.xla_model as _xm  # type: ignore
+
+            device = _xm.xla_device()
+            xm = _xm
+        except Exception:
+            device = torch.device("cpu")
+            xm = None
+
+    is_xla = xm is not None
+    use_bf16 = is_xla or (device.type == "cuda" and torch.cuda.is_bf16_supported())
     dtype = torch.bfloat16 if use_bf16 else (torch.float16 if device.type == "cuda" else torch.float32)
+    amp_device = "xla" if is_xla else device.type
+    amp_enabled = is_xla or (device.type == "cuda")
 
     cfg = ModelConfig(
         vocab_size=args.vocab_size,
@@ -184,13 +206,39 @@ def train(args: argparse.Namespace) -> None:
         tok_sample_docs=args.tok_docs,
         seed=args.seed,
         reuse_dir=reuse_dir,
+        eval_blocklist_path=args.eval_blocklist or None,
     )
     n_toks = len(token_arr)
-    # Reserve last 512K tokens as held-out validation set for exact perplexity tracking
-    val_tokens = min(512_000, n_toks // 20)
-    train_end = n_toks - val_tokens
+
+    # Optional dedicated held-out validation buffer & final-phase colloquial cooldown buffer
+    val_arr = None
+    val_path = Path(args.val_tokens_path) if args.val_tokens_path else (reuse_dir / "val_tokens.npy" if reuse_dir else None)
+    if val_path and val_path.is_file():
+        val_arr = np.load(val_path, mmap_mode="r")
+        train_end = n_toks
+        print(f"[data] Loaded dedicated validation buffer: {len(val_arr)/1e6:.2f}M tokens from {val_path}", flush=True)
+    else:
+        val_tokens = min(512_000, n_toks // 20)
+        train_end = n_toks - val_tokens
     max_start = train_end - cfg.max_seq_len - 2
     assert max_start > 1024, f"Not enough tokens collected: {n_toks}"
+
+    cool_arr = None
+    cool_max_start = 0
+    cool_start_step = args.steps + 1
+    cool_path = Path(args.cooldown_tokens_path) if args.cooldown_tokens_path else (reuse_dir / "cooldown_tokens.npy" if reuse_dir else None)
+    if cool_path and cool_path.is_file() and args.cooldown_ratio > 0.0:
+        cool_arr = np.load(cool_path, mmap_mode="r")
+        cool_max_start = len(cool_arr) - cfg.max_seq_len - 2
+        if cool_max_start > 1024:
+            cool_start_step = max(1, int(round(args.steps * (1.0 - args.cooldown_ratio))) + 1)
+            print(
+                f"[data] Colloquial cooldown enabled: {len(cool_arr)/1e6:.2f}M tokens from {cool_path} "
+                f"(active steps {cool_start_step}..{args.steps})",
+                flush=True,
+            )
+        else:
+            cool_arr = None
 
     model = SongyanLM(cfg).to(device)
     # Progressive QAT: train first `progressive_qat_ratio` in clean BF16, then enable INT4 STE
@@ -209,6 +257,23 @@ def train(args: argparse.Namespace) -> None:
 
     model_run = make_compiled(model)
 
+    teacher_run = None
+    if args.teacher_ckpt:
+        t_ckpt = torch.load(args.teacher_ckpt, map_location="cpu", weights_only=False)
+        t_cfg = ModelConfig(**t_ckpt["config"])
+        assert t_cfg.vocab_size == cfg.vocab_size, f"Teacher vocab {t_cfg.vocab_size} != student {cfg.vocab_size}"
+        teacher = SongyanLM(t_cfg).to(device)
+        teacher.load_state_dict(t_ckpt["state_dict"], strict=False)
+        teacher.eval()
+        for param in teacher.parameters():
+            param.requires_grad_(False)
+        teacher_run = make_compiled(teacher)
+        print(
+            f"[distill] Loaded frozen Teacher ({t_cfg.param_count_estimate()/1e6:.2f}M) from {args.teacher_ckpt} "
+            f"| alpha={args.distill_alpha} T={args.distill_temp}",
+            flush=True,
+        )
+
     decay_params = [p for p in model.parameters() if p.dim() >= 2]
     nodecay_params = [p for p in model.parameters() if p.dim() < 2]
     optimizer = torch.optim.AdamW(
@@ -225,18 +290,29 @@ def train(args: argparse.Namespace) -> None:
         warmup = max(150, int(args.steps * 0.04))
         if step < warmup:
             return args.lr * (step + 1) / warmup
+        if cool_arr is not None and step >= cool_start_step:
+            cool_prog = (step - cool_start_step) / max(1, args.steps - cool_start_step)
+            # Smooth low-LR annealing from 0.25*lr down to 0.02*lr over final colloquial cooldown
+            return args.lr * (0.02 + 0.23 * 0.5 * (1.0 + math.cos(math.pi * cool_prog)))
+        if cool_arr is not None:
+            progress = (step - warmup) / max(1, cool_start_step - warmup)
+            return args.lr * (0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * progress)))
         progress = (step - warmup) / max(1, args.steps - warmup)
         return args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
     rng = np.random.default_rng(args.seed)
     seq_len = cfg.max_seq_len
     bs = args.batch_size
+    grad_accum = max(1, int(args.grad_accum))
     offsets = np.arange(seq_len + 1, dtype=np.int64)[None, :]
 
-    def sample_batch() -> tuple[torch.Tensor, torch.Tensor]:
-        starts = rng.integers(0, max_start, size=(bs, 1), dtype=np.int64)
-        idx = starts + offsets
-        batch_np = token_arr[idx].astype(np.int64)
+    def sample_batch(in_cooldown: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        if in_cooldown and cool_arr is not None:
+            starts = rng.integers(0, cool_max_start, size=(bs, 1), dtype=np.int64)
+            batch_np = cool_arr[starts + offsets].astype(np.int64)
+        else:
+            starts = rng.integers(0, max_start, size=(bs, 1), dtype=np.int64)
+            batch_np = token_arr[starts + offsets].astype(np.int64)
         trunc_mask = rng.random(bs) < 0.25
         batch_np[trunc_mask, 0] = BOS_ID
         t = torch.from_numpy(batch_np).to(device, non_blocking=True)
@@ -246,18 +322,27 @@ def train(args: argparse.Namespace) -> None:
     def eval_val_ppl(n_batches: int = 16) -> tuple[float, float]:
         model.eval()
         val_rng = np.random.default_rng(9999)
-        val_max = n_toks - seq_len - 2
-        total_ce = 0.0
+        src_val = val_arr if val_arr is not None else token_arr
+        val_lo = 0 if val_arr is not None else train_end
+        val_max = len(src_val) - seq_len - 2
+        total_ce = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(n_batches):
-            starts = val_rng.integers(train_end, val_max, size=(bs, 1), dtype=np.int64)
+            starts = val_rng.integers(val_lo, val_max, size=(bs, 1), dtype=np.int64)
             idx = starts + offsets
-            bnp = token_arr[idx].astype(np.int64)
-            t = torch.from_numpy(bnp).to(device, non_blocking=True)
-            with torch.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
+            bnp = src_val[idx].astype(np.int64)
+            t = torch.from_numpy(bnp).to(device, non_blocking=(device.type == "cuda"))
+            with torch.autocast(device_type=amp_device, dtype=dtype, enabled=amp_enabled):
                 o = model(t[:, :-1].contiguous(), t[:, 1:].contiguous(), sn_weight=0.0, mtp_weight=0.0)
-            total_ce += float(o["ce_loss"].item())
-        avg_ce = total_ce / n_batches
+            total_ce = total_ce + o["ce_loss"].detach().float()
+            if is_xla:
+                xm.mark_step()
+        avg_ce = float(total_ce.item()) / n_batches
         return round(avg_ce, 4), round(math.exp(min(20.0, avg_ce)), 3)
+
+    def cpu_state_dict() -> dict[str, torch.Tensor]:
+        if is_xla:
+            xm.mark_step()
+        return {k: v.detach().cpu() for k, v in model.state_dict().items()}
 
     start_step = 1
     latest_ckpt = out_dir / "checkpoint_latest.pt"
@@ -274,9 +359,9 @@ def train(args: argparse.Namespace) -> None:
 
     t0 = time.time()
     tokens_seen = 0
-    running_ce = 0.0
-    running_sn = 0.0
-    running_mtp = 0.0
+    running_ce = torch.zeros((), device=device, dtype=torch.float32)
+    running_sn = torch.zeros((), device=device, dtype=torch.float32)
+    running_mtp = torch.zeros((), device=device, dtype=torch.float32)
 
     for step in range(start_step, args.steps + 1):
         if cfg.use_qat_int4 and qat_start_step > 1 and step == qat_start_step:
@@ -284,49 +369,87 @@ def train(args: argparse.Namespace) -> None:
             model.set_qat_enabled(True)
             model_run = make_compiled(model)
 
+        if cool_arr is not None and step == cool_start_step:
+            print(f"[train] === Step {step}: Entering Final Colloquial Cooldown Phase ===", flush=True)
+
         lr = lr_for_step(step)
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
-        x, y = sample_batch()
+        in_cool = cool_arr is not None and step >= cool_start_step
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
-            out = model_run(x, y, sn_weight=args.sn_weight, mtp_weight=args.mtp_weight)
-            loss = out["loss"]
-        loss.backward()
+        step_ce = torch.zeros((), device=device, dtype=torch.float32)
+        step_sn = torch.zeros((), device=device, dtype=torch.float32)
+        step_mtp = torch.zeros((), device=device, dtype=torch.float32)
+        for _ga in range(grad_accum):
+            x, y = sample_batch(in_cooldown=in_cool)
+            with torch.autocast(device_type=amp_device, dtype=dtype, enabled=amp_enabled):
+                out = model_run(x, y, sn_weight=args.sn_weight, mtp_weight=args.mtp_weight)
+                loss = out["loss"]
+                if teacher_run is not None and args.distill_alpha > 0.0:
+                    with torch.no_grad():
+                        t_out = teacher_run(x)
+                        t_logits = t_out["logits"]
+                    T = max(1e-4, float(args.distill_temp))
+                    s_flat = out["logits"].reshape(-1, cfg.vocab_size).float()
+                    t_flat = t_logits.reshape(-1, cfg.vocab_size).float()
+                    y_flat = y.reshape(-1)
+                    mask = y_flat != 0
+                    t_probs = F.softmax(t_flat[mask] / T, dim=-1)
+                    s_logp = F.log_softmax(s_flat[mask] / T, dim=-1)
+                    kd_loss = F.kl_div(s_logp, t_probs, reduction="batchmean") * (T * T)
+                    # Blend CE with token-level KD while keeping SN and MTP regularization intact
+                    loss = loss + args.distill_alpha * (kd_loss - out["ce_loss"])
+                if grad_accum > 1:
+                    loss = loss / grad_accum
+            loss.backward()
+            step_ce = step_ce + out["ce_loss"].detach().float() / grad_accum
+            step_sn = step_sn + out["sn_loss"].detach().float() / grad_accum
+            if "mtp_loss" in out:
+                step_mtp = step_mtp + out["mtp_loss"].detach().float() / grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
 
-        tokens_seen += bs * seq_len
-        running_ce += float(out["ce_loss"].item())
-        running_sn += float(out["sn_loss"].item())
-        if "mtp_loss" in out:
-            running_mtp += float(out["mtp_loss"].item())
+        tokens_seen += bs * grad_accum * seq_len
+        running_ce = running_ce + step_ce
+        running_sn = running_sn + step_sn
+        running_mtp = running_mtp + step_mtp
+        if is_xla:
+            xm.mark_step()
 
         if step % args.log_every == 0 or step == 1:
             dt = time.time() - t0
             tps = tokens_seen / max(1e-6, dt)
             denom = 1 if step == 1 else args.log_every
             print(
-                f"step {step:5d}/{args.steps} | ce={running_ce/denom:.4f} | "
-                f"sn={running_sn/denom:.4f} | mtp={running_mtp/denom:.4f} | "
+                f"step {step:5d}/{args.steps} | ce={float(running_ce.item())/denom:.4f} | "
+                f"sn={float(running_sn.item())/denom:.4f} | mtp={float(running_mtp.item())/denom:.4f} | "
                 f"lr={lr:.2e} | {tps/1000:.1f}k tok/s | {dt:.0f}s",
                 flush=True,
             )
-            running_ce = running_sn = running_mtp = 0.0
+            running_ce.zero_()
+            running_sn.zero_()
+            running_mtp.zero_()
 
         if args.save_every > 0 and step % args.save_every == 0:
             tmp_ckpt = out_dir / "checkpoint_latest.pt.tmp"
-            torch.save(
-                {"step": step, "config": cfg.__dict__, "state_dict": model.state_dict(), "optimizer": optimizer.state_dict()},
-                tmp_ckpt,
-            )
+            save_obj = {"step": step, "config": cfg.__dict__, "state_dict": cpu_state_dict()}
+            if not is_xla:
+                save_obj["optimizer"] = optimizer.state_dict()
+            torch.save(save_obj, tmp_ckpt)
             tmp_ckpt.replace(latest_ckpt)
             print(f"[ckpt] Saved {latest_ckpt} at step {step}", flush=True)
 
         if args.eval_path and (step % args.eval_every == 0 or step == args.steps):
             val_ce, val_ppl = eval_val_ppl()
-            rep = evaluate_ime(model, tokenizer, args.eval_path)
+            if is_xla:
+                # Run dynamic-length beam search & candidate scoring on CPU to avoid XLA graph recompilation.
+                eval_m = SongyanLM(cfg)
+                eval_m.load_state_dict(cpu_state_dict())
+                rep = evaluate_ime(eval_m, tokenizer, args.eval_path)
+                del eval_m
+            else:
+                rep = evaluate_ime(model, tokenizer, args.eval_path)
             rep["val_ce"] = val_ce
             rep["val_ppl"] = val_ppl
             print(f"[eval @ step {step}] val_ce={val_ce} val_ppl={val_ppl} | {json.dumps(rep, ensure_ascii=False)}", flush=True)
@@ -335,11 +458,21 @@ def train(args: argparse.Namespace) -> None:
             )
             model.train()
 
+    sd_cpu = cpu_state_dict()
     ckpt_path = out_dir / "songyan_lm.pt"
-    torch.save({"config": cfg.__dict__, "state_dict": model.state_dict()}, ckpt_path)
+    torch.save({"config": cfg.__dict__, "state_dict": sd_cpu}, ckpt_path)
+    if args.no_export_sylm:
+        print(f"[done] Saved checkpoint {ckpt_path} (--no-export-sylm set)", flush=True)
+        return
     tag = "q4" if cfg.use_qat_int4 else "int8"
     sylm_path = out_dir / f"songyan_lm_{tag}.sylm"
-    export_info = export_sylm(model, tokenizer, sylm_path)
+    if is_xla:
+        export_m = SongyanLM(cfg)
+        export_m.load_state_dict(sd_cpu)
+        export_info = export_sylm(export_m, tokenizer, sylm_path)
+        del export_m
+    else:
+        export_info = export_sylm(model, tokenizer, sylm_path)
     print(f"[done] Exported .sylm: {export_info}", flush=True)
 
 
@@ -347,6 +480,10 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--out-dir", type=str, default="artifacts/v3")
     p.add_argument("--reuse-data-dir", type=str, default="")
+    p.add_argument("--cooldown-tokens-path", type=str, default="")
+    p.add_argument("--cooldown-ratio", type=float, default=0.10)
+    p.add_argument("--val-tokens-path", type=str, default="")
+    p.add_argument("--eval-blocklist", type=str, default="")
     p.add_argument("--eval-path", type=str, default="eval/benchmark_cases.json")
     p.add_argument("--vocab-size", type=int, default=8192)
     p.add_argument("--d-model", type=int, default=384)
@@ -356,6 +493,7 @@ def main() -> None:
     p.add_argument("--d-ff", type=int, default=1024)
     p.add_argument("--seq-len", type=int, default=128)
     p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--steps", type=int, default=8000)
     p.add_argument("--lr", type=float, default=1.5e-3)
     p.add_argument("--sn-weight", type=float, default=0.05)
@@ -372,6 +510,10 @@ def main() -> None:
     p.add_argument("--use-mtp", action="store_true")
     p.add_argument("--use-value-residual", action="store_true")
     p.add_argument("--progressive-qat-ratio", type=float, default=0.70)
+    p.add_argument("--teacher-ckpt", type=str, default="", help="Optional frozen Teacher .pt checkpoint for Stage-1 token-level KL distillation")
+    p.add_argument("--distill-alpha", type=float, default=0.50, help="Blend weight on token-level Teacher KL loss when --teacher-ckpt is set")
+    p.add_argument("--distill-temp", type=float, default=1.50, help="Softmax temperature T for token-level Teacher KL distillation")
+    p.add_argument("--no-export-sylm", action="store_true")
     p.add_argument("--compile", action="store_true")
     train(p.parse_args())
 
