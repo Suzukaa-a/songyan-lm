@@ -805,8 +805,39 @@ class SongyanLmPredictor : public rime::Processor {
     if (n <= 0) return;
     st.last_predictions.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
-      if (raw[i].text[0] != '\0') {
-        st.last_predictions.emplace_back(raw[i].text);
+      if (raw[i].text[0] == '\0') continue;
+      const unsigned char* p = reinterpret_cast<const unsigned char*>(raw[i].text);
+      size_t len = std::strlen(raw[i].text);
+      bool valid_utf8 = true;
+      for (size_t j = 0; j < len;) {
+        unsigned char b0 = p[j];
+        if (b0 < 0x80) {
+          if (b0 < 0x20 || b0 == 0x7F) { valid_utf8 = false; break; }
+          j += 1;
+        } else if ((b0 & 0xE0) == 0xC0) {
+          if (j + 2 > len || (p[j + 1] & 0xC0) != 0x80) { valid_utf8 = false; break; }
+          j += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+          if (j + 3 > len || (p[j + 1] & 0xC0) != 0x80 || (p[j + 2] & 0xC0) != 0x80) {
+            valid_utf8 = false;
+            break;
+          }
+          if (b0 == 0xEF && p[j + 1] == 0xBF && p[j + 2] == 0xBD) { valid_utf8 = false; break; }
+          j += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+          if (j + 4 > len || (p[j + 1] & 0xC0) != 0x80 || (p[j + 2] & 0xC0) != 0x80 ||
+              (p[j + 3] & 0xC0) != 0x80) {
+            valid_utf8 = false;
+            break;
+          }
+          j += 4;
+        } else {
+          valid_utf8 = false;
+          break;
+        }
+      }
+      if (valid_utf8) {
+        st.last_predictions.emplace_back(raw[i].text, len);
       }
     }
     if (st.last_predictions.empty()) return;

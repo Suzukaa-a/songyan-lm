@@ -107,6 +107,41 @@ int main(int argc, char** argv) {
     std::printf("  pred[%d] %-12s -> %.4f\n", i, preds[i].text, preds[i].score);
   }
 
+  // Regression: rare Cantonese UTF-8 context ("我哋") must never emit broken UTF-8 / U+FFFD predictions
+  const char* yue_ctx = "我哋";
+  sylm_session_set_context(sess, yue_ctx, std::strlen(yue_ctx));
+  sylm_prediction_t yue_preds[8] = {};
+  int n_yue = sylm_predict_next(sess, 4, 3, 8, yue_preds);
+  std::printf("[yue] context: %s (n=%d)\n", yue_ctx, n_yue);
+  for (int i = 0; i < n_yue; ++i) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(yue_preds[i].text);
+    size_t len = std::strlen(yue_preds[i].text);
+    for (size_t j = 0; j < len;) {
+      unsigned char b0 = p[j];
+      size_t clen = 0;
+      if (b0 < 0x80) clen = 1;
+      else if ((b0 & 0xE0) == 0xC0) clen = 2;
+      else if ((b0 & 0xF0) == 0xE0) clen = 3;
+      else if ((b0 & 0xF8) == 0xF0) clen = 4;
+      if (clen == 0 || j + clen > len) {
+        std::fprintf(stderr, "FAIL: invalid UTF-8 byte in prediction %d\n", i);
+        return 5;
+      }
+      for (size_t k = 1; k < clen; ++k) {
+        if ((p[j + k] & 0xC0) != 0x80) {
+          std::fprintf(stderr, "FAIL: invalid UTF-8 continuation in prediction %d\n", i);
+          return 5;
+        }
+      }
+      if (clen == 3 && b0 == 0xEF && p[j + 1] == 0xBF && p[j + 2] == 0xBD) {
+        std::fprintf(stderr, "FAIL: U+FFFD replacement char in prediction %d\n", i);
+        return 5;
+      }
+      j += clen;
+    }
+    std::printf("  yue_pred[%d] %-12s -> %.4f\n", i, yue_preds[i].text, yue_preds[i].score);
+  }
+
   // Benchmark Code-Switching Rerank
   const char* csw_ctx = "这个 token 已经过期了，帮我 ";
   sylm_session_set_context(sess, csw_ctx, std::strlen(csw_ctx));
