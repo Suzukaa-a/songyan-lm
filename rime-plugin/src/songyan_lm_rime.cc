@@ -1948,8 +1948,56 @@ SYLM_API void sylm_rime_set_pending_keys(int pending_keys) {
 SYLM_API int sylm_rime_set_context(const char* utf8_before_cursor, size_t byte_len) {
   auto& st = state();
   if (!st.session || !st.enabled.load(std::memory_order_acquire)) return 0;
-  st.context_utf8.assign(utf8_before_cursor ? utf8_before_cursor : "", byte_len);
-  TrimUtf8Prefix(st.context_utf8, kMaxContextBytes);
+  std::string incoming(utf8_before_cursor ? utf8_before_cursor : "", byte_len);
+
+  // Deduplicate and preserve sliding-window KV-cache across host echo callbacks:
+  // after OnCommitFromNotifier already advanced st.context_utf8 (and transferred cand_pool KV),
+  // UIKit/Android may fire a delayed context sync with a fixed-length trailing slice (e.g. 96 chars).
+  // Skipping exact/suffix-identical echoes or appending only the delta avoids thrashing the cache.
+  if (!incoming.empty() && !st.context_utf8.empty()) {
+    if (incoming == st.context_utf8) {
+      return static_cast<int>(st.context_utf8.size());
+    }
+    const size_t min_len = std::min(incoming.size(), st.context_utf8.size());
+    if (min_len >= 48) {
+      if (st.context_utf8.size() > incoming.size() &&
+          st.context_utf8.compare(st.context_utf8.size() - incoming.size(), incoming.size(),
+                                  incoming) == 0) {
+        return static_cast<int>(st.context_utf8.size());
+      }
+      if (incoming.size() > st.context_utf8.size() &&
+          incoming.compare(incoming.size() - st.context_utf8.size(), st.context_utf8.size(),
+                           st.context_utf8) == 0) {
+        return static_cast<int>(st.context_utf8.size());
+      }
+    }
+    // Check if incoming overlaps the tail of st.context_utf8 (>= 24 bytes) with a new suffix:
+    // append only the delta so sylm_session_set_context stays on the incremental KV-cache path.
+    constexpr size_t kMinOverlap = 24;
+    if (st.context_utf8.size() >= kMinOverlap && incoming.size() > kMinOverlap) {
+      const size_t probe_len = std::min<size_t>(48, st.context_utf8.size());
+      const std::string tail_probe = st.context_utf8.substr(st.context_utf8.size() - probe_len);
+      size_t pos = incoming.rfind(tail_probe);
+      if (pos != std::string::npos) {
+        size_t delta_start = pos + probe_len;
+        if (delta_start < incoming.size()) {
+          st.context_utf8.append(incoming, delta_start, incoming.size() - delta_start);
+          if (st.context_utf8.size() > kMaxContextBytes) {
+            TrimUtf8Prefix(st.context_utf8, kTrimContextBytes);
+          }
+          st.last_commit_record = nullptr;
+          return sylm_session_set_context(st.session, st.context_utf8.data(),
+                                          st.context_utf8.size());
+        }
+        return static_cast<int>(st.context_utf8.size());
+      }
+    }
+  }
+
+  st.context_utf8 = std::move(incoming);
+  if (st.context_utf8.size() > kMaxContextBytes) {
+    TrimUtf8Prefix(st.context_utf8, kTrimContextBytes);
+  }
   st.last_commit_record = nullptr;
   return sylm_session_set_context(st.session, st.context_utf8.data(), st.context_utf8.size());
 }
