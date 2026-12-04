@@ -1460,7 +1460,7 @@ struct sylm_session {
 
   // Cross-keystroke persistent candidate prefix-trie KV-cache (invalidated when context changes
   // and released on sylm_session_trim_memory() to keep iOS Jetsam RAM bounded).
-  static constexpr uint32_t kMaxCandCacheNodes = 192;
+  static constexpr uint32_t kMaxCandCacheNodes = 256;
   BeamPool cand_pool;
   std::unordered_map<uint64_t, int32_t> cand_edge_to_node;
   std::vector<float> cand_hiddens;
@@ -2391,7 +2391,67 @@ SYLM_API int sylm_session_set_context(sylm_session_t* session, const char* utf8_
   if (common == ids.size() && common == session->cached_ids.size()) {
     return static_cast<int>(ids.size());
   }
+
+  // Zero-compute commit KV-cache transfer: on a pure context append (the 99% commit hot path),
+  // promote any already-computed prefix tokens from `cand_pool` directly into `k_cache/v_cache/conv_hist`
+  // before clearing ephemeral caches. Turns a 10-char commit from 10 forward steps into 0-1 steps!
+  bool transferred_final = false;
+  if (common == session->cached_ids.size() && common < ids.size() && session->cand_pool_valid &&
+      !session->cand_pool.nodes.empty()) {
+    session->ensure_caches();
+    const auto& h = session->model->hdr;
+    const uint32_t D = h.d_model;
+    const uint32_t KVD = session->model->kv_dim;
+    const uint32_t max_nodes = session->cand_pool.max_nodes;
+    int32_t cur_parent = -1;
+    int32_t last_nid = -1;
+    size_t promoted = 0;
+    for (size_t u = common; u < ids.size(); ++u) {
+      uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(cur_parent + 1)) << 32) |
+                     static_cast<uint64_t>(ids[u]);
+      auto it = session->cand_edge_to_node.find(key);
+      if (it == session->cand_edge_to_node.end()) break;
+      int32_t nid = it->second;
+      if (nid < 0 || static_cast<uint32_t>(nid) >= session->cand_pool.nodes.size()) break;
+      if (session->cand_pool.nodes[nid].pos != static_cast<uint32_t>(u)) break;
+      for (uint32_t l = 0; l < h.n_layers; ++l) {
+        const size_t dst_kv = (static_cast<size_t>(l) * h.max_seq_len + u) * KVD;
+        const size_t src_kv =
+            (static_cast<size_t>(l) * max_nodes + static_cast<size_t>(nid)) * KVD;
+        std::memcpy(session->k_cache.data() + dst_kv, session->cand_pool.k_pool.data() + src_kv,
+                    static_cast<size_t>(KVD) * sizeof(uint16_t));
+        std::memcpy(session->v_cache.data() + dst_kv, session->cand_pool.v_pool.data() + src_kv,
+                    static_cast<size_t>(KVD) * sizeof(uint16_t));
+        if (session->model->use_conv1d) {
+          const size_t dst_c = (static_cast<size_t>(l) * h.max_seq_len + u) * D;
+          const size_t src_c =
+              (static_cast<size_t>(l) * max_nodes + static_cast<size_t>(nid)) * D;
+          std::memcpy(session->conv_hist.data() + dst_c,
+                      session->cand_pool.conv_pool.data() + src_c,
+                      static_cast<size_t>(D) * sizeof(uint16_t));
+        }
+      }
+      cur_parent = nid;
+      last_nid = nid;
+      ++promoted;
+    }
+    if (promoted > 0) {
+      common += promoted;
+      if (common == ids.size() && last_nid >= 0 &&
+          static_cast<size_t>(last_nid + 1) * D <= session->cand_hiddens.size()) {
+        std::memcpy(session->last_hidden.data(),
+                    session->cand_hiddens.data() + static_cast<size_t>(last_nid) * D,
+                    static_cast<size_t>(D) * sizeof(float));
+        transferred_final = true;
+      }
+    }
+  }
+
   session->invalidate_ephemeral_caches();
+  if (transferred_final) {
+    session->cached_ids = std::move(ids);
+    return static_cast<int>(session->cached_ids.size());
+  }
   if (common == ids.size() && common > 0) {
     common = ids.size() - 1;
   }
@@ -3090,6 +3150,401 @@ SYLM_API int sylm_generate_from_pinyin(sylm_session_t* session, const char* cons
     beams = std::move(next_beams);
   }
   return 0;
+}
+
+SYLM_API int sylm_score_token_profile(sylm_session_t* session, const char* candidate_utf8,
+                                      float* out_char_scores, size_t max_chars) {
+  if (!session || !session->model || !candidate_utf8 || !out_char_scores || max_chars == 0) {
+    return -1;
+  }
+  if (candidate_utf8[0] == '\0') return 0;
+  if (session->cached_ids.empty()) {
+    sylm_session_set_context(session, "", 0);
+  }
+
+  const sylm_model* m = session->model;
+  const uint32_t base_pos = static_cast<uint32_t>(session->cached_ids.size());
+  const uint32_t max_seq = m->hdr.max_seq_len;
+  const uint32_t avail = (max_seq > base_pos) ? (max_seq - base_pos) : 1;
+  const uint32_t D = m->hdr.d_model;
+
+  // Tokenize identically to `m->encode(candidate_utf8, false)` while recording how many tokens
+  // correspond to each UTF-8 codepoint (1 token for normal Hanzi, 1..4 for rare byte fallbacks).
+  std::vector<uint32_t> tokens;
+  std::vector<size_t> char_tok_counts;
+  const uint8_t* raw = reinterpret_cast<const uint8_t*>(candidate_utf8);
+  const size_t nbytes = std::strlen(candidate_utf8);
+  size_t i = 0;
+  while (i < nbytes && tokens.size() < avail) {
+    uint8_t b0 = raw[i];
+    if (b0 < 0x80) {
+      size_t limit = std::min(m->max_ascii_len, nbytes - i);
+      bool matched = false;
+      for (size_t l = limit; l >= 2; --l) {
+        std::string key(reinterpret_cast<const char*>(raw + i), l);
+        auto it = m->ascii_map.find(key);
+        if (it != m->ascii_map.end()) {
+          tokens.push_back(it->second);
+          // Attribute an ASCII multi-byte token to its first codepoint and 0 to the rest so
+          // output length stays aligned with UTF-8 codepoint count.
+          char_tok_counts.push_back(1);
+          for (size_t k = 1; k < l; ++k) char_tok_counts.push_back(0);
+          i += l;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        tokens.push_back(kByteOffset + b0);
+        char_tok_counts.push_back(1);
+        i += 1;
+      }
+    } else {
+      size_t seq_len = 1;
+      if ((b0 & 0xE0) == 0xC0) seq_len = 2;
+      else if ((b0 & 0xF0) == 0xE0) seq_len = 3;
+      else if ((b0 & 0xF8) == 0xF0) seq_len = 4;
+      if (i + seq_len <= nbytes) {
+        std::string key(reinterpret_cast<const char*>(raw + i), seq_len);
+        auto it = m->unicode_map.find(key);
+        if (it != m->unicode_map.end()) {
+          tokens.push_back(it->second);
+          char_tok_counts.push_back(1);
+          i += seq_len;
+          continue;
+        }
+        size_t added = 0;
+        for (size_t k = 0; k < seq_len && tokens.size() < avail; ++k) {
+          tokens.push_back(kByteOffset + raw[i + k]);
+          ++added;
+        }
+        char_tok_counts.push_back(added);
+        i += seq_len;
+      } else {
+        tokens.push_back(kByteOffset + b0);
+        char_tok_counts.push_back(1);
+        i += 1;
+      }
+    }
+  }
+  if (tokens.empty()) return 0;
+
+  // Ensure cand_pool contains tokens[0 .. tokens.size() - 2] (0 forward passes on cache hit).
+  const auto& hdr = m->hdr;
+  constexpr uint32_t kCap = sylm_session::kMaxCandCacheNodes;
+  session->cand_pool.ensure_capacity(kCap, hdr.n_layers, m->kv_dim, D, m->use_conv1d);
+  if (!session->cand_pool_valid) {
+    session->cand_pool.nodes.clear();
+    session->cand_edge_to_node.clear();
+    session->cand_hiddens.clear();
+    session->cand_pool_valid = true;
+  }
+
+  std::vector<int32_t> parents(tokens.size(), -1);
+  auto ensure_nodes = [&]() -> int32_t {
+    const uint32_t old_n = static_cast<uint32_t>(session->cand_pool.nodes.size());
+    std::vector<sylm_session::TrieNode> added_nodes;
+    std::vector<std::pair<uint64_t, int32_t>> added_edges;
+    int32_t cur_parent = -1;
+    for (size_t j = 0; j < tokens.size(); ++j) {
+      parents[j] = cur_parent;
+      if (j + 1 < tokens.size()) {
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(cur_parent + 1)) << 32) |
+                       static_cast<uint64_t>(tokens[j]);
+        auto it = session->cand_edge_to_node.find(key);
+        if (it != session->cand_edge_to_node.end()) {
+          cur_parent = it->second;
+        } else {
+          if (old_n + added_nodes.size() >= kCap) {
+            for (const auto& kv : added_edges) session->cand_edge_to_node.erase(kv.first);
+            return -1;
+          }
+          int32_t nid = static_cast<int32_t>(old_n + added_nodes.size());
+          added_nodes.push_back({tokens[j], base_pos + static_cast<uint32_t>(j), cur_parent});
+          session->cand_edge_to_node.emplace(key, nid);
+          added_edges.emplace_back(key, nid);
+          cur_parent = nid;
+        }
+      }
+    }
+    for (const auto& nd : added_nodes) session->cand_pool.nodes.push_back(nd);
+    return static_cast<int32_t>(added_nodes.size());
+  };
+
+  uint32_t start_idx = static_cast<uint32_t>(session->cand_pool.nodes.size());
+  int32_t n_new = ensure_nodes();
+  if (n_new < 0 && start_idx > 0) {
+    session->cand_pool.nodes.clear();
+    session->cand_edge_to_node.clear();
+    session->cand_hiddens.clear();
+    start_idx = 0;
+    n_new = ensure_nodes();
+  }
+  if (n_new < 0) return -1;
+  if (n_new > 0) {
+    const uint32_t total_n = static_cast<uint32_t>(session->cand_pool.nodes.size());
+    session->cand_hiddens.resize(static_cast<size_t>(total_n) * D);
+    session->step_pool_batch(session->cand_pool, start_idx, static_cast<uint32_t>(n_new), base_pos,
+                             session->cand_hiddens.data() + static_cast<size_t>(start_idx) * D);
+  }
+
+  size_t tok_cursor = 0;
+  size_t out_n = std::min(char_tok_counts.size(), max_chars);
+  for (size_t c = 0; c < out_n; ++c) {
+    size_t cnt = char_tok_counts[c];
+    float sum = 0.0f;
+    for (size_t k = 0; k < cnt && tok_cursor < tokens.size(); ++k, ++tok_cursor) {
+      int32_t par = parents[tok_cursor];
+      const float* h_ptr =
+          (par < 0) ? session->last_hidden.data()
+                    : (session->cand_hiddens.data() + static_cast<size_t>(par) * D);
+      sum += session->score_single_token_sn(h_ptr, tokens[tok_cursor]);
+    }
+    out_char_scores[c] = sum;
+  }
+  return static_cast<int>(out_n);
+}
+
+SYLM_API int sylm_patch_span(sylm_session_t* session, const char* prefix_utf8,
+                             const char* const* allowed_chars_utf8,
+                             const float* const* allowed_penalties, size_t span_len,
+                             const char* suffix_utf8, int beam_width, int top_k,
+                             sylm_hypothesis_t* out_hyps) {
+  if (!session || !session->model || !allowed_chars_utf8 || !out_hyps) return 0;
+  if (span_len == 0 || span_len > 6 || top_k <= 0) return 0;
+  if (session->cached_ids.empty()) {
+    sylm_session_set_context(session, "", 0);
+  }
+
+  const sylm_model* m = session->model;
+  const uint32_t base_pos = static_cast<uint32_t>(session->cached_ids.size());
+  const uint32_t D = m->hdr.d_model;
+  const auto& hdr = m->hdr;
+  constexpr uint32_t kCap = sylm_session::kMaxCandCacheNodes;
+
+  beam_width = std::clamp(beam_width, 1, 8);
+  top_k = std::clamp(top_k, 1, beam_width);
+
+  const std::string prefix_str = prefix_utf8 ? std::string(prefix_utf8) : std::string();
+  const std::string suffix_str = suffix_utf8 ? std::string(suffix_utf8) : std::string();
+  std::vector<uint32_t> prefix_ids =
+      prefix_str.empty() ? std::vector<uint32_t>{} : m->encode(prefix_str, /*add_bos=*/false);
+  std::vector<uint32_t> suffix_ids =
+      suffix_str.empty() ? std::vector<uint32_t>{} : m->encode(suffix_str, /*add_bos=*/false);
+
+  const size_t total_seq = prefix_ids.size() + span_len + suffix_ids.size();
+  if (base_pos + total_seq >= hdr.max_seq_len) return 0;
+
+  // Parse allowed single-char token IDs & optional per-char prior penalties per span step.
+  struct AllowedEntry {
+    uint32_t tid;
+    float penalty;
+  };
+  std::vector<std::vector<AllowedEntry>> allowed_by_step(span_len);
+  for (size_t s = 0; s < span_len; ++s) {
+    const char* raw = allowed_chars_utf8[s];
+    if (!raw || raw[0] == '\0') return 0;
+    const float* pens = allowed_penalties ? allowed_penalties[s] : nullptr;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(raw);
+    const size_t n = std::strlen(raw);
+    std::unordered_map<uint32_t, float> best_pen;
+    size_t cp_idx = 0;
+    for (size_t i = 0; i < n;) {
+      uint8_t b0 = p[i];
+      size_t clen = 1;
+      if ((b0 & 0xE0) == 0xC0) clen = 2;
+      else if ((b0 & 0xF0) == 0xE0) clen = 3;
+      else if ((b0 & 0xF8) == 0xF0) clen = 4;
+      if (i + clen <= n) {
+        std::string ch(raw + i, clen);
+        auto uit = m->unicode_map.find(ch);
+        if (uit != m->unicode_map.end()) {
+          float pen = pens ? pens[cp_idx] : 0.0f;
+          auto bit = best_pen.find(uit->second);
+          if (bit == best_pen.end() || pen > bit->second) {
+            best_pen[uit->second] = pen;
+          }
+        }
+      }
+      i += clen;
+      ++cp_idx;
+    }
+    if (best_pen.empty()) return 0;
+    auto& dst = allowed_by_step[s];
+    dst.reserve(best_pen.size());
+    for (const auto& kv : best_pen) dst.push_back({kv.first, kv.second});
+    std::sort(dst.begin(), dst.end(),
+              [](const AllowedEntry& a, const AllowedEntry& b) { return a.tid < b.tid; });
+  }
+
+  // Reserve room in cand_pool without evicting unless required.
+  session->cand_pool.ensure_capacity(kCap, hdr.n_layers, m->kv_dim, D, m->use_conv1d);
+  if (!session->cand_pool_valid) {
+    session->cand_pool.nodes.clear();
+    session->cand_edge_to_node.clear();
+    session->cand_hiddens.clear();
+    session->cand_pool_valid = true;
+  }
+  const size_t worst_needed =
+      prefix_ids.size() + static_cast<size_t>(beam_width) * (span_len + suffix_ids.size()) + 4;
+  if (worst_needed >= kCap) return 0;
+  if (session->cand_pool.nodes.size() + worst_needed >= kCap) {
+    session->cand_pool.nodes.clear();
+    session->cand_edge_to_node.clear();
+    session->cand_hiddens.clear();
+  }
+
+  // Helper: insert a single (parent, tid, abs_pos) edge into cand_pool if missing, queuing it.
+  auto get_or_queue_node = [&](int32_t parent_id, uint32_t tid, uint32_t abs_pos,
+                               uint32_t& queued_start, uint32_t& queued_count) -> int32_t {
+    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(parent_id + 1)) << 32) |
+                   static_cast<uint64_t>(tid);
+    auto it = session->cand_edge_to_node.find(key);
+    if (it != session->cand_edge_to_node.end()) return it->second;
+    int32_t nid = static_cast<int32_t>(session->cand_pool.nodes.size());
+    if (queued_count == 0) queued_start = static_cast<uint32_t>(nid);
+    session->cand_pool.nodes.push_back({tid, abs_pos, parent_id});
+    session->cand_edge_to_node.emplace(key, nid);
+    ++queued_count;
+    return nid;
+  };
+  auto flush_queued = [&](uint32_t queued_start, uint32_t queued_count) {
+    if (queued_count == 0) return;
+    const uint32_t total_n = static_cast<uint32_t>(session->cand_pool.nodes.size());
+    session->cand_hiddens.resize(static_cast<size_t>(total_n) * D);
+    session->step_pool_batch(session->cand_pool, queued_start, queued_count, base_pos,
+                             session->cand_hiddens.data() + static_cast<size_t>(queued_start) * D);
+  };
+
+  // 1. Anchor onto prefix in cand_pool (0 forward passes when already cached from Tier-1!)
+  int32_t prefix_node_id = -1;
+  std::vector<int32_t> prefix_parents(prefix_ids.size(), -1);
+  {
+    uint32_t q_start = 0, q_cnt = 0;
+    for (size_t j = 0; j < prefix_ids.size(); ++j) {
+      prefix_parents[j] = prefix_node_id;
+      prefix_node_id =
+          get_or_queue_node(prefix_node_id, prefix_ids[j], base_pos + static_cast<uint32_t>(j),
+                            q_start, q_cnt);
+    }
+    flush_queued(q_start, q_cnt);
+  }
+  float prefix_score = 0.0f;
+  for (size_t j = 0; j < prefix_ids.size(); ++j) {
+    const float* h_ptr =
+        (prefix_parents[j] < 0)
+            ? session->last_hidden.data()
+            : (session->cand_hiddens.data() + static_cast<size_t>(prefix_parents[j]) * D);
+    prefix_score += session->score_single_token_sn(h_ptr, prefix_ids[j]);
+  }
+
+  // 2. Narrow constrained beam search over ONLY `span_len` positions (reusing cand_pool!)
+  struct PatchBeam {
+    float score = 0.0f;
+    int32_t node_id = -1;
+    std::vector<uint32_t> seq;
+  };
+  std::vector<PatchBeam> beams(1);
+  beams[0].score = prefix_score;
+  beams[0].node_id = prefix_node_id;
+
+  struct CandExp {
+    float score;
+    int32_t parent_node;
+    uint32_t tid;
+    size_t parent_beam;
+  };
+  std::vector<CandExp> exps;
+  std::vector<float> step_scores;
+
+  for (size_t s = 0; s < span_len; ++s) {
+    const auto& allowed = allowed_by_step[s];
+    step_scores.resize(allowed.size());
+    exps.clear();
+    for (size_t bi = 0; bi < beams.size(); ++bi) {
+      const float* bh =
+          (beams[bi].node_id < 0)
+              ? session->last_hidden.data()
+              : (session->cand_hiddens.data() + static_cast<size_t>(beams[bi].node_id) * D);
+      for (size_t mi = 0; mi < allowed.size(); ++mi) {
+        step_scores[mi] = session->score_single_token_sn(bh, allowed[mi].tid) + allowed[mi].penalty;
+      }
+      std::vector<size_t> idxs(allowed.size());
+      for (size_t mi = 0; mi < allowed.size(); ++mi) idxs[mi] = mi;
+      size_t k_take = std::min<size_t>(static_cast<size_t>(beam_width), allowed.size());
+      std::partial_sort(idxs.begin(), idxs.begin() + k_take, idxs.end(),
+                        [&](size_t a, size_t b) { return step_scores[a] > step_scores[b]; });
+      for (size_t j = 0; j < k_take; ++j) {
+        size_t mi = idxs[j];
+        exps.push_back({beams[bi].score + step_scores[mi], beams[bi].node_id, allowed[mi].tid, bi});
+      }
+    }
+    std::sort(exps.begin(), exps.end(),
+              [](const CandExp& a, const CandExp& b) { return a.score > b.score; });
+    size_t keep = std::min<size_t>(static_cast<size_t>(beam_width), exps.size());
+
+    const bool need_hidden_after = (s + 1 < span_len) || !suffix_ids.empty();
+    const uint32_t abs_pos = base_pos + static_cast<uint32_t>(prefix_ids.size() + s);
+    uint32_t q_start = 0, q_cnt = 0;
+    std::vector<PatchBeam> next_beams(keep);
+    for (size_t i = 0; i < keep; ++i) {
+      next_beams[i].score = exps[i].score;
+      next_beams[i].seq = beams[exps[i].parent_beam].seq;
+      next_beams[i].seq.push_back(exps[i].tid);
+      if (need_hidden_after) {
+        next_beams[i].node_id =
+            get_or_queue_node(exps[i].parent_node, exps[i].tid, abs_pos, q_start, q_cnt);
+      }
+    }
+    if (need_hidden_after) flush_queued(q_start, q_cnt);
+    beams = std::move(next_beams);
+  }
+
+  // 3. Evaluate right-context `suffix_ids` across all surviving beams in ONE batched Trie-GEMM pass.
+  if (!suffix_ids.empty()) {
+    std::vector<std::vector<int32_t>> suf_parents(beams.size(),
+                                                  std::vector<int32_t>(suffix_ids.size(), -1));
+    uint32_t q_start = 0, q_cnt = 0;
+    const uint32_t suf_base_pos = base_pos + static_cast<uint32_t>(prefix_ids.size() + span_len);
+    for (size_t bi = 0; bi < beams.size(); ++bi) {
+      int32_t cur = beams[bi].node_id;
+      for (size_t j = 0; j < suffix_ids.size(); ++j) {
+        suf_parents[bi][j] = cur;
+        if (j + 1 < suffix_ids.size()) {
+          cur = get_or_queue_node(cur, suffix_ids[j], suf_base_pos + static_cast<uint32_t>(j),
+                                  q_start, q_cnt);
+        }
+      }
+    }
+    flush_queued(q_start, q_cnt);
+    for (size_t bi = 0; bi < beams.size(); ++bi) {
+      float suf_score = 0.0f;
+      for (size_t j = 0; j < suffix_ids.size(); ++j) {
+        int32_t par = suf_parents[bi][j];
+        const float* h_ptr =
+            (par < 0) ? session->last_hidden.data()
+                      : (session->cand_hiddens.data() + static_cast<size_t>(par) * D);
+        suf_score += session->score_single_token_sn(h_ptr, suffix_ids[j]);
+      }
+      beams[bi].score += suf_score;
+    }
+    std::sort(beams.begin(), beams.end(),
+              [](const PatchBeam& a, const PatchBeam& b) { return a.score > b.score; });
+  }
+
+  // 4. Emit top_k full-sentence hypotheses.
+  int written = 0;
+  std::vector<std::string> emitted;
+  for (size_t i = 0; i < beams.size() && written < top_k; ++i) {
+    std::string full = prefix_str + m->decode(beams[i].seq) + suffix_str;
+    if (full.empty() || std::find(emitted.begin(), emitted.end(), full) != emitted.end()) continue;
+    emitted.push_back(full);
+    std::strncpy(out_hyps[written].text, full.c_str(), sizeof(out_hyps[written].text) - 1);
+    out_hyps[written].text[sizeof(out_hyps[written].text) - 1] = '\0';
+    out_hyps[written].score = beams[i].score;
+    ++written;
+  }
+  return written;
 }
 
 }  // extern "C"

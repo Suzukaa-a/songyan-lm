@@ -195,6 +195,98 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Test Mode 5a (sylm_score_token_profile) + Mode 5b (sylm_patch_span) on real typo + homophone cases
+  {
+    sylm_session_set_context(sess, "", 0);
+    const char* noisy_sent = "刚睡醒脑子还有点慢胡呢";
+    float full_sc = 0.0f;
+    sylm_score_candidates(sess, &noisy_sent, 1, &full_sc, 0);
+
+    float prof[32] = {};
+    auto tp0 = std::chrono::steady_clock::now();
+    int n_prof = sylm_score_token_profile(sess, noisy_sent, prof, 32);
+    auto tp1 = std::chrono::steady_clock::now();
+    double prof_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    if (n_prof != 11) {
+      std::fprintf(stderr, "FAIL: expected 11 char scores, got %d\n", n_prof);
+      return 7;
+    }
+    float prof_sum = 0.0f;
+    int worst_i = 0;
+    for (int i = 0; i < n_prof; ++i) {
+      prof_sum += prof[i];
+      if (prof[i] < prof[worst_i]) worst_i = i;
+    }
+    if (std::fabs(prof_sum - full_sc) > 1e-3f) {
+      std::fprintf(stderr, "FAIL: profile sum %.4f != full_score %.4f\n", prof_sum, full_sc);
+      return 7;
+    }
+    std::printf("[bench] Mode 5a profile (11 chars, cache hit): %.3f ms | sum=%.3f | worst_idx=%d (%.2f)\n",
+                prof_ms, prof_sum, worst_i, prof[worst_i]);
+
+    // Surgical 2-char patch on "慢胡" (mj->mi neighbor union + hu) with suffix "呢"
+    const char* p_allowed[2] = {"慢漫曼蔓迷米密秘觅咪", "胡湖护互糊乎虎呼"};
+    const float pen0[10] = {0.f, 0.f, 0.f, 0.f, -1.8f, -1.8f, -1.8f, -1.8f, -1.8f, -1.8f};
+    const float pen1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const float* p_pens[2] = {pen0, pen1};
+    sylm_hypothesis_t patch_hyps[4] = {};
+    auto ts0 = std::chrono::steady_clock::now();
+    int np = sylm_patch_span(sess, "刚睡醒脑子还有点", p_allowed, p_pens, 2, "呢", 4, 4, patch_hyps);
+    auto ts1 = std::chrono::steady_clock::now();
+    double patch_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+    std::printf("[bench] Mode 5b sylm_patch_span (prefix=8 cached, span=2, suf=1): %.3f ms (n=%d)\n",
+                patch_ms, np);
+    for (int i = 0; i < np; ++i) {
+      std::printf("  patch[%d] %-24s -> %.4f (delta=%.2f)\n", i, patch_hyps[i].text,
+                  patch_hyps[i].score, patch_hyps[i].score - full_sc);
+    }
+    if (np <= 0 || std::strcmp(patch_hyps[0].text, "刚睡醒脑子还有点迷糊呢") != 0) {
+      std::fprintf(stderr, "FAIL: expected surgical patch '刚睡醒脑子还有点迷糊呢', got '%s'\n",
+                   np > 0 ? patch_hyps[0].text : "(none)");
+      return 8;
+    }
+  }
+
+  // Test zero-compute commit KV-cache transfer (cand_pool -> k_cache/v_cache/conv_hist)
+  {
+    const char* base_ctx = "早上好，";
+    const char* cand_txt = "今天天气真不错";
+    const char* full_ctx = "早上好，今天天气真不错";
+
+    // Cold reference
+    sylm_session_trim_memory(sess);
+    sylm_session_set_context(sess, base_ctx, std::strlen(base_ctx));
+    auto tc0 = std::chrono::steady_clock::now();
+    sylm_session_set_context(sess, full_ctx, std::strlen(full_ctx));
+    auto tc1 = std::chrono::steady_clock::now();
+    double cold_commit_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+    sylm_prediction_t cold_preds[4] = {};
+    int nc = sylm_predict_next(sess, 4, 2, 4, cold_preds);
+
+    // Warm commit transfer: score candidate first so its prefix is in cand_pool, then commit
+    sylm_session_trim_memory(sess);
+    sylm_session_set_context(sess, base_ctx, std::strlen(base_ctx));
+    float sc = 0.0f;
+    sylm_score_candidates(sess, &cand_txt, 1, &sc, 0);
+    auto tw0 = std::chrono::steady_clock::now();
+    sylm_session_set_context(sess, full_ctx, std::strlen(full_ctx));
+    auto tw1 = std::chrono::steady_clock::now();
+    double warm_commit_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    sylm_prediction_t warm_preds[4] = {};
+    int nw = sylm_predict_next(sess, 4, 2, 4, warm_preds);
+
+    if (nc <= 0 || nw != nc || std::strcmp(cold_preds[0].text, warm_preds[0].text) != 0 ||
+        std::fabs(cold_preds[0].score - warm_preds[0].score) > 0.02f) {
+      std::fprintf(stderr, "FAIL: commit KV-cache transfer mismatch: cold=%s(%.4f) vs warm=%s(%.4f)\n",
+                   nc > 0 ? cold_preds[0].text : "", nc > 0 ? cold_preds[0].score : 0.0f,
+                   nw > 0 ? warm_preds[0].text : "", nw > 0 ? warm_preds[0].score : 0.0f);
+      return 9;
+    }
+    std::printf("[bench] Commit KV transfer (7 chars): cold=%.3f ms -> warm=%.3f ms (%.1fx faster, top=%s %.4f)\n",
+                cold_commit_ms, warm_commit_ms, cold_commit_ms / std::max(0.01, warm_commit_ms),
+                warm_preds[0].text, warm_preds[0].score);
+  }
+
   sylm_session_trim_memory(sess);
   sylm_session_free(sess);
   sylm_model_free(model);
