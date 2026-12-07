@@ -6,11 +6,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(SONGYAN_LM_ENABLE_AVX2 "Enable x86_64 AVX2/FMA SIMD kernels" ON)
 
+find_package(Threads REQUIRED)
+
 add_library(songyan_lm STATIC
     src/sylm_engine.cc
     src/sygr_engine.cc
 )
 target_include_directories(songyan_lm PUBLIC include)
+target_link_libraries(songyan_lm PUBLIC Threads::Threads)
 
 if(MSVC)
   target_compile_options(songyan_lm PRIVATE /O2 /W4)

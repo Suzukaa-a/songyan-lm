@@ -5,13 +5,20 @@
 #include "songyan_lm.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +61,15 @@
 #endif
 #define SYLM_RUNTIME_I8MM 1
 #endif
+#ifndef HWCAP2_SME
+#define HWCAP2_SME (1ULL << 23)
+#endif
+#ifndef HWCAP2_SME2
+#define HWCAP2_SME2 (1ULL << 37)
+#endif
+#endif
+#if defined(__ARM_FEATURE_SME)
+#include <arm_sme.h>
 #endif
 
 namespace {
@@ -188,6 +204,48 @@ struct LayerWeights {
 };
 
 inline float quantize_act(const float* x, int8_t* qx, uint32_t n) {
+#if defined(__aarch64__)
+  float32x4_t vmax0 = vdupq_n_f32(0.0f);
+  float32x4_t vmax1 = vdupq_n_f32(0.0f);
+  float32x4_t vmax2 = vdupq_n_f32(0.0f);
+  float32x4_t vmax3 = vdupq_n_f32(0.0f);
+  uint32_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x + i)));
+    vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x + i + 4)));
+    vmax2 = vmaxq_f32(vmax2, vabsq_f32(vld1q_f32(x + i + 8)));
+    vmax3 = vmaxq_f32(vmax3, vabsq_f32(vld1q_f32(x + i + 12)));
+  }
+  float max_abs = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+  for (; i < n; ++i) {
+    float a = std::fabs(x[i]);
+    if (a > max_abs) max_abs = a;
+  }
+  float scale = (max_abs > 1e-8f) ? (max_abs / 127.0f) : 1.0f;
+  float inv = 1.0f / scale;
+  float32x4_t vinv = vdupq_n_f32(inv);
+  int8x16_t vmin8 = vdupq_n_s8(-127);
+  int8x16_t vmax8 = vdupq_n_s8(127);
+  i = 0;
+  for (; i + 16 <= n; i += 16) {
+    int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
+    int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
+    int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
+    int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
+    int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+    int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+    int8x16_t q8 = vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23));
+    q8 = vminq_s8(vmaxq_s8(q8, vmin8), vmax8);
+    vst1q_s8(qx + i, q8);
+  }
+  for (; i < n; ++i) {
+    int v = static_cast<int>(std::lrintf(x[i] * inv));
+    if (v > 127) v = 127;
+    if (v < -127) v = -127;
+    qx[i] = static_cast<int8_t>(v);
+  }
+  return scale;
+#else
   float max_abs = 0.0f;
   for (uint32_t i = 0; i < n; ++i) {
     float a = std::fabs(x[i]);
@@ -202,6 +260,229 @@ inline float quantize_act(const float* x, int8_t* qx, uint32_t n) {
     qx[i] = static_cast<int8_t>(v);
   }
   return scale;
+#endif
+}
+
+inline void fp32_to_fp16_vec(const float* src, uint16_t* dst, uint32_t n) {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+  __fp16* d16 = reinterpret_cast<__fp16*>(dst);
+  uint32_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
+    float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
+    vst1q_f16(d16 + i, vcombine_f16(lo, hi));
+  }
+  for (; i < n; ++i) d16[i] = static_cast<__fp16>(src[i]);
+#else
+  for (uint32_t i = 0; i < n; ++i) dst[i] = fp32_to_fp16(src[i]);
+#endif
+}
+
+// Low-jitter persistent thread pool for 18M-50M CPU GEMM/GEMV parallelization.
+// Workers spin briefly between layers (zero OS wakeup jitter inside a forward pass) then park on a
+// condition variable so idle keyboard sessions consume zero CPU/battery.
+class SylmThreadPool {
+ public:
+  static SylmThreadPool& instance() {
+    static SylmThreadPool* pool = new SylmThreadPool();
+    return *pool;
+  }
+
+  uint32_t num_threads() const { return num_threads_; }
+
+  template <typename Fn>
+  void parallel_for_chunks(uint32_t total_units, uint32_t min_units_per_thread,
+                           uint32_t max_threads, Fn&& fn) {
+    uint32_t cap = std::min(num_threads_, max_threads);
+    if (cap <= 1 || total_units < min_units_per_thread * 2 || in_worker_) {
+      fn(0, total_units);
+      return;
+    }
+    uint32_t active = std::min(cap, total_units / min_units_per_thread);
+    if (active <= 1) {
+      fn(0, total_units);
+      return;
+    }
+    // Lock-free guard so concurrent sessions never race on the shared pool; a second concurrent
+    // caller simply executes inline without blocking or corrupting the active dispatch.
+    if (busy_.test_and_set(std::memory_order_acquire)) {
+      fn(0, total_units);
+      return;
+    }
+    struct BusyGuard {
+      std::atomic_flag& flag;
+      ~BusyGuard() { flag.clear(std::memory_order_release); }
+    } guard{busy_};
+    struct Ctx {
+      uint32_t total;
+      uint32_t active;
+      std::remove_reference_t<Fn>* fn;
+    } ctx{total_units, active, &fn};
+    dispatch(
+        active,
+        [](void* raw, uint32_t tid) {
+          const auto* c = static_cast<const Ctx*>(raw);
+          uint32_t begin = (c->total * tid) / c->active;
+          uint32_t end = (c->total * (tid + 1)) / c->active;
+          if (begin < end) (*c->fn)(begin, end);
+        },
+        &ctx);
+  }
+
+  template <typename Fn>
+  void parallel_for_chunks(uint32_t total_units, uint32_t min_units_per_thread, Fn&& fn) {
+    parallel_for_chunks(total_units, min_units_per_thread, num_threads_, std::forward<Fn>(fn));
+  }
+
+ private:
+  using TaskFn = void (*)(void*, uint32_t);
+  static inline thread_local bool in_worker_ = false;
+  uint32_t num_threads_ = 1;
+  std::vector<std::thread> workers_;
+  std::atomic<uint64_t> epoch_{0};
+  std::atomic<uint32_t> active_threads_{0};
+  std::atomic<uint32_t> done_count_{0};
+  std::atomic<uint32_t> sleeping_count_{0};
+  std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
+  TaskFn current_fn_ = nullptr;
+  void* current_ctx_ = nullptr;
+  std::mutex wake_mu_;
+  std::condition_variable wake_cv_;
+
+  SylmThreadPool() {
+    uint32_t n = resolve_thread_count();
+    num_threads_ = n;
+    if (n <= 1) return;
+    workers_.reserve(n - 1);
+    for (uint32_t tid = 1; tid < n; ++tid) {
+      workers_.emplace_back([this, tid]() { worker_loop(tid); });
+      workers_.back().detach();
+    }
+  }
+
+  static uint32_t resolve_thread_count() {
+    if (const char* env = std::getenv("SYLM_NUM_THREADS")) {
+      int v = std::atoi(env);
+      if (v >= 1 && v <= 8) return static_cast<uint32_t>(v);
+    }
+#if defined(__APPLE__)
+    // Prefer performance core count on Apple Silicon / iOS so E-cores don't bottleneck barriers.
+    int pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+      return std::min(4u, static_cast<uint32_t>(pcores));
+    }
+#endif
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw <= 2) return 1;
+    // Cap at 4 threads: 18M-50M models saturate memory bandwidth around 3-4 P-cores on mobile.
+    return std::min(4u, std::max(2u, hw / 2));
+  }
+
+  static inline void cpu_yield() {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+  }
+
+  void dispatch(uint32_t active, TaskFn fn, void* ctx) {
+    current_fn_ = fn;
+    current_ctx_ = ctx;
+    active_threads_.store(active, std::memory_order_relaxed);
+    done_count_.store(0, std::memory_order_relaxed);
+    uint64_t next_epoch = epoch_.load(std::memory_order_relaxed) + 1;
+    // seq_cst store paired with worker's seq_cst fetch_add on sleeping_count_ prevents lost wakeups.
+    epoch_.store(next_epoch, std::memory_order_seq_cst);
+    if (sleeping_count_.load(std::memory_order_seq_cst) > 0) {
+      std::lock_guard<std::mutex> lk(wake_mu_);
+      wake_cv_.notify_all();
+    }
+    // Main thread executes chunk 0 immediately.
+    fn(ctx, 0);
+    // Spin-wait briefly for workers; yield to OS scheduler if a worker was preempted to avoid
+    // livelock/priority inversion on mobile big.LITTLE SoCs.
+    const uint32_t wait_workers = num_threads_ - 1;
+    uint32_t spins = 0;
+    while (done_count_.load(std::memory_order_acquire) < wait_workers) {
+      if (++spins < 2000) {
+        cpu_yield();
+      } else {
+        std::this_thread::yield();
+        spins = 0;
+      }
+    }
+    current_fn_ = nullptr;
+    current_ctx_ = nullptr;
+  }
+
+  void worker_loop(uint32_t tid) {
+    in_worker_ = true;
+    uint64_t seen = 0;
+    for (;;) {
+      uint64_t cur = epoch_.load(std::memory_order_acquire);
+      if (cur == seen) {
+        // Short spin (~100-150 us) keeps consecutive layer GEMMs jitter-free without OS wakeup.
+        bool woke = false;
+        for (int s = 0; s < 4000; ++s) {
+          cpu_yield();
+          cur = epoch_.load(std::memory_order_acquire);
+          if (cur != seen) {
+            woke = true;
+            break;
+          }
+        }
+        if (!woke) {
+          std::unique_lock<std::mutex> lk(wake_mu_);
+          sleeping_count_.fetch_add(1, std::memory_order_seq_cst);
+          wake_cv_.wait(lk, [&]() { return epoch_.load(std::memory_order_seq_cst) != seen; });
+          sleeping_count_.fetch_sub(1, std::memory_order_relaxed);
+          cur = epoch_.load(std::memory_order_acquire);
+        }
+      }
+      seen = cur;
+      if (tid < active_threads_.load(std::memory_order_relaxed)) {
+        current_fn_(current_ctx_, tid);
+      }
+      done_count_.fetch_add(1, std::memory_order_release);
+    }
+  }
+};
+
+// Runtime detection for ARMv9.2+ SME / SME2 (Apple M4/A19+, Snapdragon/Dimensity ARMv9.2+).
+[[maybe_unused]] inline bool cpu_has_sme() {
+#if defined(__aarch64__) && defined(__APPLE__)
+  static const bool has = []() {
+    int val = 0;
+    size_t sz = sizeof(val);
+    return sysctlbyname("hw.optional.arm.FEAT_SME", &val, &sz, nullptr, 0) == 0 && val != 0;
+  }();
+  return has;
+#elif defined(__aarch64__) && defined(__linux__)
+  static const bool has = (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0;
+  return has;
+#else
+  return false;
+#endif
+}
+
+[[maybe_unused]] inline bool cpu_has_sme2() {
+#if defined(__aarch64__) && defined(__APPLE__)
+  static const bool has = []() {
+    int val = 0;
+    size_t sz = sizeof(val);
+    return sysctlbyname("hw.optional.arm.FEAT_SME2", &val, &sz, nullptr, 0) == 0 && val != 0;
+  }();
+  return has;
+#elif defined(__aarch64__) && defined(__linux__)
+  static const bool has = (getauxval(AT_HWCAP2) & HWCAP2_SME2) != 0;
+  return has;
+#else
+  return false;
+#endif
 }
 
 #if defined(SYLM_RUNTIME_DOTPROD)
@@ -477,58 +758,82 @@ inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
 #endif
 }
 
+inline void matvec_q_prequant(const QMatrix& mat, const float* x, const int8_t* qx, float x_scale,
+                              float* out) {
+  const uint32_t R = mat.rows;
+  const uint32_t C = mat.cols;
+#if defined(SYLM_RUNTIME_DOTPROD)
+  const bool use_dp = cpu_has_dotprod();
+#endif
+  auto run_range = [&](uint32_t r_begin, uint32_t r_end) {
+    if (mat.is_int4) {
+      const uint32_t n_groups = C / 32;
+      const size_t row_bytes = C / 2;
+#if defined(SYLM_RUNTIME_DOTPROD)
+      if (use_dp) {
+        for (uint32_t r = r_begin; r < r_end; ++r) {
+          if (r + 2 < r_end) {
+            __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
+          }
+          const float* sf32 =
+              mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
+          const uint16_t* sf16 =
+              mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+          out[r] = dot_q4_g32_row_dotprod(mat.data + static_cast<size_t>(r) * row_bytes, sf32, sf16,
+                                          qx, x_scale, C);
+        }
+        return;
+      }
+#endif
+      for (uint32_t r = r_begin; r < r_end; ++r) {
+        if (r + 2 < r_end) {
+          __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
+        }
+        const float* sf32 =
+            mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
+        const uint16_t* sf16 =
+            mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+        out[r] = dot_q4_g32_row(mat.data + static_cast<size_t>(r) * row_bytes, sf32, sf16, qx,
+                                x_scale, x, C);
+      }
+    } else {
+      const int8_t* idata = reinterpret_cast<const int8_t*>(mat.data);
+#if defined(SYLM_RUNTIME_DOTPROD)
+      if (use_dp) {
+        uint32_t r = r_begin;
+        for (; r + 1 < r_end; r += 2) {
+          dot_q8_2rows_dotprod(idata + static_cast<size_t>(r) * C, mat.scales[r],
+                               idata + static_cast<size_t>(r + 1) * C, mat.scales[r + 1], qx,
+                               x_scale, C, &out[r], &out[r + 1]);
+        }
+        for (; r < r_end; ++r) {
+          out[r] =
+              dot_q8_row_dotprod(idata + static_cast<size_t>(r) * C, mat.scales[r], qx, x_scale, C);
+        }
+        return;
+      }
+#endif
+      for (uint32_t r = r_begin; r < r_end; ++r) {
+        out[r] = dot_q8_row(idata + static_cast<size_t>(r) * C, mat.scales[r], qx, x_scale, x, C);
+      }
+    }
+  };
+  // Parallelize single-token GEMV only on large matrices where memory streaming amortizes the barrier.
+  const uint64_t work = static_cast<uint64_t>(R) * C;
+  if (work >= 600000ULL && R >= 256) {
+    uint32_t max_t = (work >= 1200000ULL) ? 4u : 2u;
+    SylmThreadPool::instance().parallel_for_chunks(R, 128, max_t, run_range);
+  } else {
+    run_range(0, R);
+  }
+}
+
 inline void matvec_q(const QMatrix& mat, const float* x, int8_t* qx_scratch, float* out) {
   float x_scale = 1.0f;
 #if defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_NEON) || defined(__AVX2__)
   x_scale = quantize_act(x, qx_scratch, mat.cols);
 #endif
-#if defined(SYLM_RUNTIME_DOTPROD)
-  const bool use_dp = cpu_has_dotprod();
-#endif
-  if (mat.is_int4) {
-    const uint32_t n_groups = mat.cols / 32;
-    const size_t row_bytes = mat.cols / 2;
-#if defined(SYLM_RUNTIME_DOTPROD)
-    if (use_dp) {
-      for (uint32_t r = 0; r < mat.rows; ++r) {
-        const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-        const uint16_t* sf16 =
-            mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-        out[r] = dot_q4_g32_row_dotprod(mat.data + static_cast<size_t>(r) * row_bytes, sf32, sf16,
-                                        qx_scratch, x_scale, mat.cols);
-      }
-      return;
-    }
-#endif
-    for (uint32_t r = 0; r < mat.rows; ++r) {
-      const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-      out[r] = dot_q4_g32_row(mat.data + static_cast<size_t>(r) * row_bytes, sf32, sf16, qx_scratch,
-                              x_scale, x, mat.cols);
-    }
-  } else {
-    const int8_t* idata = reinterpret_cast<const int8_t*>(mat.data);
-#if defined(SYLM_RUNTIME_DOTPROD)
-    if (use_dp) {
-      uint32_t r = 0;
-      for (; r + 1 < mat.rows; r += 2) {
-        dot_q8_2rows_dotprod(idata + static_cast<size_t>(r) * mat.cols, mat.scales[r],
-                             idata + static_cast<size_t>(r + 1) * mat.cols, mat.scales[r + 1],
-                             qx_scratch, x_scale, mat.cols, &out[r], &out[r + 1]);
-      }
-      for (; r < mat.rows; ++r) {
-        out[r] = dot_q8_row_dotprod(idata + static_cast<size_t>(r) * mat.cols, mat.scales[r],
-                                    qx_scratch, x_scale, mat.cols);
-      }
-      return;
-    }
-#endif
-    for (uint32_t r = 0; r < mat.rows; ++r) {
-      out[r] = dot_q8_row(idata + static_cast<size_t>(r) * mat.cols, mat.scales[r], qx_scratch,
-                          x_scale, x, mat.cols);
-    }
-  }
+  matvec_q_prequant(mat, x, qx_scratch, x_scale, out);
 }
 
 #if defined(SYLM_RUNTIME_DOTPROD)
@@ -628,11 +933,12 @@ inline void pack_activations_i8mm(const int8_t* qx_all, uint32_t N, uint32_t C, 
   }
 }
 
-// ARMv8.6-A I8MM (SMMLA) 2-row x 4-activation batched Q4_G32 GEMM:
+// ARMv8.6-A I8MM (SMMLA) 2-row x 4-activation batched Q4_G32 GEMM over row slice [r_begin, r_end).
 // Each vmmlaq_s32 executes 32 INT8 MACs with zero horizontal reduction overhead.
-SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
-                                   const int8_t* xpack, const float* xs_all, uint32_t N,
-                                   float* out_all) {
+SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
+                                         const int8_t* qx_all, const int8_t* xpack,
+                                         const float* xs_all, uint32_t N, uint32_t r_begin,
+                                         uint32_t r_end, float* out_all) {
   const uint32_t R = mat.rows;
   const uint32_t C = mat.cols;
   const uint32_t n_groups = C / 32;
@@ -650,8 +956,12 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
     const float32x2_t xs23_h = vld1_f32(xs_all + 2);
     const float32x4_t xs01 = vcombine_f32(xs01_h, xs01_h);
     const float32x4_t xs23 = vcombine_f32(xs23_h, xs23_h);
-    uint32_t r = 0;
-    for (; r + 1 < R; r += 2) {
+    uint32_t r = r_begin;
+    for (; r + 1 < r_end; r += 2) {
+      if (r + 3 < r_end) {
+        __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
+        __builtin_prefetch(mat.data + static_cast<size_t>(r + 3) * row_bytes, 0, 1);
+      }
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const uint8_t* w1 = w0 + row_bytes;
       const float* sf32_0 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
@@ -706,7 +1016,7 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
       out_all[static_cast<size_t>(2) * R + r + 1] = vgetq_lane_f32(f23, 2);
       out_all[static_cast<size_t>(3) * R + r + 1] = vgetq_lane_f32(f23, 3);
     }
-    if (r < R) {
+    if (r < r_end) {
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
       const uint16_t* sf16 =
@@ -721,8 +1031,12 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
     // Register-resident path for N=2/3 (common during incremental typing KV-cache hits).
     const float32x2_t xs01_h = vld1_f32(xs_all);
     const float32x4_t xs01 = vcombine_f32(xs01_h, xs01_h);
-    uint32_t r = 0;
-    for (; r + 1 < R; r += 2) {
+    uint32_t r = r_begin;
+    for (; r + 1 < r_end; r += 2) {
+      if (r + 3 < r_end) {
+        __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
+        __builtin_prefetch(mat.data + static_cast<size_t>(r + 3) * row_bytes, 0, 1);
+      }
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const uint8_t* w1 = w0 + row_bytes;
       const float* sf32_0 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
@@ -757,7 +1071,7 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
       out_all[static_cast<size_t>(0) * R + r + 1] = vgetq_lane_f32(f01, 2);
       out_all[static_cast<size_t>(1) * R + r + 1] = vgetq_lane_f32(f01, 3);
     }
-    if (r < R) {
+    if (r < r_end) {
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
       const uint16_t* sf16 =
@@ -773,8 +1087,12 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
     // sweep all activation pairs 4-wide (2 pairs at a time).
     alignas(16) int8_t w2_pack[2 * 4096];
     float32x4_t ws_pair[128];
-    uint32_t r = 0;
-    for (; r + 1 < R; r += 2) {
+    uint32_t r = r_begin;
+    for (; r + 1 < r_end; r += 2) {
+      if (r + 3 < r_end) {
+        __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
+        __builtin_prefetch(mat.data + static_cast<size_t>(r + 3) * row_bytes, 0, 1);
+      }
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const uint8_t* w1 = w0 + row_bytes;
       const float* sf32_0 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
@@ -863,7 +1181,7 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
         out_all[static_cast<size_t>(b0 + 1) * R + r + 1] = vgetq_lane_f32(f01, 3);
       }
     }
-    if (r < R) {
+    if (r < r_end) {
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
       const uint16_t* sf16 =
@@ -881,7 +1199,7 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
     const uint32_t b = N - 1;
     const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
     const float* xb = x_all + static_cast<size_t>(b) * C;
-    for (uint32_t r = 0; r < R; ++r) {
+    for (uint32_t r = r_begin; r < r_end; ++r) {
       const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
       const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
       const uint16_t* sf16 =
@@ -892,16 +1210,35 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const
   }
 }
 
-SYLM_I8MM_ATTR void matmul_q8_i8mm(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
-                                   const int8_t* xpack, const float* xs_all, uint32_t N,
-                                   float* out_all) {
+inline void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
+                           const int8_t* xpack, const float* xs_all, uint32_t N, float* out_all) {
+  const uint32_t R = mat.rows;
+  const uint64_t work = static_cast<uint64_t>(N) * R * mat.cols;
+  if (work >= 1200000ULL && R >= 128) {
+    // Partition in row pairs so every thread keeps 2-row SMMLA alignment without odd-row splits.
+    const uint32_t row_pairs = (R + 1) / 2;
+    SylmThreadPool::instance().parallel_for_chunks(
+        row_pairs, 32, [&](uint32_t p0, uint32_t p1) {
+          uint32_t r0 = p0 * 2;
+          uint32_t r1 = std::min(R, p1 * 2);
+          matmul_q4_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, r0, r1, out_all);
+        });
+  } else {
+    matmul_q4_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, 0, R, out_all);
+  }
+}
+
+SYLM_I8MM_ATTR void matmul_q8_i8mm_range(const QMatrix& mat, const float* x_all,
+                                         const int8_t* qx_all, const int8_t* xpack,
+                                         const float* xs_all, uint32_t N, uint32_t r_begin,
+                                         uint32_t r_end, float* out_all) {
   const uint32_t R = mat.rows;
   const uint32_t C = mat.cols;
   const uint32_t n_blocks = C / 8;
   const uint32_t n_pairs = N / 2;
   const int8_t* idata = reinterpret_cast<const int8_t*>(mat.data);
-  uint32_t r = 0;
-  for (; r + 1 < R; r += 2) {
+  uint32_t r = r_begin;
+  for (; r + 1 < r_end; r += 2) {
     const int8_t* w0 = idata + static_cast<size_t>(r) * C;
     const int8_t* w1 = w0 + C;
     float32x4_t ws = vcombine_f32(vdup_n_f32(mat.scales[r]), vdup_n_f32(mat.scales[r + 1]));
@@ -946,7 +1283,7 @@ SYLM_I8MM_ATTR void matmul_q8_i8mm(const QMatrix& mat, const float* x_all, const
       out_all[static_cast<size_t>(b0 + 1) * R + r + 1] = vgetq_lane_f32(f01, 3);
     }
   }
-  if (r < R) {
+  if (r < r_end) {
     const int8_t* w0 = idata + static_cast<size_t>(r) * C;
     for (uint32_t b = 0; b < 2 * n_pairs; ++b) {
       out_all[static_cast<size_t>(b) * R + r] =
@@ -958,10 +1295,28 @@ SYLM_I8MM_ATTR void matmul_q8_i8mm(const QMatrix& mat, const float* x_all, const
     const uint32_t b = N - 1;
     const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
     const float* xb = x_all + static_cast<size_t>(b) * C;
-    for (uint32_t rr = 0; rr < R; ++rr) {
+    for (uint32_t rr = r_begin; rr < r_end; ++rr) {
       out_all[static_cast<size_t>(b) * R + rr] =
           dot_q8_row(idata + static_cast<size_t>(rr) * C, mat.scales[rr], qb, xs_all[b], xb, C);
     }
+  }
+}
+
+inline void matmul_q8_i8mm(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
+                           const int8_t* xpack, const float* xs_all, uint32_t N, float* out_all) {
+  const uint32_t R = mat.rows;
+  const uint64_t work = static_cast<uint64_t>(N) * R * mat.cols;
+  if (work >= 1200000ULL && R >= 128) {
+    const uint32_t row_pairs = (R + 1) / 2;
+    const uint32_t max_t = (work >= 2400000ULL) ? 4u : 2u;
+    SylmThreadPool::instance().parallel_for_chunks(
+        row_pairs, 48, max_t, [&](uint32_t p0, uint32_t p1) {
+          uint32_t r0 = p0 * 2;
+          uint32_t r1 = std::min(R, p1 * 2);
+          matmul_q8_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, r0, r1, out_all);
+        });
+  } else {
+    matmul_q8_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, 0, R, out_all);
   }
 }
 #endif
@@ -990,11 +1345,106 @@ inline void quantize_batch(const float* x_all, uint32_t N, uint32_t cols, int8_t
 #endif
 }
 
+#if defined(__ARM_FEATURE_SME)
+// ARMv9.2+ SME outer-product tile kernel (streaming SVE SMOPA over ZA32 tiles).
+// Compiled when the target toolchain enables +sme (e.g. Apple M4/A19+ or ARMv9.2+ NDK), and
+// dispatched only when cpu_has_sme() is true at runtime.
+__arm_locally_streaming __arm_new("za") void matmul_q4_sme_range(
+    const QMatrix& mat, const int8_t* qx_all, const float* xs_all, uint32_t N, uint32_t r_begin,
+    uint32_t r_end, float* out_all) {
+  const uint32_t R = mat.rows;
+  const uint32_t C = mat.cols;
+  const uint32_t n_groups = C / 32;
+  const size_t row_bytes = C / 2;
+  const uint64_t svl_w = svcntw();  // 32-bit lanes per ZA tile side (16 on 512-bit SME)
+  const svbool_t pg8 = svptrue_b8();
+  const svbool_t pg32 = svptrue_b32();
+
+  alignas(64) int8_t w_tile[64 * 32];   // up to svl_w rows x 32 cols
+  alignas(64) int8_t x_tile[64 * 32];   // up to svl_w batch x 32 cols
+  alignas(64) float acc_tile[64 * 64];  // [svl_w rows][svl_w batch]
+
+  for (uint32_t r0 = r_begin; r0 < r_end; r0 += static_cast<uint32_t>(svl_w)) {
+    const uint32_t rm = std::min(static_cast<uint32_t>(svl_w), r_end - r0);
+    for (uint32_t b0 = 0; b0 < N; b0 += static_cast<uint32_t>(svl_w)) {
+      const uint32_t bm = std::min(static_cast<uint32_t>(svl_w), N - b0);
+      std::memset(acc_tile, 0, static_cast<size_t>(rm) * bm * sizeof(float));
+      for (uint32_t g = 0; g < n_groups; ++g) {
+        // Unpack rm weight rows for group g (32 INT4 weights -> 32 INT8 weights)
+        for (uint32_t rr = 0; rr < rm; ++rr) {
+          const uint8_t* wsrc = mat.data + static_cast<size_t>(r0 + rr) * row_bytes + g * 16;
+          int8_t* wdst = w_tile + static_cast<size_t>(rr) * 32;
+          for (uint32_t j = 0; j < 16; ++j) {
+            wdst[j] = static_cast<int8_t>(static_cast<int>(wsrc[j] & 0x0Fu) - 8);
+            wdst[j + 16] = static_cast<int8_t>(static_cast<int>(wsrc[j] >> 4) - 8);
+          }
+        }
+        // Gather bm activations for group g
+        for (uint32_t bb = 0; bb < bm; ++bb) {
+          std::memcpy(x_tile + static_cast<size_t>(bb) * 32,
+                      qx_all + static_cast<size_t>(b0 + bb) * C + g * 32, 32);
+        }
+        svzero_za();
+        for (uint32_t k = 0; k < 32; k += 4) {
+          // Pack 4-byte K-slices across rows/batches for svmopa_za32_s8_m
+          alignas(64) int8_t a_col[256];
+          alignas(64) int8_t b_col[256];
+          std::memset(a_col, 0, svl_w * 4);
+          std::memset(b_col, 0, svl_w * 4);
+          for (uint32_t rr = 0; rr < rm; ++rr) {
+            std::memcpy(a_col + rr * 4, w_tile + rr * 32 + k, 4);
+          }
+          for (uint32_t bb = 0; bb < bm; ++bb) {
+            std::memcpy(b_col + bb * 4, x_tile + bb * 32 + k, 4);
+          }
+          svint8_t va = svld1_s8(pg8, a_col);
+          svint8_t vb = svld1_s8(pg8, b_col);
+          svmopa_za32_s8_m(0, pg8, pg8, va, vb);
+        }
+        alignas(64) int32_t row_out[64];
+        for (uint32_t rr = 0; rr < rm; ++rr) {
+          svint32_t vz = svread_hor_za32_s32_m(svdup_s32(0), pg32, 0, rr);
+          svst1_s32(pg32, row_out, vz);
+          const float* sf32 =
+              mat.scales ? (mat.scales + static_cast<size_t>(r0 + rr) * n_groups) : nullptr;
+          const uint16_t* sf16 =
+              mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r0 + rr) * n_groups) : nullptr;
+          float ws = read_scale(sf32, sf16, g);
+          float* dst = acc_tile + static_cast<size_t>(rr) * bm;
+          for (uint32_t bb = 0; bb < bm; ++bb) {
+            dst[bb] += static_cast<float>(row_out[bb]) * ws;
+          }
+        }
+      }
+      for (uint32_t rr = 0; rr < rm; ++rr) {
+        const float* src = acc_tile + static_cast<size_t>(rr) * bm;
+        for (uint32_t bb = 0; bb < bm; ++bb) {
+          out_all[static_cast<size_t>(b0 + bb) * R + (r0 + rr)] = src[bb] * xs_all[b0 + bb];
+        }
+      }
+    }
+  }
+}
+#endif
+
 inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
                                     const float* xs_all, uint32_t N, float* out_all,
                                     const int8_t* xpack_i8mm = nullptr) {
   const uint32_t R = mat.rows;
   const uint32_t C = mat.cols;
+#if defined(__ARM_FEATURE_SME)
+  if (mat.is_int4 && N >= 8 && R >= 64 && (C % 32) == 0 && cpu_has_sme()) {
+    const uint64_t work = static_cast<uint64_t>(N) * R * C;
+    if (work >= 262144ULL) {
+      SylmThreadPool::instance().parallel_for_chunks(R, 32, [&](uint32_t r0, uint32_t r1) {
+        matmul_q4_sme_range(mat, qx_all, xs_all, N, r0, r1, out_all);
+      });
+    } else {
+      matmul_q4_sme_range(mat, qx_all, xs_all, N, 0, R, out_all);
+    }
+    return;
+  }
+#endif
 #if defined(__ARM_FEATURE_MATMUL_INT8) || defined(SYLM_RUNTIME_I8MM)
   if (xpack_i8mm && N >= 2 && C <= 4096 && (C % 8) == 0 && cpu_has_i8mm()) {
     if (mat.is_int4) {
@@ -1010,185 +1460,197 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
 #if defined(SYLM_RUNTIME_DOTPROD)
   const bool use_dp = cpu_has_dotprod();
 #endif
-  if (mat.is_int4) {
-    const uint32_t n_groups = C / 32;
-    const size_t row_bytes = C / 2;
+  auto run_fallback_range = [&](uint32_t r_begin, uint32_t r_end) {
+    if (mat.is_int4) {
+      const uint32_t n_groups = C / 32;
+      const size_t row_bytes = C / 2;
 #if defined(__ARM_FEATURE_DOTPROD) || defined(SYLM_RUNTIME_DOTPROD)
-    bool can_fast_dp = (N >= 4 && C <= 4096);
+      bool can_fast_dp = (N >= 4 && C <= 4096);
 #if defined(SYLM_RUNTIME_DOTPROD)
-    can_fast_dp = can_fast_dp && use_dp;
+      can_fast_dp = can_fast_dp && use_dp;
 #endif
-    if (can_fast_dp) {
-      alignas(16) int8_t w_u[4096];
-      float ws_u[128];
-      const uint8x16_t mask0f = vdupq_n_u8(0x0F);
-      const int8x16_t bias8 = vdupq_n_s8(8);
-      for (uint32_t r = 0; r < R; ++r) {
+      if (can_fast_dp) {
+        alignas(16) int8_t w_u[4096];
+        float ws_u[128];
+        const uint8x16_t mask0f = vdupq_n_u8(0x0F);
+        const int8x16_t bias8 = vdupq_n_s8(8);
+        for (uint32_t r = r_begin; r < r_end; ++r) {
+          const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
+          const float* sf32 =
+              mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
+          const uint16_t* sf16 =
+              mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+          for (uint32_t g = 0; g < n_groups; ++g) {
+            uint8x16_t p = vld1q_u8(w_row + g * 16);
+            vst1q_s8(w_u + g * 32, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask0f)), bias8));
+            vst1q_s8(w_u + g * 32 + 16, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), bias8));
+            ws_u[g] = read_scale(sf32, sf16, g);
+          }
+          uint32_t b = 0;
+          for (; b + 3 < N; b += 4) {
+            const int8_t* q0 = qx_all + static_cast<size_t>(b) * C;
+            const int8_t* q1 = q0 + C;
+            const int8_t* q2 = q1 + C;
+            const int8_t* q3 = q2 + C;
+#if defined(SYLM_RUNTIME_DOTPROD)
+            dot_q4_u8_4x_dotprod(w_u, ws_u, n_groups, q0, q1, q2, q3, xs_all + b,
+                                 &out_all[static_cast<size_t>(b) * R + r],
+                                 &out_all[static_cast<size_t>(b + 1) * R + r],
+                                 &out_all[static_cast<size_t>(b + 2) * R + r],
+                                 &out_all[static_cast<size_t>(b + 3) * R + r]);
+#else
+            const int32x4_t zero = vdupq_n_s32(0);
+            float32x4_t facc = vdupq_n_f32(0.0f);
+            for (uint32_t g = 0; g < n_groups; ++g) {
+              const uint32_t off = g * 32;
+              int8x16_t w_lo = vld1q_s8(w_u + off);
+              int8x16_t w_hi = vld1q_s8(w_u + off + 16);
+              int32x4_t a0 = vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q0 + off)), w_hi,
+                                       vld1q_s8(q0 + off + 16));
+              int32x4_t a1 = vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q1 + off)), w_hi,
+                                       vld1q_s8(q1 + off + 16));
+              int32x4_t a2 = vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q2 + off)), w_hi,
+                                       vld1q_s8(q2 + off + 16));
+              int32x4_t a3 = vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q3 + off)), w_hi,
+                                       vld1q_s8(q3 + off + 16));
+              int32x4_t s4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+              facc = vmlaq_n_f32(facc, vcvtq_f32_s32(s4), ws_u[g]);
+            }
+            facc = vmulq_f32(facc, vld1q_f32(xs_all + b));
+            out_all[static_cast<size_t>(b) * R + r] = vgetq_lane_f32(facc, 0);
+            out_all[static_cast<size_t>(b + 1) * R + r] = vgetq_lane_f32(facc, 1);
+            out_all[static_cast<size_t>(b + 2) * R + r] = vgetq_lane_f32(facc, 2);
+            out_all[static_cast<size_t>(b + 3) * R + r] = vgetq_lane_f32(facc, 3);
+#endif
+          }
+          for (; b < N; ++b) {
+            const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
+#if defined(SYLM_RUNTIME_DOTPROD)
+            out_all[static_cast<size_t>(b) * R + r] =
+                dot_q4_g32_row_dotprod(w_row, sf32, sf16, qb, xs_all[b], C);
+#else
+            out_all[static_cast<size_t>(b) * R + r] = dot_q4_g32_row(
+                w_row, sf32, sf16, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
+#endif
+          }
+        }
+        return;
+      }
+#endif
+      // Generic row-outer fallback (keeps each weight row hot in L1 across all N vectors).
+      for (uint32_t r = r_begin; r < r_end; ++r) {
         const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
-        const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
+        const float* sf32 =
+            mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
         const uint16_t* sf16 =
             mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-        for (uint32_t g = 0; g < n_groups; ++g) {
-          uint8x16_t p = vld1q_u8(w_row + g * 16);
-          vst1q_s8(w_u + g * 32, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask0f)), bias8));
-          vst1q_s8(w_u + g * 32 + 16, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), bias8));
-          ws_u[g] = read_scale(sf32, sf16, g);
-        }
-        uint32_t b = 0;
-        for (; b + 3 < N; b += 4) {
-          const int8_t* q0 = qx_all + static_cast<size_t>(b) * C;
-          const int8_t* q1 = q0 + C;
-          const int8_t* q2 = q1 + C;
-          const int8_t* q3 = q2 + C;
-#if defined(SYLM_RUNTIME_DOTPROD)
-          dot_q4_u8_4x_dotprod(w_u, ws_u, n_groups, q0, q1, q2, q3, xs_all + b,
-                               &out_all[static_cast<size_t>(b) * R + r],
-                               &out_all[static_cast<size_t>(b + 1) * R + r],
-                               &out_all[static_cast<size_t>(b + 2) * R + r],
-                               &out_all[static_cast<size_t>(b + 3) * R + r]);
-#else
-          const int32x4_t zero = vdupq_n_s32(0);
-          float32x4_t facc = vdupq_n_f32(0.0f);
-          for (uint32_t g = 0; g < n_groups; ++g) {
-            const uint32_t off = g * 32;
-            int8x16_t w_lo = vld1q_s8(w_u + off);
-            int8x16_t w_hi = vld1q_s8(w_u + off + 16);
-            int32x4_t a0 =
-                vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q0 + off)), w_hi, vld1q_s8(q0 + off + 16));
-            int32x4_t a1 =
-                vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q1 + off)), w_hi, vld1q_s8(q1 + off + 16));
-            int32x4_t a2 =
-                vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q2 + off)), w_hi, vld1q_s8(q2 + off + 16));
-            int32x4_t a3 =
-                vdotq_s32(vdotq_s32(zero, w_lo, vld1q_s8(q3 + off)), w_hi, vld1q_s8(q3 + off + 16));
-            int32x4_t s4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
-            facc = vmlaq_n_f32(facc, vcvtq_f32_s32(s4), ws_u[g]);
-          }
-          facc = vmulq_f32(facc, vld1q_f32(xs_all + b));
-          out_all[static_cast<size_t>(b) * R + r] = vgetq_lane_f32(facc, 0);
-          out_all[static_cast<size_t>(b + 1) * R + r] = vgetq_lane_f32(facc, 1);
-          out_all[static_cast<size_t>(b + 2) * R + r] = vgetq_lane_f32(facc, 2);
-          out_all[static_cast<size_t>(b + 3) * R + r] = vgetq_lane_f32(facc, 3);
-#endif
-        }
-        for (; b < N; ++b) {
+        for (uint32_t b = 0; b < N; ++b) {
           const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
 #if defined(SYLM_RUNTIME_DOTPROD)
-          out_all[static_cast<size_t>(b) * R + r] =
-              dot_q4_g32_row_dotprod(w_row, sf32, sf16, qb, xs_all[b], C);
-#else
+          if (use_dp) {
+            out_all[static_cast<size_t>(b) * R + r] =
+                dot_q4_g32_row_dotprod(w_row, sf32, sf16, qb, xs_all[b], C);
+            continue;
+          }
+#endif
           out_all[static_cast<size_t>(b) * R + r] =
               dot_q4_g32_row(w_row, sf32, sf16, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
-#endif
         }
       }
-      return;
-    }
-#endif
-    // Generic row-outer fallback (keeps each weight row hot in L1 across all N vectors).
-    for (uint32_t r = 0; r < R; ++r) {
-      const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
-      const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-      for (uint32_t b = 0; b < N; ++b) {
-        const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
-#if defined(SYLM_RUNTIME_DOTPROD)
-        if (use_dp) {
-          out_all[static_cast<size_t>(b) * R + r] =
-              dot_q4_g32_row_dotprod(w_row, sf32, sf16, qb, xs_all[b], C);
-          continue;
-        }
-#endif
-        out_all[static_cast<size_t>(b) * R + r] =
-            dot_q4_g32_row(w_row, sf32, sf16, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
-      }
-    }
-  } else {
-    const int8_t* idata = reinterpret_cast<const int8_t*>(mat.data);
+    } else {
+      const int8_t* idata = reinterpret_cast<const int8_t*>(mat.data);
 #if defined(__ARM_FEATURE_DOTPROD) || defined(SYLM_RUNTIME_DOTPROD)
-    bool can_fast_dp = (N >= 4);
+      bool can_fast_dp = (N >= 4);
 #if defined(SYLM_RUNTIME_DOTPROD)
-    can_fast_dp = can_fast_dp && use_dp;
+      can_fast_dp = can_fast_dp && use_dp;
 #endif
-    if (can_fast_dp) {
-      for (uint32_t r = 0; r < R; ++r) {
+      if (can_fast_dp) {
+        for (uint32_t r = r_begin; r < r_end; ++r) {
+          const int8_t* w_row = idata + static_cast<size_t>(r) * C;
+          const float w_scale = mat.scales[r];
+          uint32_t b = 0;
+          for (; b + 3 < N; b += 4) {
+            const int8_t* q0 = qx_all + static_cast<size_t>(b) * C;
+            const int8_t* q1 = q0 + C;
+            const int8_t* q2 = q1 + C;
+            const int8_t* q3 = q2 + C;
+#if defined(SYLM_RUNTIME_DOTPROD)
+            dot_q8_4x_dotprod(w_row, w_scale, C, q0, q1, q2, q3, xs_all + b,
+                              &out_all[static_cast<size_t>(b) * R + r],
+                              &out_all[static_cast<size_t>(b + 1) * R + r],
+                              &out_all[static_cast<size_t>(b + 2) * R + r],
+                              &out_all[static_cast<size_t>(b + 3) * R + r]);
+#else
+            int32x4_t a0 = vdupq_n_s32(0);
+            int32x4_t a1 = vdupq_n_s32(0);
+            int32x4_t a2 = vdupq_n_s32(0);
+            int32x4_t a3 = vdupq_n_s32(0);
+            uint32_t i = 0;
+            for (; i + 16 <= C; i += 16) {
+              int8x16_t vw = vld1q_s8(w_row + i);
+              a0 = vdotq_s32(a0, vw, vld1q_s8(q0 + i));
+              a1 = vdotq_s32(a1, vw, vld1q_s8(q1 + i));
+              a2 = vdotq_s32(a2, vw, vld1q_s8(q2 + i));
+              a3 = vdotq_s32(a3, vw, vld1q_s8(q3 + i));
+            }
+            int32x4_t s4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+            float32x4_t fout =
+                vmulq_f32(vmulq_n_f32(vcvtq_f32_s32(s4), w_scale), vld1q_f32(xs_all + b));
+            float o0 = vgetq_lane_f32(fout, 0);
+            float o1 = vgetq_lane_f32(fout, 1);
+            float o2 = vgetq_lane_f32(fout, 2);
+            float o3 = vgetq_lane_f32(fout, 3);
+            for (; i < C; ++i) {
+              float wf = static_cast<float>(w_row[i]) * w_scale;
+              o0 += wf * static_cast<float>(q0[i]) * xs_all[b];
+              o1 += wf * static_cast<float>(q1[i]) * xs_all[b + 1];
+              o2 += wf * static_cast<float>(q2[i]) * xs_all[b + 2];
+              o3 += wf * static_cast<float>(q3[i]) * xs_all[b + 3];
+            }
+            out_all[static_cast<size_t>(b) * R + r] = o0;
+            out_all[static_cast<size_t>(b + 1) * R + r] = o1;
+            out_all[static_cast<size_t>(b + 2) * R + r] = o2;
+            out_all[static_cast<size_t>(b + 3) * R + r] = o3;
+#endif
+          }
+          for (; b < N; ++b) {
+            const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
+#if defined(SYLM_RUNTIME_DOTPROD)
+            out_all[static_cast<size_t>(b) * R + r] =
+                dot_q8_row_dotprod(w_row, w_scale, qb, xs_all[b], C);
+#else
+            out_all[static_cast<size_t>(b) * R + r] =
+                dot_q8_row(w_row, w_scale, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
+#endif
+          }
+        }
+        return;
+      }
+#endif
+      for (uint32_t r = r_begin; r < r_end; ++r) {
         const int8_t* w_row = idata + static_cast<size_t>(r) * C;
         const float w_scale = mat.scales[r];
-        uint32_t b = 0;
-        for (; b + 3 < N; b += 4) {
-          const int8_t* q0 = qx_all + static_cast<size_t>(b) * C;
-          const int8_t* q1 = q0 + C;
-          const int8_t* q2 = q1 + C;
-          const int8_t* q3 = q2 + C;
-#if defined(SYLM_RUNTIME_DOTPROD)
-          dot_q8_4x_dotprod(w_row, w_scale, C, q0, q1, q2, q3, xs_all + b,
-                            &out_all[static_cast<size_t>(b) * R + r],
-                            &out_all[static_cast<size_t>(b + 1) * R + r],
-                            &out_all[static_cast<size_t>(b + 2) * R + r],
-                            &out_all[static_cast<size_t>(b + 3) * R + r]);
-#else
-          int32x4_t a0 = vdupq_n_s32(0);
-          int32x4_t a1 = vdupq_n_s32(0);
-          int32x4_t a2 = vdupq_n_s32(0);
-          int32x4_t a3 = vdupq_n_s32(0);
-          uint32_t i = 0;
-          for (; i + 16 <= C; i += 16) {
-            int8x16_t vw = vld1q_s8(w_row + i);
-            a0 = vdotq_s32(a0, vw, vld1q_s8(q0 + i));
-            a1 = vdotq_s32(a1, vw, vld1q_s8(q1 + i));
-            a2 = vdotq_s32(a2, vw, vld1q_s8(q2 + i));
-            a3 = vdotq_s32(a3, vw, vld1q_s8(q3 + i));
-          }
-          int32x4_t s4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
-          float32x4_t fout = vmulq_f32(vmulq_n_f32(vcvtq_f32_s32(s4), w_scale), vld1q_f32(xs_all + b));
-          float o0 = vgetq_lane_f32(fout, 0);
-          float o1 = vgetq_lane_f32(fout, 1);
-          float o2 = vgetq_lane_f32(fout, 2);
-          float o3 = vgetq_lane_f32(fout, 3);
-          for (; i < C; ++i) {
-            float wf = static_cast<float>(w_row[i]) * w_scale;
-            o0 += wf * static_cast<float>(q0[i]) * xs_all[b];
-            o1 += wf * static_cast<float>(q1[i]) * xs_all[b + 1];
-            o2 += wf * static_cast<float>(q2[i]) * xs_all[b + 2];
-            o3 += wf * static_cast<float>(q3[i]) * xs_all[b + 3];
-          }
-          out_all[static_cast<size_t>(b) * R + r] = o0;
-          out_all[static_cast<size_t>(b + 1) * R + r] = o1;
-          out_all[static_cast<size_t>(b + 2) * R + r] = o2;
-          out_all[static_cast<size_t>(b + 3) * R + r] = o3;
-#endif
-        }
-        for (; b < N; ++b) {
+        for (uint32_t b = 0; b < N; ++b) {
           const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
 #if defined(SYLM_RUNTIME_DOTPROD)
-          out_all[static_cast<size_t>(b) * R + r] =
-              dot_q8_row_dotprod(w_row, w_scale, qb, xs_all[b], C);
-#else
+          if (use_dp) {
+            out_all[static_cast<size_t>(b) * R + r] =
+                dot_q8_row_dotprod(w_row, w_scale, qb, xs_all[b], C);
+            continue;
+          }
+#endif
           out_all[static_cast<size_t>(b) * R + r] =
               dot_q8_row(w_row, w_scale, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
-#endif
         }
       }
-      return;
     }
-#endif
-    for (uint32_t r = 0; r < R; ++r) {
-      const int8_t* w_row = idata + static_cast<size_t>(r) * C;
-      const float w_scale = mat.scales[r];
-      for (uint32_t b = 0; b < N; ++b) {
-        const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
-#if defined(SYLM_RUNTIME_DOTPROD)
-        if (use_dp) {
-          out_all[static_cast<size_t>(b) * R + r] =
-              dot_q8_row_dotprod(w_row, w_scale, qb, xs_all[b], C);
-          continue;
-        }
-#endif
-        out_all[static_cast<size_t>(b) * R + r] =
-            dot_q8_row(w_row, w_scale, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
-      }
-    }
+  };
+  const uint64_t work = static_cast<uint64_t>(N) * R * C;
+  if (work >= 1000000ULL && R >= 128) {
+    const uint32_t max_t = (work >= 2000000ULL) ? 4u : 2u;
+    SylmThreadPool::instance().parallel_for_chunks(R, 48, max_t, run_fallback_range);
+  } else {
+    run_fallback_range(0, R);
   }
 }
 
@@ -1269,7 +1731,19 @@ inline void apply_rope_vec(float* vec, uint32_t n_heads, uint32_t head_dim, cons
   uint32_t half = head_dim / 2;
   for (uint32_t h = 0; h < n_heads; ++h) {
     float* v = vec + h * head_dim;
-    for (uint32_t i = 0; i < half; ++i) {
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 4 <= half; i += 4) {
+      float32x4x2_t eo = vld2q_f32(v + 2 * i);
+      float32x4_t c = vld1q_f32(cos_row + i);
+      float32x4_t s = vld1q_f32(sin_row + i);
+      float32x4x2_t out;
+      out.val[0] = vfmsq_f32(vmulq_f32(eo.val[0], c), eo.val[1], s);
+      out.val[1] = vfmaq_f32(vmulq_f32(eo.val[0], s), eo.val[1], c);
+      vst2q_f32(v + 2 * i, out);
+    }
+#endif
+    for (; i < half; ++i) {
       float e = v[2 * i];
       float o = v[2 * i + 1];
       float c = cos_row[i];
@@ -1563,9 +2037,14 @@ struct sylm_session {
         }
       }
 
-      matvec_q(lw.wq, xb.data(), qx_scratch.data(), q.data());
-      matvec_q(lw.wk, xb.data(), qx_scratch.data(), k.data());
-      matvec_q(lw.wv, xb.data(), qx_scratch.data(), v.data());
+      // Quantize xb ONCE and reuse across Wq, Wk, Wv.
+      float xb_scale = 1.0f;
+#if defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_NEON) || defined(__AVX2__)
+      xb_scale = quantize_act(xb.data(), qx_scratch.data(), D);
+#endif
+      matvec_q_prequant(lw.wq, xb.data(), qx_scratch.data(), xb_scale, q.data());
+      matvec_q_prequant(lw.wk, xb.data(), qx_scratch.data(), xb_scale, k.data());
+      matvec_q_prequant(lw.wv, xb.data(), qx_scratch.data(), xb_scale, v.data());
 
       if (model->use_value_residual) {
         if (l == 0) {
@@ -1589,22 +2068,25 @@ struct sylm_session {
       apply_rope_vec(q.data(), H, HD, cos_row, sin_row);
       apply_rope_vec(k.data(), KVH, HD, cos_row, sin_row);
 
-      size_t layer_off = static_cast<size_t>(l) * h.max_seq_len * KVD;
-      uint16_t* k_dst = k_cache.data() + layer_off + static_cast<size_t>(pos) * KVD;
-      uint16_t* v_dst = v_cache.data() + layer_off + static_cast<size_t>(pos) * KVD;
-      for (uint32_t i = 0; i < KVD; ++i) {
-        k_dst[i] = fp32_to_fp16(k[i]);
-        v_dst[i] = fp32_to_fp16(v[i]);
+      // Head-major KV cache layout: [layer][kv_head][pos][head_dim] so attention streams contiguous
+      // cache lines per head without jumping by KVD stride across other heads.
+      const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
+      const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
+      for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
+        const size_t off = layer_off + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(pos) * HD;
+        fp32_to_fp16_vec(k.data() + static_cast<size_t>(kvh) * HD, k_cache.data() + off, HD);
+        fp32_to_fp16_vec(v.data() + static_cast<size_t>(kvh) * HD, v_cache.data() + off, HD);
       }
 
       std::fill(attn_out.begin(), attn_out.end(), 0.0f);
       for (uint32_t head = 0; head < H; ++head) {
         const float* qh = q.data() + head * HD;
         uint32_t kvh = head / n_rep;
+        const uint16_t* k_head = k_cache.data() + layer_off + static_cast<size_t>(kvh) * head_stride;
+        const uint16_t* v_head = v_cache.data() + layer_off + static_cast<size_t>(kvh) * head_stride;
         float max_s = -1e30f;
         for (uint32_t t = 0; t <= pos; ++t) {
-          const uint16_t* kh = k_cache.data() + layer_off + static_cast<size_t>(t) * KVD + kvh * HD;
-          float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
+          float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
           attn_scores[t] = sc;
           if (sc > max_s) max_s = sc;
         }
@@ -1618,8 +2100,7 @@ struct sylm_session {
         float* oh = attn_out.data() + head * HD;
         for (uint32_t t = 0; t <= pos; ++t) {
           float w = attn_scores[t] * inv_sum;
-          const uint16_t* vh = v_cache.data() + layer_off + static_cast<size_t>(t) * KVD + kvh * HD;
-          axpy_f32_f16(oh, w, vh, HD);
+          axpy_f32_f16(oh, w, v_head + static_cast<size_t>(t) * HD, HD);
         }
       }
 
@@ -1627,8 +2108,12 @@ struct sylm_session {
       for (uint32_t i = 0; i < D; ++i) x[i] += xb[i];
 
       rms_norm(x.data(), lw.ffn_norm, h.rms_norm_eps, D, xb.data());
-      matvec_q(lw.w_gate, xb.data(), qx_scratch.data(), ffn_gate.data());
-      matvec_q(lw.w_up, xb.data(), qx_scratch.data(), ffn_up.data());
+      float ffn_scale = 1.0f;
+#if defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_NEON) || defined(__AVX2__)
+      ffn_scale = quantize_act(xb.data(), qx_scratch.data(), D);
+#endif
+      matvec_q_prequant(lw.w_gate, xb.data(), qx_scratch.data(), ffn_scale, ffn_gate.data());
+      matvec_q_prequant(lw.w_up, xb.data(), qx_scratch.data(), ffn_scale, ffn_up.data());
       for (uint32_t i = 0; i < h.d_ff; ++i) {
         float g = ffn_gate[i];
         ffn_gate[i] = (g / (1.0f + std::exp(-g))) * ffn_up[i];
@@ -1760,7 +2245,8 @@ struct sylm_session {
         }
       }
 
-      size_t layer_off = static_cast<size_t>(l) * h.max_seq_len * KVD;
+      const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
+      const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
       for (uint32_t u = 0; u < N; ++u) {
         float* qu = b_q.data() + static_cast<size_t>(u) * D;
         float* ku = b_k.data() + static_cast<size_t>(u) * KVD;
@@ -1781,15 +2267,17 @@ struct sylm_session {
 
         uint16_t* k16_dst = b_k16.data() + static_cast<size_t>(u) * KVD;
         uint16_t* v16_dst = b_v16.data() + static_cast<size_t>(u) * KVD;
-        for (uint32_t i = 0; i < KVD; ++i) {
-          k16_dst[i] = fp32_to_fp16(ku[i]);
-          v16_dst[i] = fp32_to_fp16(vu[i]);
-        }
+        fp32_to_fp16_vec(ku, k16_dst, KVD);
+        fp32_to_fp16_vec(vu, v16_dst, KVD);
         if (commit_to_cache) {
-          std::memcpy(k_cache.data() + layer_off + static_cast<size_t>(pos) * KVD, k16_dst,
-                      KVD * sizeof(uint16_t));
-          std::memcpy(v_cache.data() + layer_off + static_cast<size_t>(pos) * KVD, v16_dst,
-                      KVD * sizeof(uint16_t));
+          for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
+            const size_t off =
+                layer_off + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(pos) * HD;
+            std::memcpy(k_cache.data() + off, k16_dst + static_cast<size_t>(kvh) * HD,
+                        HD * sizeof(uint16_t));
+            std::memcpy(v_cache.data() + off, v16_dst + static_cast<size_t>(kvh) * HD,
+                        HD * sizeof(uint16_t));
+          }
         }
       }
 
@@ -1810,10 +2298,11 @@ struct sylm_session {
         for (uint32_t head = 0; head < H; ++head) {
           const float* qh = qu + head * HD;
           const uint32_t kvh = head / n_rep;
+          const uint16_t* k_head = kc_base + static_cast<size_t>(kvh) * head_stride;
+          const uint16_t* v_head = vc_base + static_cast<size_t>(kvh) * head_stride;
           float max_s = -1e30f;
           for (uint32_t t = 0; t < base_pos; ++t) {
-            const uint16_t* kh = kc_base + static_cast<size_t>(t) * KVD + kvh * HD;
-            float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
+            float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
             attn_scores[t] = sc;
             if (sc > max_s) max_s = sc;
           }
@@ -1833,8 +2322,7 @@ struct sylm_session {
           float* oh = au + head * HD;
           for (uint32_t t = 0; t < base_pos; ++t) {
             float w = attn_scores[t] * inv_sum;
-            const uint16_t* vh = vc_base + static_cast<size_t>(t) * KVD + kvh * HD;
-            axpy_f32_f16(oh, w, vh, HD);
+            axpy_f32_f16(oh, w, v_head + static_cast<size_t>(t) * HD, HD);
           }
           for (uint32_t a = 0; a < n_anc; ++a) {
             float w = attn_scores[base_pos + a] * inv_sum;
@@ -2009,14 +2497,13 @@ struct sylm_session {
 
         uint16_t* k16_dst = pk_base + static_cast<size_t>(start_idx + u) * KVD;
         uint16_t* v16_dst = pv_base + static_cast<size_t>(start_idx + u) * KVD;
-        for (uint32_t i = 0; i < KVD; ++i) {
-          k16_dst[i] = fp32_to_fp16(ku[i]);
-          v16_dst[i] = fp32_to_fp16(vu[i]);
-        }
+        fp32_to_fp16_vec(ku, k16_dst, KVD);
+        fp32_to_fp16_vec(vu, v16_dst, KVD);
       }
 
       std::fill(b_attn.begin(), b_attn.begin() + static_cast<size_t>(N) * D, 0.0f);
-      const size_t layer_off = static_cast<size_t>(l) * h.max_seq_len * KVD;
+      const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
+      const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
       const uint16_t* kc_base = k_cache.data() + layer_off;
       const uint16_t* vc_base = v_cache.data() + layer_off;
       for (uint32_t u = 0; u < N; ++u) {
@@ -2033,10 +2520,11 @@ struct sylm_session {
         for (uint32_t head = 0; head < H; ++head) {
           const float* qh = qu + head * HD;
           const uint32_t kvh = head / n_rep;
+          const uint16_t* k_head = kc_base + static_cast<size_t>(kvh) * head_stride;
+          const uint16_t* v_head = vc_base + static_cast<size_t>(kvh) * head_stride;
           float max_s = -1e30f;
           for (uint32_t t = 0; t < base_pos; ++t) {
-            const uint16_t* kh = kc_base + static_cast<size_t>(t) * KVD + kvh * HD;
-            float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
+            float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
             attn_scores[t] = sc;
             if (sc > max_s) max_s = sc;
           }
@@ -2056,8 +2544,7 @@ struct sylm_session {
           float* oh = au + head * HD;
           for (uint32_t t = 0; t < base_pos; ++t) {
             float w = attn_scores[t] * inv_sum;
-            const uint16_t* vh = vc_base + static_cast<size_t>(t) * KVD + kvh * HD;
-            axpy_f32_f16(oh, w, vh, HD);
+            axpy_f32_f16(oh, w, v_head + static_cast<size_t>(t) * HD, HD);
           }
           for (uint32_t a = 0; a < n_anc; ++a) {
             float w = attn_scores[base_pos + a] * inv_sum;
@@ -2414,14 +2901,23 @@ SYLM_API int sylm_session_set_context(sylm_session_t* session, const char* utf8_
       int32_t nid = it->second;
       if (nid < 0 || static_cast<uint32_t>(nid) >= session->cand_pool.nodes.size()) break;
       if (session->cand_pool.nodes[nid].pos != static_cast<uint32_t>(u)) break;
+      const uint32_t KVH = h.n_kv_heads;
+      const uint32_t HD = session->model->head_dim;
+      const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
       for (uint32_t l = 0; l < h.n_layers; ++l) {
-        const size_t dst_kv = (static_cast<size_t>(l) * h.max_seq_len + u) * KVD;
+        const size_t layer_kv = static_cast<size_t>(l) * KVH * head_stride;
         const size_t src_kv =
             (static_cast<size_t>(l) * max_nodes + static_cast<size_t>(nid)) * KVD;
-        std::memcpy(session->k_cache.data() + dst_kv, session->cand_pool.k_pool.data() + src_kv,
-                    static_cast<size_t>(KVD) * sizeof(uint16_t));
-        std::memcpy(session->v_cache.data() + dst_kv, session->cand_pool.v_pool.data() + src_kv,
-                    static_cast<size_t>(KVD) * sizeof(uint16_t));
+        for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
+          const size_t dst_kv =
+              layer_kv + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(u) * HD;
+          std::memcpy(session->k_cache.data() + dst_kv,
+                      session->cand_pool.k_pool.data() + src_kv + static_cast<size_t>(kvh) * HD,
+                      static_cast<size_t>(HD) * sizeof(uint16_t));
+          std::memcpy(session->v_cache.data() + dst_kv,
+                      session->cand_pool.v_pool.data() + src_kv + static_cast<size_t>(kvh) * HD,
+                      static_cast<size_t>(HD) * sizeof(uint16_t));
+        }
         if (session->model->use_conv1d) {
           const size_t dst_c = (static_cast<size_t>(l) * h.max_seq_len + u) * D;
           const size_t src_c =

@@ -959,14 +959,14 @@ def run_layout(
     # --- Phase 1: Exact librime schema (S0, S1, S4a, S4c, S5) ---
     rime.select_schema(schema_id)
 
-    # Surgical Tier-3 (Mode 5a + Mode 5b) hyperparameters:
+    # Surgical Tier-3 (Mode 5a + Mode 5b) hyperparameters matching songyan_lm_rime.cc:
     # - Triggers ONLY when Mode 5a (0.003 ms cache read) detects a sharp per-char surprise spike
-    # - Single-penalty calibration: neighbor chars already pay -2.6*dist inside beam search, so
-    #   requiring +2.2 nats on top = ~4.8 nats (~120x) net LM advantage without double-penalizing.
-    PATCH_SPIKE_THRESH = -6.8 if layout == "full_pinyin" else -6.6
+    # - Strict homophone margin (3.5) eliminates clean-sentence hijacks on v2 test & rsc246
+    # - Neighbor chars pay -2.6*dist inside beam search + 3.0 margin (0 clean neighbor hijacks)
+    PATCH_SPIKE_THRESH = -7.5
     HARD_EDIT_PENALTY = 1.2
-    HOMOPHONE_MARGIN = 1.5
-    TYPO_PATCH_MARGIN = 2.2
+    HOMOPHONE_MARGIN = 3.5
+    TYPO_PATCH_MARGIN = 3.0
 
     for idx, (cat, item) in enumerate(all_cases):
         ref = item["text"]
@@ -1110,7 +1110,7 @@ def run_layout(
 
                         if ok_allow:
                             hyps = sylm.patch_span(
-                                prefix_s, allow_strs, allow_pens, suffix_s, beam_width=5, top_k=4
+                                prefix_s, allow_strs, allow_pens, suffix_s, beam_width=4, top_k=4
                             )
                             oracle_hit_4c = any(h[0] == ref for h in hyps)
                             if hyps and hyps[0][0] != top1_s1:
