@@ -112,6 +112,41 @@ struct QwertyNeighbor {
   float dist;
 };
 
+bool GetQwertyKeyCenter(char ch, float& out_r, float& out_c) {
+  static const std::unordered_map<char, std::pair<float, float>> kPos = []() {
+    std::unordered_map<char, std::pair<float, float>> pos;
+    const char* rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+    const float x_off[3] = {0.0f, 0.35f, 0.85f};
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; rows[r][c] != '\0'; ++c) {
+        pos[rows[r][c]] = {static_cast<float>(r), static_cast<float>(c) + x_off[r]};
+      }
+    }
+    return pos;
+  }();
+  auto it = kPos.find(ch);
+  if (it == kPos.end()) return false;
+  out_r = it->second.first;
+  out_c = it->second.second;
+  return true;
+}
+
+// 2D isotropic Gaussian log-likelihood ratio between a neighbor key and the tapped key given the
+// normalized signed touch offset (dx right, dy down, in key-width/height units).
+// When (dx, dy) == (0, 0), returns base_dist^2 (1.0 for horizontal neighbors, matching static cost).
+float TouchAdjustedNeighborDist(char typed, char neighbor, float base_dist, float dx, float dy) {
+  if (dx == 0.0f && dy == 0.0f) return base_dist;
+  float r0 = 0.0f, c0 = 0.0f, r1 = 0.0f, c1 = 0.0f;
+  if (!GetQwertyKeyCenter(typed, r0, c0) || !GetQwertyKeyCenter(neighbor, r1, c1)) {
+    return base_dist;
+  }
+  const float tr = r0 + dy;
+  const float tc = c0 + dx;
+  const float d_nb_sq = (r1 - tr) * (r1 - tr) + (c1 - tc) * (c1 - tc);
+  const float d_self_sq = dx * dx + dy * dy;
+  return std::clamp(d_nb_sq - d_self_sq, 0.25f, 2.0f);
+}
+
 const std::vector<QwertyNeighbor>& GetQwertyNeighbors(char ch) {
   static const std::vector<QwertyNeighbor> kEmpty;
   static const std::unordered_map<char, std::vector<QwertyNeighbor>> kTable = []() {
@@ -317,6 +352,16 @@ struct GlobalLmState {
   std::chrono::steady_clock::time_point suppressed_until{};
   // In-memory session recency map (2-6 char phrases); never persisted, cleared on privacy disable.
   std::unordered_map<std::string, uint16_t> session_phrase_counts;
+  // Per-composition normalized touch offsets (dx right, dy down) sent via `songyan_lm.touch`
+  // property; aligned with cur_input and cleared on commit/reset (zero ABI change, fail-closed).
+  struct TouchSample {
+    char ch;
+    float dx;
+    float dy;
+  };
+  std::vector<TouchSample> touch_trace;
+  // Deduplicates `songyan_lm.touch` across SongyanLmFilter and SongyanLmPredictor listeners.
+  std::string last_touch_prop_val;
   std::string context_utf8;
   std::vector<std::string> last_predictions;
   // Pointer to the CommitRecord already appended during the current commit_notifier dispatch,
@@ -385,6 +430,55 @@ void ApplyContextProperty(rime::Context* ctx, const std::string& prop,
       const bool od = ParseBoolProperty(val, false);
       sylm_rime_set_tier3_on_demand(od ? 1 : 0);
     }
+  } else if (prop == "songyan_lm.touch") {
+    auto& st = state();
+    const std::string val = ctx->get_property(prop);
+    if (val.empty()) {
+      st.touch_trace.clear();
+      st.last_touch_prop_val.clear();
+      return;
+    }
+    if (!st.enabled.load(std::memory_order_acquire)) {
+      st.touch_trace.clear();
+      return;
+    }
+    // Both SongyanLmFilter and SongyanLmPredictor subscribe to property_update_notifier; ignore
+    // the duplicate dispatch for the exact same `<seq>:<ch>:<dx>,<dy>` value.
+    if (val == st.last_touch_prop_val) return;
+    st.last_touch_prop_val = val;
+
+    // Auto-heal stale traces after field switches, ctx->Clear(), Escape, raw commits, or
+    // skipped backspace passes when pending_keys > 0.
+    if (ctx->input().size() < st.touch_trace.size()) {
+      st.touch_trace.resize(ctx->input().size());
+    }
+    // Format: "<seq>:<ch>:<dx_pct>,<dy_pct>" or "<ch>:<dx_pct>,<dy_pct>" (dx/dy in [-75, 75]).
+    size_t c1 = val.find(':');
+    if (c1 == std::string::npos) return;
+    size_t c2 = val.find(':', c1 + 1);
+    char ch = '\0';
+    size_t num_start = 0;
+    if (c2 != std::string::npos && c2 == c1 + 2) {
+      ch = val[c1 + 1];
+      num_start = c2 + 1;
+    } else if (c1 == 1) {
+      ch = val[0];
+      num_start = c1 + 1;
+    } else {
+      return;
+    }
+    if (ch < 'a' || ch > 'z') return;
+    size_t comma = val.find(',', num_start);
+    if (comma == std::string::npos) return;
+    char* end1 = nullptr;
+    char* end2 = nullptr;
+    long dx_pct = std::strtol(val.c_str() + num_start, &end1, 10);
+    long dy_pct = std::strtol(val.c_str() + comma + 1, &end2, 10);
+    if (end1 == val.c_str() + num_start || end2 == val.c_str() + comma + 1) return;
+    float dx = std::clamp(static_cast<float>(dx_pct) * 0.01f, -0.75f, 0.75f);
+    float dy = std::clamp(static_cast<float>(dy_pct) * 0.01f, -0.75f, 0.75f);
+    if (st.touch_trace.size() >= 48) st.touch_trace.clear();
+    st.touch_trace.push_back({ch, dx, dy});
   } else if (prop == "songyan_lm.tier3_trigger") {
     const std::string val = ctx->get_property(prop);
     if (val.empty() || !ParseBoolProperty(val, true)) {
@@ -438,6 +532,17 @@ void ClearSessionPersonalization(GlobalLmState& st) {
   st.suppressed_candidate.clear();
   st.suppressed_until = {};
   st.session_phrase_counts.clear();
+  st.touch_trace.clear();
+  st.last_touch_prop_val.clear();
+}
+
+bool GetAlignedTouchOffset(const std::string& cur_input, size_t pos, float& dx, float& dy) {
+  const auto& trace = state().touch_trace;
+  if (trace.size() != cur_input.size() || pos >= cur_input.size()) return false;
+  if (trace[pos].ch != cur_input[pos]) return false;
+  dx = trace[pos].dx;
+  dy = trace[pos].dy;
+  return true;
 }
 
 void OnCommitFromNotifier(rime::Context* ctx) {
@@ -453,6 +558,7 @@ void OnCommitFromNotifier(rime::Context* ctx) {
     return;
   }
   st.last_commit_record = rec_ptr;
+  st.touch_trace.clear();
   if (last.text.empty() || last.type == "raw" || last.type == "thru") {
     return;
   }
@@ -696,6 +802,10 @@ class SongyanLmFilter : public rime::Filter {
 
     const std::string cur_input =
         (engine_ && engine_->context()) ? engine_->context()->input() : std::string();
+    // Keep touch_trace trimmed on backspace/clear even when SongyanLmPredictor is not in schema.
+    if (cur_input.size() < st.touch_trace.size()) {
+      st.touch_trace.resize(cur_input.size());
+    }
     const bool input_shrank =
         !prev_input_.empty() && cur_input.size() < prev_input_.size() &&
         prev_input_.compare(0, cur_input.size(), cur_input) == 0;
@@ -772,7 +882,7 @@ class SongyanLmFilter : public rime::Filter {
       return rime::New<RerankedTranslation>(std::move(merged), translation);
     }
 
-    if (pool.empty() || (pool.size() == 1 && !tier3_active)) {
+    if (pool.empty() || (pool.size() == 1 && !tier3_active && st.grammar == nullptr)) {
       return rime::New<RerankedTranslation>(std::move(pool), translation);
     }
 
@@ -1121,7 +1231,7 @@ class SongyanLmFilter : public rime::Filter {
         //     exact English match is at top-1. Promotes above Top-1 only by a strict +5.0 margin;
         //     otherwise surfaces right behind Top-1 so Top-5 doubles with zero Top-1 hijacks.
         if (t == 0 && is_pure_initials && !st.context_utf8.empty() && !is_deleting &&
-            tier3_active && !tier3_ran && g.char_len >= 3 && g.char_len <= 6 &&
+            tier3_active && !tier3_on_demand && !tier3_ran && g.char_len >= 3 && g.char_len <= 6 &&
             !HasTopExactEnglishMatch(pool, cur_input.size())) {
           MaybeExpandContextInitials(st.session, st.grammar, cur_input, g.start, g.end, best_lm,
                                      best_blended, g.indices, pool, scored);
@@ -1558,10 +1668,12 @@ class SongyanLmFilter : public rime::Filter {
           size_t pos = bad[0];
           for (size_t off = 0; off < 2; ++off) {
             size_t p = pos + off;
+            float dx = 0.0f, dy = 0.0f;
+            GetAlignedTouchOffset(cur_input, p, dx, dy);
             for (const auto& nb : GetQwertyNeighbors(cur_input[p])) {
               std::string c = cur_input;
               c[p] = nb.key;
-              add_repair(c, nb.dist);
+              add_repair(c, TouchAdjustedNeighborDist(cur_input[p], nb.key, nb.dist, dx, dy));
             }
           }
           for (size_t p = (pos > 0 ? pos - 1 : 0); p < std::min(n - 1, pos + 2); ++p) {
@@ -1648,10 +1760,12 @@ class SongyanLmFilter : public rime::Filter {
       size_t lo = (std::min(max_fwd, min_bwd) > 6) ? (std::min(max_fwd, min_bwd) - 6) : 0;
       size_t hi = std::min(n, std::max(max_fwd, min_bwd) + 6);
       for (size_t p = lo; p < hi; ++p) {
+        float dx = 0.0f, dy = 0.0f;
+        GetAlignedTouchOffset(cur_input, p, dx, dy);
         for (const auto& nb : GetQwertyNeighbors(cur_input[p])) {
           std::string c = cur_input;
           c[p] = nb.key;
-          add_repair(c, nb.dist);
+          add_repair(c, TouchAdjustedNeighborDist(cur_input[p], nb.key, nb.dist, dx, dy));
         }
         if (p + 1 < n && cur_input[p] != cur_input[p + 1]) {
           std::string c = cur_input;
@@ -1872,14 +1986,50 @@ class SongyanLmFilter : public rime::Filter {
       const bool allow_neighbor_this_pass = tier3_neighbor_patch_ && (prof[worst_idx] < -7.5f);
       if (allow_neighbor_this_pass) EnsureSyllableReverseIndex();
 
+      // Compute syllable-to-input offsets when touch trace aligns with current composition.
+      const std::string cur_input =
+          (engine_ && engine_->context()) ? engine_->context()->input() : std::string();
+      const bool has_aligned_touch =
+          allow_neighbor_this_pass && !cur_input.empty() &&
+          state().touch_trace.size() == cur_input.size();
+      std::vector<size_t> syl_input_offs;
+      if (has_aligned_touch && dict_->primary_table()) {
+        const bool is_flypy = (schema_id_ == "songyan_flypy");
+        syl_input_offs.reserve(char_len + 1);
+        size_t acc = 0;
+        bool ok_offs = true;
+        for (size_t j = 0; j < char_len; ++j) {
+          syl_input_offs.push_back(acc);
+          if (is_flypy) {
+            acc += 2;
+          } else {
+            std::string s = dict_->primary_table()->GetSyllableById(code[j]);
+            if (s.empty()) { ok_offs = false; break; }
+            acc += s.size();
+          }
+        }
+        if (ok_offs && acc == cur_input.size()) {
+          syl_input_offs.push_back(acc);
+        } else {
+          syl_input_offs.clear();
+        }
+      }
+
       std::vector<const char*> allow_ptrs(w_len);
       std::vector<const float*> pen_ptrs(w_len);
       std::vector<const CachedSurgicalAllow*> cached_entries(w_len, nullptr);
+      std::vector<CachedSurgicalAllow> touch_entries(w_len);
 
       bool allow_ok = true;
       for (size_t k = 0; k < w_len; ++k) {
-        const CachedSurgicalAllow* entry =
-            GetSurgicalAllowForSyllableId(code[w_start + k], allow_neighbor_this_pass);
+        const CachedSurgicalAllow* entry = nullptr;
+        if (!syl_input_offs.empty() &&
+            BuildTouchAwareSurgicalAllow(code[w_start + k], cur_input, syl_input_offs[w_start + k],
+                                         touch_entries[k])) {
+          entry = &touch_entries[k];
+        } else {
+          entry = GetSurgicalAllowForSyllableId(code[w_start + k], allow_neighbor_this_pass);
+        }
         if (!entry || entry->chars.empty()) {
           allow_ok = false;
           break;
@@ -2056,9 +2206,11 @@ class SongyanLmFilter : public rime::Filter {
   // Lazily builds top-80 frequent single Hanzi per initial letter ('a'..'z') for context-conditioned
   // pure-initial expansion (~1-2 ms one-time cost, ranked by .sygr unigram when available).
   void EnsureInitialAllowTable(const SygrModel* grammar) {
-    if (initial_allow_built_ || !EnsureDictionaryLoaded()) return;
+    if (initial_allow_built_ && (grammar == nullptr || initial_allow_has_grammar_)) return;
+    if (!EnsureDictionaryLoaded()) return;
     if (!dict_ || !dict_->primary_table()) return;
     initial_allow_built_ = true;
+    initial_allow_has_grammar_ = (grammar != nullptr);
     EnsureSyllableReverseIndex();
 
     std::unordered_set<std::string> per_init[26];
@@ -2208,6 +2360,103 @@ class SongyanLmFilter : public rime::Filter {
     std::unordered_set<std::string> exact_set;
   };
 
+  // Builds a touch-coordinate-adjusted surgical allow set for a single syllable position so
+  // neighbor edits in the direction the finger slipped receive a continuous Gaussian penalty
+  // rather than a static key-center distance.
+  bool BuildTouchAwareSurgicalAllow(rime::SyllableId sid, const std::string& cur_input,
+                                    size_t input_offset, CachedSurgicalAllow& out) {
+    if (!dict_ || !dict_->primary_table()) return false;
+    const std::string& exact_chars = GetAllowedCharsForSyllableId(sid);
+    if (exact_chars.empty()) return false;
+
+    out.chars.clear();
+    out.pens.clear();
+    out.exact_set.clear();
+    std::unordered_map<std::string, float> char_pen;
+    auto append_chars = [](const std::string& chars_utf8, float pen, size_t max_take,
+                           std::unordered_map<std::string, float>& best_pen,
+                           std::unordered_set<std::string>* exact_out) {
+      std::vector<size_t> offs = Utf8CodepointOffsets(chars_utf8);
+      size_t n_ch = offs.size() > 0 ? (offs.size() - 1) : 0;
+      size_t take = std::min(n_ch, max_take);
+      for (size_t i = 0; i < take; ++i) {
+        std::string ch = chars_utf8.substr(offs[i], offs[i + 1] - offs[i]);
+        auto it = best_pen.find(ch);
+        if (it == best_pen.end() || pen > it->second) best_pen[ch] = pen;
+        if (exact_out) exact_out->insert(ch);
+      }
+    };
+
+    append_chars(exact_chars, 0.0f, 48, char_pen, &out.exact_set);
+
+    constexpr float kNbrPenaltyScale = 2.6f;
+    const bool is_flypy = (schema_id_ == "songyan_flypy");
+    std::string syl = dict_->primary_table()->GetSyllableById(sid);
+    if (!syl.empty()) {
+      if (is_flypy) {
+        std::string fc = CanonicalSyllableToFlypy(syl);
+        if (fc.size() == 2 && input_offset + 2 <= cur_input.size()) {
+          for (size_t off = 0; off < 2; ++off) {
+            float dx = 0.0f, dy = 0.0f;
+            if (cur_input[input_offset + off] == fc[off]) {
+              GetAlignedTouchOffset(cur_input, input_offset + off, dx, dy);
+            }
+            for (const auto& nb : GetQwertyNeighbors(fc[off])) {
+              std::string mut = fc;
+              mut[off] = nb.key;
+              auto fit = flypy_to_sids_.find(mut);
+              if (fit == flypy_to_sids_.end()) continue;
+              const float adj_d = TouchAdjustedNeighborDist(fc[off], nb.key, nb.dist, dx, dy);
+              for (rime::SyllableId nsid : fit->second) {
+                append_chars(GetAllowedCharsForSyllableId(nsid), -kNbrPenaltyScale * adj_d, 24,
+                             char_pen, nullptr);
+              }
+            }
+          }
+          if (fc[0] != fc[1]) {
+            std::string sw{fc[1], fc[0]};
+            auto fit = flypy_to_sids_.find(sw);
+            if (fit != flypy_to_sids_.end()) {
+              for (rime::SyllableId nsid : fit->second) {
+                append_chars(GetAllowedCharsForSyllableId(nsid), -kNbrPenaltyScale * 1.05f, 24,
+                             char_pen, nullptr);
+              }
+            }
+          }
+        }
+      } else if (input_offset + syl.size() <= cur_input.size()) {
+        for (size_t off = 0; off < syl.size(); ++off) {
+          float dx = 0.0f, dy = 0.0f;
+          if (cur_input[input_offset + off] == syl[off]) {
+            GetAlignedTouchOffset(cur_input, input_offset + off, dx, dy);
+          }
+          for (const auto& nb : GetQwertyNeighbors(syl[off])) {
+            std::string mut = syl;
+            mut[off] = nb.key;
+            if (mut == syl) continue;
+            auto sit = syl_to_id_.find(mut);
+            if (sit != syl_to_id_.end()) {
+              const float adj_d = TouchAdjustedNeighborDist(syl[off], nb.key, nb.dist, dx, dy);
+              append_chars(GetAllowedCharsForSyllableId(sit->second), -kNbrPenaltyScale * adj_d,
+                           24, char_pen, nullptr);
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<std::pair<std::string, float>> ranked(char_pen.begin(), char_pen.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+      if (a.second != b.second) return a.second > b.second;
+      return a.first < b.first;
+    });
+    for (const auto& kv : ranked) {
+      out.chars.append(kv.first);
+      out.pens.push_back(kv.second);
+    }
+    return !out.chars.empty();
+  }
+
   // Lazily builds and caches exact (+ optional 1-edit QWERTY neighbor) allowed characters and
   // prior penalties per syllable ID, avoiding per-trigger dictionary scans and hash-map rebuilds.
   const CachedSurgicalAllow* GetSurgicalAllowForSyllableId(rime::SyllableId sid,
@@ -2330,6 +2579,7 @@ class SongyanLmFilter : public rime::Filter {
   float tier3_typo_margin_ = 3.0f;
   float sygr_skip_margin_ = 10.0f;
   bool initial_allow_built_ = false;
+  bool initial_allow_has_grammar_ = false;
   std::string initial_allow_cache_[26];
 };
 
@@ -2388,6 +2638,9 @@ class SongyanLmPredictor : public rime::Processor {
       st.consecutive_backspaces = rapid ? (st.consecutive_backspaces + 1) : 1;
       st.last_backspace_time = now;
       st.last_key_was_backspace.store(true, std::memory_order_release);
+      if (!st.touch_trace.empty()) {
+        st.touch_trace.pop_back();
+      }
 
       // If deleting already-committed text immediately after a commit, track how many chars were
       // deleted so erasing the full last commit suppresses that rejected candidate on retype.
@@ -2411,6 +2664,9 @@ class SongyanLmPredictor : public rime::Processor {
       ResetBackspaceStreak(st);
     }
     if (keycode == XK_BackSpace || keycode == XK_Escape) {
+      if (keycode == XK_Escape) {
+        st.touch_trace.clear();
+      }
       last_action_ = kDelete;
       pending_predict_ = false;
       state().last_predictions.clear();
