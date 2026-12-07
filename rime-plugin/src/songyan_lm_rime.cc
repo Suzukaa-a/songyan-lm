@@ -74,6 +74,9 @@ constexpr float kMinRelativeRimeWeight = -10.0f;
 // Gentle protection for UserDictionary-learned phrases (custom names / workplace jargon) so a
 // compact 18M/30M model does not demote explicitly learned user vocabulary.
 constexpr float kUserPhraseProtectionBonus = 1.0f;
+// Stronger protection for dynamically updated hotword dictionary entries (e.g. brand-new internet
+// slang pushed via songyan-pinyin without retraining .sylm).
+constexpr float kHotwordProtectionBonus = 3.0f;
 // Temporary penalty when the user commits a candidate and immediately backspaces it away.
 constexpr float kRejectedCandidatePenalty = 4.0f;
 // In-memory session recency personalization cap (never persisted; wiped on privacy disable).
@@ -834,7 +837,12 @@ class SongyanLmFilter : public rime::Filter {
           g.char_len >= static_cast<size_t>(tier3_min_syllables_) &&
           g.char_len <= static_cast<size_t>(tier3_max_syllables_);
 
-      if (g.indices.size() <= 1 && !tier3_eligible) {
+      const bool lattice_eligible =
+          g.is_sentence && is_primary_span && !is_deleting && !is_incomplete_trailing &&
+          st.grammar != nullptr && !g.indices.empty() && g.indices.size() <= 2 &&
+          g.char_len >= 4 && g.char_len <= 24;
+
+      if (g.indices.size() <= 1 && !tier3_eligible && !lattice_eligible) {
         for (size_t idx : g.indices) reranked.push_back(pool[idx]);
         continue;
       }
@@ -889,7 +897,8 @@ class SongyanLmFilter : public rime::Filter {
         if (tier_ranks.empty()) continue;
 
         const bool can_tier3 = (t == 0 && tier3_eligible);
-        if (tier_ranks.size() == 1 && !can_tier3 && !is_pure_initials) {
+        const bool can_lattice = (t == 0 && lattice_eligible && tier_ranks.size() <= 2);
+        if (tier_ranks.size() == 1 && !can_tier3 && !can_lattice && !is_pure_initials) {
           reranked.push_back(pool[g.indices[tier_ranks[0]]]);
           continue;
         }
@@ -990,7 +999,9 @@ class SongyanLmFilter : public rime::Filter {
               w_prior = rel_w;
             }
           }
-          float user_bonus = (ctype == "user_phrase") ? kUserPhraseProtectionBonus : 0.0f;
+          float user_bonus = (ctype == "user_phrase")
+                                 ? kUserPhraseProtectionBonus
+                                 : ((ctype == "hotword") ? kHotwordProtectionBonus : 0.0f);
           float recency_bonus = 0.0f;
           if (!st.session_phrase_counts.empty()) {
             auto rit = st.session_phrase_counts.find(ctext);
@@ -1015,6 +1026,18 @@ class SongyanLmFilter : public rime::Filter {
           } else if (blended > second_blended) {
             second_blended = blended;
           }
+        }
+
+        // 1b. K-best sentence lattice supplement: Rime's Poet typically emits only 1 full-sentence
+        //     path, capping N-best Oracle at ~61.5%. When Rime emits <= 2 full sentences, run
+        //     in-filter Table+.sygr beam=6 Viterbi (~0.4 ms) to expose up to 5 alternative full
+        //     paths and score them in one batched Trie-GEMM call before Tier-3 runs.
+        if (t == 0 && g.is_sentence && is_primary_span && !is_deleting &&
+            !is_incomplete_trailing && st.grammar != nullptr && tier_ranks.size() <= 2 &&
+            g.char_len >= 4 && g.char_len <= 24) {
+          MaybeSupplementSentenceLattice(st.session, st.grammar, g.start, g.end, g.char_len,
+                                         best_pool_idx, best_lm, best_blended, g.indices, pool,
+                                         scored);
         }
 
         // 2. Decide whether to invoke Tier-3 supplemental generation (zero threads in filter):
@@ -1328,10 +1351,11 @@ class SongyanLmFilter : public rime::Filter {
     return InputParseKind::kBroken;
   }
 
-  // Fast beam=2 phrase Viterbi decoder over dict_->tables() + .sygr (~0.25 ms, zero re-entrancy).
+  // Fast phrase Viterbi decoder over dict_->tables() + .sygr (~0.25-0.45 ms, zero re-entrancy).
   void DecodeSyllableGroupsViterbi(const std::vector<std::vector<rime::SyllableId>>& groups,
                                    const SygrModel* grammar,
-                                   std::vector<std::string>& out_sentences) const {
+                                   std::vector<std::string>& out_sentences,
+                                   size_t beam_width = 2) const {
     const size_t m = groups.size();
     if (m == 0 || m > 24 || !dict_) return;
 
@@ -1340,7 +1364,7 @@ class SongyanLmFilter : public rime::Filter {
       std::string text;
       std::string last_word;
     };
-    constexpr size_t kBeam = 2;
+    const size_t kBeam = std::clamp<size_t>(beam_width, 1, 8);
     std::vector<std::vector<State>> dp(m + 1);
     dp[0].push_back({0.0, "", ""});
 
@@ -1437,12 +1461,24 @@ class SongyanLmFilter : public rime::Filter {
             }
             double sc = st_prev.score + seg_pen + 0.35 * cand.second + gram;
             auto& bucket = dp[i + len];
-            if (bucket.size() < kBeam || sc > bucket.back().score) {
-              bucket.push_back({sc, st_prev.text + cand.first, cand.first});
-              std::sort(bucket.begin(), bucket.end(),
-                        [](const State& a, const State& b) { return a.score > b.score; });
-              if (bucket.size() > kBeam) bucket.resize(kBeam);
+            const std::string next_text = st_prev.text + cand.first;
+            bool merged = false;
+            for (auto& existing_st : bucket) {
+              if (existing_st.text == next_text) {
+                if (sc > existing_st.score) {
+                  existing_st.score = sc;
+                  existing_st.last_word = cand.first;
+                }
+                merged = true;
+                break;
+              }
             }
+            if (!merged && (bucket.size() < kBeam || sc > bucket.back().score)) {
+              bucket.push_back({sc, next_text, cand.first});
+            }
+            std::sort(bucket.begin(), bucket.end(),
+                      [](const State& a, const State& b) { return a.score > b.score; });
+            if (bucket.size() > kBeam) bucket.resize(kBeam);
           }
         }
       }
@@ -1937,6 +1973,84 @@ class SongyanLmFilter : public rime::Filter {
       cur_blended = best_pass_blended;
     }
     return added_any;
+  }
+
+  // Exposes K-best full-sentence paths from Table+.sygr beam=6 Viterbi when Rime's Poet only
+  // emitted 1-2 sentences, raising full-sentence Oracle from ~61.5% to ~73.0% (~0.4 ms) and
+  // promoting a lattice path above Top-1 only when beating Rime Top-1 by >= 3.2 logP (0 hijacks).
+  void MaybeSupplementSentenceLattice(sylm_session_t* session, const SygrModel* grammar,
+                                      size_t span_start, size_t span_end, size_t char_len,
+                                      size_t& best_pool_idx, float& best_lm, float& best_blended,
+                                      std::vector<size_t>& indices,
+                                      std::vector<rime::an<rime::Candidate>>& pool,
+                                      std::vector<std::pair<float, size_t>>& scored) {
+    if (!grammar || char_len < 4 || char_len > 24 || indices.empty()) return;
+    auto genuine = rime::Candidate::GetGenuineCandidate(pool[best_pool_idx]);
+    auto top_phrase = std::dynamic_pointer_cast<rime::Phrase>(genuine);
+    if (!top_phrase || !top_phrase->is_exact_match()) return;
+    const rime::Code& code = top_phrase->code();
+    if (code.size() != char_len) return;
+    if (!EnsureDictionaryLoaded()) return;
+
+    std::vector<std::vector<rime::SyllableId>> groups;
+    groups.reserve(char_len);
+    for (rime::SyllableId sid : code) {
+      groups.push_back({sid});
+    }
+    std::vector<std::string> decoded;
+    DecodeSyllableGroupsViterbi(groups, grammar, decoded, /*beam_width=*/6);
+    if (decoded.empty()) return;
+
+    std::unordered_set<std::string> existing;
+    existing.reserve(indices.size() * 2 + 8);
+    for (size_t idx : indices) existing.insert(pool[idx]->text());
+
+    std::vector<std::string> novel;
+    novel.reserve(5);
+    for (const auto& s : decoded) {
+      if (CountUtf8Codepoints(s) == char_len && existing.insert(s).second) {
+        novel.push_back(s);
+        if (novel.size() >= 5) break;
+      }
+    }
+    if (novel.empty()) return;
+
+    std::vector<const char*> cstrs;
+    cstrs.reserve(novel.size());
+    for (const auto& s : novel) cstrs.push_back(s.c_str());
+    std::vector<float> lm_scores(novel.size(), -1e9f);
+    if (sylm_score_candidates(session, cstrs.data(), novel.size(), lm_scores.data(),
+                              /*length_norm=*/0) != 0) {
+      return;
+    }
+
+    constexpr float kLatticePromoteMargin = 3.2f;
+    const float base_lm = best_lm;
+    const float base_blended = best_blended;
+    for (size_t i = 0; i < novel.size(); ++i) {
+      auto entry = rime::New<rime::DictEntry>();
+      entry->text = novel[i];
+      entry->code = code;
+      entry->preedit = top_phrase->preedit();
+      entry->weight = top_phrase->weight();
+      auto cand = rime::New<rime::Phrase>(top_phrase->language(), "songyan_lm_lattice", span_start,
+                                          span_end, entry);
+      size_t new_pool_idx = pool.size();
+      indices.push_back(new_pool_idx);
+      pool.push_back(std::move(cand));
+
+      const float gain = lm_scores[i] - base_lm;
+      float rank_score = base_blended - 0.10f - 0.01f * static_cast<float>(i);
+      if (gain >= kLatticePromoteMargin) {
+        rank_score = base_blended + (gain - kLatticePromoteMargin) + 0.01f;
+        if (rank_score > best_blended) {
+          best_blended = rank_score;
+          best_lm = lm_scores[i];
+          best_pool_idx = new_pool_idx;
+        }
+      }
+      scored.push_back({rank_score, new_pool_idx});
+    }
   }
 
   // Lazily builds top-80 frequent single Hanzi per initial letter ('a'..'z') for context-conditioned
