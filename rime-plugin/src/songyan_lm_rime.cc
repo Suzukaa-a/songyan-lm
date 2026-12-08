@@ -510,6 +510,16 @@ class SongyanLmFilter : public rime::Filter {
       read_double("songyan_lm/tier3_homophone_margin", 0.0, 10.0, tier3_homophone_margin_);
       read_double("songyan_lm/tier3_typo_margin", 0.5, 12.0, tier3_typo_margin_);
       read_double("songyan_lm/sygr_skip_margin", 0.0, 30.0, sygr_skip_margin_);
+      // Same resolution as SongyanGrammarComponent: a process-wide .sygr left loaded by another
+      // schema does not rank this schema's candidates.
+      std::string sygr_model;
+      std::string grammar_language;
+      cfg->GetString("songyan_grammar/model", &sygr_model);
+      cfg->GetString("grammar/language", &grammar_language);
+      schema_uses_sygr_ =
+          !sygr_model.empty() ||
+          (grammar_language.size() > 5 &&
+           grammar_language.compare(grammar_language.size() - 5, 5, ".sygr") == 0);
     }
     if (ticket.schema) {
       schema_id_ = ticket.schema->schema_id();
@@ -687,11 +697,15 @@ class SongyanLmFilter : public rime::Filter {
 
       const bool is_primary_span =
           (!pool.empty() && g.start == pool[0]->start() && g.end == pool[0]->end());
-      // Skip neural rerank on off-page shorter-span fallback groups and trailing 1-char groups:
-      // Rime + .sygr already rank them cleanly, saving ~30-40% Tier-1 latency and preserving
-      // cand_pool capacity for cross-keystroke incremental KV-cache reuse.
+      // Skip neural rerank on off-page shorter-span fallback groups, and on trailing 1-char
+      // groups when this schema scores with .sygr: Rime + .sygr already rank those cleanly,
+      // saving ~30-40% Tier-1 latency and cand_pool capacity for cross-keystroke KV reuse.
+      // Without .sygr, 1-char fallbacks are in raw dictionary-frequency order (e.g. 窝 before 我
+      // for "wo") and the LM must still order them.
+      const bool sygr_ranks_single_chars = schema_uses_sygr_ && st.grammar != nullptr;
       if (!is_primary_span &&
-          (g.char_len < 2 || g.indices.empty() || g.indices[0] >= kMaxSecondaryRerankStartRank)) {
+          ((g.char_len < 2 && sygr_ranks_single_chars) || g.indices.empty() ||
+           g.indices[0] >= kMaxSecondaryRerankStartRank)) {
         for (size_t idx : g.indices) reranked.push_back(pool[idx]);
         continue;
       }
@@ -2123,6 +2137,7 @@ class SongyanLmFilter : public rime::Filter {
   float tier3_homophone_margin_ = 3.5f;
   float tier3_typo_margin_ = 3.0f;
   float sygr_skip_margin_ = 10.0f;
+  bool schema_uses_sygr_ = false;
   bool initial_allow_built_ = false;
   bool initial_allow_has_grammar_ = false;
   std::unordered_set<std::string> initial_chars_[26];
