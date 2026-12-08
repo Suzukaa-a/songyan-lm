@@ -1,0 +1,5 @@
+schema_list:
+  - schema: songyan_quanpin
+  - schema: songyan_pinyin
+menu:
+  page_size: 5

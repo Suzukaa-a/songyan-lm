@@ -1,0 +1,8 @@
+# Fixture dictionary: 窝(10000) > 卧(9000) > 我(8000), so only the LM filter can surface 我.
+# Mirrors songyanLmFilterReranksLiveRimeCandidates in the Android device test.
+songyan_quanpin	woshi	rerank	woshi	我		@1=我
+songyan_quanpin	women	rerank	women	我们		@0=我们
+songyan_quanpin	zhongguo	rerank	zhongguo	中国		@0=中国
+songyan_quanpin	nihao	rerank	nihao	你好		@0=你好
+songyan_quanpin	xuesheng	rerank	xuesheng	学生		@0=学生
+songyan_quanpin	xuexi	rerank	xuexi	学习		@0=学习

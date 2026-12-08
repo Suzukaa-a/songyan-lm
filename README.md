@@ -51,6 +51,32 @@ cmake --build runtime/build -j
 ./runtime/build/test_grammar path/to/songyan_gram_12m.sygr
 ```
 
+## Plugin tests with real librime
+
+`rime-plugin/tests/e2e/` drives a real librime with the plugin linked in (reranking, privacy pass-through, typo repair). Run it from the plugin directory, with a librime build and a `.sylm` model:
+
+```bash
+cmake -S rime-plugin -B build/rime-plugin -DCMAKE_BUILD_TYPE=Release \
+  -DSONGYAN_LM_LIBRIME_PREFIX=<librime prefix or songyan-ios engine dir> \
+  -DSONGYAN_LM_TEST_MODEL=path/to/songyan_lm_30m_q4.sylm
+cmake --build build/rime-plugin -j
+ctest --test-dir build/rime-plugin --output-on-failure
+```
+
+`SONGYAN_LM_LIBRIME_PREFIX` is an install prefix (`include/rime_api.h`, `lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}`) or a songyan-ios `.local/engine` tree. The plugin also needs librime's source headers and Boost; set `SONGYAN_LM_LIBRIME_SOURCE`, `SONGYAN_LM_LIBRIME_GEN_DIR` (holds `rime/build_config.h`) and `SONGYAN_LM_BOOST_ROOT` if they are not found automatically. Without the prefix or the model, the `e2e_*` tests are reported as skipped. The runtime tests use `-DSONGYAN_LM_TEST_MODEL` / `-DSONGYAN_LM_TEST_GRAMMAR` the same way (`cmake -S runtime -B runtime/build`, then `ctest --test-dir runtime/build`).
+
+## Typo benchmark
+
+Replays `eval/typo_benchmark_v1.json` through librime and the plugin in three touch modes (none, full, holes) and prints accuracy and latency tables:
+
+```bash
+python3 scripts/run_e2e_benchmark.py --librime-prefix <prefix> \
+  --model path/to/songyan_lm_30m_q4.sylm --grammar path/to/songyan_gram_12m.sygr \
+  --scheme-zip path/to/songyan-pinyin.zip [--baseline <git-ref>]
+```
+
+Work files go to `.scratch/e2e_benchmark/`. `--baseline` builds a second harness from that git ref for a before/after comparison. `scripts/eval_typo_benchmark.py` is a separate, Python-side comparison of several correction strategies that needs Squirrel's librime.
+
 ## License
 
 Both the source code in this repository and the prebuilt model weights published on Hugging Face (`Suzukaa-a/songyan-lm`) are licensed under GNU General Public License v3.0 (`GPL-3.0-only`). See [LICENSE](LICENSE).

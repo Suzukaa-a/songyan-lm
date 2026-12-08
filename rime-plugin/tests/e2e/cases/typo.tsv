@@ -1,0 +1,7 @@
+# Broken-input typo repair needs the songyan_pinyin schema id (layout detection).
+# Neighbour-key substitutions and an omission, each expected to be repaired to the top candidate.
+songyan_pinyin	typo_wpmen	typo	wpmen	我们		@0=我们
+songyan_pinyin	typo_qomen	typo	qomen	我们		@0=我们
+songyan_pinyin	typo_xuwsheng	typo	xuwsheng	学生		@0=学生
+songyan_pinyin	typo_wmen	typo	wmen	我们		@0=我们
+songyan_pinyin	typo_nhao	typo	nhao	你好		@0=你好

@@ -1,0 +1,8 @@
+# With songyan_lm.enabled=0 (password / no-personalized-learning fields) the filter must pass Rime's
+# baseline order through untouched; re-enabling must restore reranking and typo repair.
+# Baseline order comes from the fixture dictionary weights (我门 10500 > 我们 10000).
+songyan_quanpin	off_women	privacy	women	我们		@0=我门;@1=我们	songyan_lm.enabled=0
+songyan_quanpin	off_woshi	privacy	woshi	我		@0=窝市;@1=窝;@2=卧;@3=我	songyan_lm.enabled=0
+songyan_pinyin	off_typo	privacy	wpmen	我们		@0!=我们	songyan_lm.enabled=0
+songyan_quanpin	on_women	privacy	women	我们		@0=我们
+songyan_pinyin	on_typo	privacy	wpmen	我们		@0=我们

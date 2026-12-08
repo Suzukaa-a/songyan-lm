@@ -51,6 +51,32 @@ cmake --build runtime/build -j
 ./runtime/build/test_grammar path/to/songyan_gram_12m.sygr
 ```
 
+## 插件测试（真实 librime）
+
+`rime-plugin/tests/e2e/` 用真实的 librime 加载插件，覆盖重排、隐私场景直通与错键纠正。需要一份 librime 构建和一个 `.sylm` 模型：
+
+```bash
+cmake -S rime-plugin -B build/rime-plugin -DCMAKE_BUILD_TYPE=Release \
+  -DSONGYAN_LM_LIBRIME_PREFIX=<librime 前缀或 songyan-ios 的 engine 目录> \
+  -DSONGYAN_LM_TEST_MODEL=path/to/songyan_lm_30m_q4.sylm
+cmake --build build/rime-plugin -j
+ctest --test-dir build/rime-plugin --output-on-failure
+```
+
+`SONGYAN_LM_LIBRIME_PREFIX` 可以是安装前缀（`include/rime_api.h`、`lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}`），也可以是 songyan-ios 的 `.local/engine` 目录。插件还需要 librime 源码头文件和 Boost；找不到时用 `SONGYAN_LM_LIBRIME_SOURCE`、`SONGYAN_LM_LIBRIME_GEN_DIR`（含 `rime/build_config.h`）和 `SONGYAN_LM_BOOST_ROOT` 指定。没有前缀或模型时，`e2e_*` 测试显示为跳过。运行时测试同样用 `-DSONGYAN_LM_TEST_MODEL` / `-DSONGYAN_LM_TEST_GRAMMAR`（`cmake -S runtime -B runtime/build`，再 `ctest --test-dir runtime/build`）。
+
+## 错键基准
+
+把 `eval/typo_benchmark_v1.json` 经 librime 与插件按三种触点模式（none、full、holes）回放，输出准确率与延迟表：
+
+```bash
+python3 scripts/run_e2e_benchmark.py --librime-prefix <前缀> \
+  --model path/to/songyan_lm_30m_q4.sylm --grammar path/to/songyan_gram_12m.sygr \
+  --scheme-zip path/to/songyan-pinyin.zip [--baseline <git-ref>]
+```
+
+中间文件写在 `.scratch/e2e_benchmark/`。`--baseline` 会用该 git ref 另建一个 harness，用于前后对比。`scripts/eval_typo_benchmark.py` 是另一套 Python 侧的多策略对比，依赖 Squirrel 的 librime，予以保留。
+
 ## 许可
 
 本仓库源代码及 Hugging Face（`Suzukaa-a/songyan-lm`）上发布的预训练模型权重均采用 GNU General Public License v3.0（`GPL-3.0-only`）许可，详见 [LICENSE](LICENSE)。
