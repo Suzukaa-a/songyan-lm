@@ -35,10 +35,33 @@ else()
   target_compile_options(test_runtime PRIVATE -O3 -Wall -Wextra)
 endif()
 
+add_executable(test_runtime_edge tests/test_runtime_edge.cc)
+target_link_libraries(test_runtime_edge PRIVATE songyan_lm)
+if(MSVC)
+  target_compile_options(test_runtime_edge PRIVATE /O2 /W4)
+else()
+  target_compile_options(test_runtime_edge PRIVATE -O3 -Wall -Wextra)
+endif()
+
 add_executable(test_grammar tests/test_grammar.cc)
 target_link_libraries(test_grammar PRIVATE songyan_lm)
 if(MSVC)
   target_compile_options(test_grammar PRIVATE /O2 /W4)
 else()
   target_compile_options(test_grammar PRIVATE -O3 -Wall -Wextra)
+endif()
+
+# Model-driven tests run only when a .sylm / .sygr path is supplied, e.g.
+#   cmake -B build -S . -DSONGYAN_LM_TEST_MODEL=/path/model.sylm \
+#                       -DSONGYAN_LM_TEST_GRAMMAR=/path/model.sygr
+set(SONGYAN_LM_TEST_MODEL "" CACHE FILEPATH "Path to a .sylm model used by the runtime tests")
+set(SONGYAN_LM_TEST_GRAMMAR "" CACHE FILEPATH "Path to a .sygr model used by the grammar tests")
+
+enable_testing()
+if(SONGYAN_LM_TEST_MODEL)
+  add_test(NAME runtime COMMAND test_runtime "${SONGYAN_LM_TEST_MODEL}")
+  add_test(NAME runtime_edge COMMAND test_runtime_edge "${SONGYAN_LM_TEST_MODEL}")
+endif()
+if(SONGYAN_LM_TEST_GRAMMAR)
+  add_test(NAME grammar COMMAND test_grammar "${SONGYAN_LM_TEST_GRAMMAR}")
 endif()

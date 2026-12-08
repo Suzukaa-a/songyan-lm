@@ -320,10 +320,13 @@ void sygr_model_free(SygrModel* m) {
 double sygr_query(const SygrModel* m, const char* context, const char* word, int is_rear) {
   if (!m || !word || !*word) return 0.0;
 
-  std::vector<uint32_t> seq;
-  seq.reserve(24);
+  // Reused per thread: librime and the plugin call this thousands of times per keystroke on the
+  // engine thread, so per-call vector allocation dominated short queries.
+  thread_local std::vector<uint32_t> seq;
+  thread_local std::vector<uint32_t> ctx_cps;
+  seq.clear();
   if (context && *context) {
-    std::vector<uint32_t> ctx_cps;
+    ctx_cps.clear();
     utf8_to_codepoints(context, ctx_cps);
     size_t start = ctx_cps.size();
     bool hit_punct = false;

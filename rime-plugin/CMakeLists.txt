@@ -12,8 +12,23 @@
 #       songyan_lm/model: songyan_lm_18m_q4.sylm
 #       songyan_lm/prediction: true
 
-project(rime-songyan-lm)
 cmake_minimum_required(VERSION 3.16)
+project(rime-songyan-lm)
+
+# Unit tests for the librime-free helpers; built only when this directory is the top-level
+# project (librime's plugin build includes it via add_subdirectory).
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  enable_testing()
+  add_executable(test_typo tests/test_typo.cc)
+  target_compile_features(test_typo PRIVATE cxx_std_17)
+  if(MSVC)
+    target_compile_options(test_typo PRIVATE /O2 /W4)
+  else()
+    target_compile_options(test_typo PRIVATE -O2 -Wall -Wextra)
+  endif()
+  add_test(NAME typo COMMAND test_typo)
+  return()
+endif()
 
 option(SONGYAN_LM_ENABLE_AVX2 "Enable x86_64 AVX2/FMA SIMD kernels" ON)
 

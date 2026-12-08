@@ -35,6 +35,14 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 #if defined(__ARM_NEON)
@@ -61,15 +69,6 @@
 #endif
 #define SYLM_RUNTIME_I8MM 1
 #endif
-#ifndef HWCAP2_SME
-#define HWCAP2_SME (1ULL << 23)
-#endif
-#ifndef HWCAP2_SME2
-#define HWCAP2_SME2 (1ULL << 37)
-#endif
-#endif
-#if defined(__ARM_FEATURE_SME)
-#include <arm_sme.h>
 #endif
 
 namespace {
@@ -342,6 +341,17 @@ class SylmThreadPool {
   std::atomic<uint64_t> epoch_{0};
   std::atomic<uint32_t> active_threads_{0};
   std::atomic<uint32_t> done_count_{0};
+  // Epoch for which each chunk was last claimed. A chunk runs exactly once per epoch, by
+  // whichever thread (worker or dispatcher) claims it first.
+  static constexpr uint32_t kMaxThreads = 8;
+  std::atomic<uint64_t> claimed_epoch_[kMaxThreads] = {};
+#if defined(__APPLE__)
+  qos_class_t creator_qos_ = qos_class_self();
+#elif defined(__linux__)
+  int creator_nice_ = 0;
+#endif
+  // How long the dispatching thread waits for workers to start before running their chunks.
+  static constexpr std::chrono::microseconds kWorkerWaitBudget{2000};
   std::atomic<uint32_t> sleeping_count_{0};
   std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
   TaskFn current_fn_ = nullptr;
@@ -350,8 +360,14 @@ class SylmThreadPool {
   std::condition_variable wake_cv_;
 
   SylmThreadPool() {
-    uint32_t n = resolve_thread_count();
+    uint32_t n = std::min(resolve_thread_count(), kMaxThreads);
     num_threads_ = n;
+#if defined(__linux__)
+    // Linux nice values are per thread; capture the engine thread's so workers match it.
+    errno = 0;
+    const int nice_val = getpriority(PRIO_PROCESS, 0);
+    creator_nice_ = (errno == 0) ? nice_val : 0;
+#endif
     if (n <= 1) return;
     workers_.reserve(n - 1);
     for (uint32_t tid = 1; tid < n; ++tid) {
@@ -389,12 +405,28 @@ class SylmThreadPool {
 #endif
   }
 
+  bool try_claim(uint32_t tid, uint64_t epoch) {
+    uint64_t prev = claimed_epoch_[tid].load(std::memory_order_acquire);
+    while (prev < epoch) {
+      if (claimed_epoch_[tid].compare_exchange_weak(prev, epoch, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void dispatch(uint32_t active, TaskFn fn, void* ctx) {
     current_fn_ = fn;
     current_ctx_ = ctx;
     active_threads_.store(active, std::memory_order_relaxed);
     done_count_.store(0, std::memory_order_relaxed);
-    uint64_t next_epoch = epoch_.load(std::memory_order_relaxed) + 1;
+    const uint64_t next_epoch = epoch_.load(std::memory_order_relaxed) + 1;
+    // Chunks beyond `active` have no work this epoch; mark them taken so a late worker that
+    // wakes for this epoch can never claim one after the dispatch returned.
+    for (uint32_t tid = active; tid < num_threads_; ++tid) {
+      claimed_epoch_[tid].store(next_epoch, std::memory_order_relaxed);
+    }
     // seq_cst store paired with worker's seq_cst fetch_add on sleeping_count_ prevents lost wakeups.
     epoch_.store(next_epoch, std::memory_order_seq_cst);
     if (sleeping_count_.load(std::memory_order_seq_cst) > 0) {
@@ -403,24 +435,50 @@ class SylmThreadPool {
     }
     // Main thread executes chunk 0 immediately.
     fn(ctx, 0);
-    // Spin-wait briefly for workers; yield to OS scheduler if a worker was preempted to avoid
-    // livelock/priority inversion on mobile big.LITTLE SoCs.
-    const uint32_t wait_workers = num_threads_ - 1;
+    // Wait briefly for workers; if one has not even started its chunk by then (preempted,
+    // parked on a slow core, or deprioritised), run the unclaimed chunks here instead of letting
+    // a keystroke wait on the scheduler.
+    const uint32_t wait_chunks = active - 1;
+    const auto deadline = std::chrono::steady_clock::now() + kWorkerWaitBudget;
     uint32_t spins = 0;
-    while (done_count_.load(std::memory_order_acquire) < wait_workers) {
-      if (++spins < 2000) {
-        cpu_yield();
-      } else {
+    bool stole = false;
+    while (done_count_.load(std::memory_order_acquire) < wait_chunks) {
+      if (!stole && (++spins & 63) == 0 && std::chrono::steady_clock::now() >= deadline) {
+        stole = true;
+        for (uint32_t tid = 1; tid < active; ++tid) {
+          if (try_claim(tid, next_epoch)) {
+            fn(ctx, tid);
+            done_count_.fetch_add(1, std::memory_order_release);
+          }
+        }
+        continue;
+      }
+      // Chunks still outstanding after stealing are running on workers; yield to them.
+      if (stole) {
         std::this_thread::yield();
-        spins = 0;
+      } else {
+        cpu_yield();
       }
     }
     current_fn_ = nullptr;
     current_ctx_ = nullptr;
   }
 
+  void set_worker_priority() const {
+#if defined(__APPLE__)
+    // Workers sit on the keystroke latency path; never let them run below the engine thread's
+    // QoS, and at least user-initiated even when created from a lower-QoS thread.
+    qos_class_t qos = QOS_CLASS_USER_INITIATED;
+    if (creator_qos_ > qos) qos = creator_qos_;
+    pthread_set_qos_class_self_np(qos, 0);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), creator_nice_);
+#endif
+  }
+
   void worker_loop(uint32_t tid) {
     in_worker_ = true;
+    set_worker_priority();
     uint64_t seen = 0;
     for (;;) {
       uint64_t cur = epoch_.load(std::memory_order_acquire);
@@ -444,46 +502,15 @@ class SylmThreadPool {
         }
       }
       seen = cur;
-      if (tid < active_threads_.load(std::memory_order_relaxed)) {
+      // A successful claim for epoch `cur` proves that dispatch is still waiting on this chunk,
+      // so current_fn_/current_ctx_ still belong to it.
+      if (try_claim(tid, cur)) {
         current_fn_(current_ctx_, tid);
+        done_count_.fetch_add(1, std::memory_order_release);
       }
-      done_count_.fetch_add(1, std::memory_order_release);
     }
   }
 };
-
-// Runtime detection for ARMv9.2+ SME / SME2 (Apple M4/A19+, Snapdragon/Dimensity ARMv9.2+).
-[[maybe_unused]] inline bool cpu_has_sme() {
-#if defined(__aarch64__) && defined(__APPLE__)
-  static const bool has = []() {
-    int val = 0;
-    size_t sz = sizeof(val);
-    return sysctlbyname("hw.optional.arm.FEAT_SME", &val, &sz, nullptr, 0) == 0 && val != 0;
-  }();
-  return has;
-#elif defined(__aarch64__) && defined(__linux__)
-  static const bool has = (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0;
-  return has;
-#else
-  return false;
-#endif
-}
-
-[[maybe_unused]] inline bool cpu_has_sme2() {
-#if defined(__aarch64__) && defined(__APPLE__)
-  static const bool has = []() {
-    int val = 0;
-    size_t sz = sizeof(val);
-    return sysctlbyname("hw.optional.arm.FEAT_SME2", &val, &sz, nullptr, 0) == 0 && val != 0;
-  }();
-  return has;
-#elif defined(__aarch64__) && defined(__linux__)
-  static const bool has = (getauxval(AT_HWCAP2) & HWCAP2_SME2) != 0;
-  return has;
-#else
-  return false;
-#endif
-}
 
 #if defined(SYLM_RUNTIME_DOTPROD)
 inline bool cpu_has_dotprod() {
@@ -1345,106 +1372,11 @@ inline void quantize_batch(const float* x_all, uint32_t N, uint32_t cols, int8_t
 #endif
 }
 
-#if defined(__ARM_FEATURE_SME)
-// ARMv9.2+ SME outer-product tile kernel (streaming SVE SMOPA over ZA32 tiles).
-// Compiled when the target toolchain enables +sme (e.g. Apple M4/A19+ or ARMv9.2+ NDK), and
-// dispatched only when cpu_has_sme() is true at runtime.
-__arm_locally_streaming __arm_new("za") void matmul_q4_sme_range(
-    const QMatrix& mat, const int8_t* qx_all, const float* xs_all, uint32_t N, uint32_t r_begin,
-    uint32_t r_end, float* out_all) {
-  const uint32_t R = mat.rows;
-  const uint32_t C = mat.cols;
-  const uint32_t n_groups = C / 32;
-  const size_t row_bytes = C / 2;
-  const uint64_t svl_w = svcntw();  // 32-bit lanes per ZA tile side (16 on 512-bit SME)
-  const svbool_t pg8 = svptrue_b8();
-  const svbool_t pg32 = svptrue_b32();
-
-  alignas(64) int8_t w_tile[64 * 32];   // up to svl_w rows x 32 cols
-  alignas(64) int8_t x_tile[64 * 32];   // up to svl_w batch x 32 cols
-  alignas(64) float acc_tile[64 * 64];  // [svl_w rows][svl_w batch]
-
-  for (uint32_t r0 = r_begin; r0 < r_end; r0 += static_cast<uint32_t>(svl_w)) {
-    const uint32_t rm = std::min(static_cast<uint32_t>(svl_w), r_end - r0);
-    for (uint32_t b0 = 0; b0 < N; b0 += static_cast<uint32_t>(svl_w)) {
-      const uint32_t bm = std::min(static_cast<uint32_t>(svl_w), N - b0);
-      std::memset(acc_tile, 0, static_cast<size_t>(rm) * bm * sizeof(float));
-      for (uint32_t g = 0; g < n_groups; ++g) {
-        // Unpack rm weight rows for group g (32 INT4 weights -> 32 INT8 weights)
-        for (uint32_t rr = 0; rr < rm; ++rr) {
-          const uint8_t* wsrc = mat.data + static_cast<size_t>(r0 + rr) * row_bytes + g * 16;
-          int8_t* wdst = w_tile + static_cast<size_t>(rr) * 32;
-          for (uint32_t j = 0; j < 16; ++j) {
-            wdst[j] = static_cast<int8_t>(static_cast<int>(wsrc[j] & 0x0Fu) - 8);
-            wdst[j + 16] = static_cast<int8_t>(static_cast<int>(wsrc[j] >> 4) - 8);
-          }
-        }
-        // Gather bm activations for group g
-        for (uint32_t bb = 0; bb < bm; ++bb) {
-          std::memcpy(x_tile + static_cast<size_t>(bb) * 32,
-                      qx_all + static_cast<size_t>(b0 + bb) * C + g * 32, 32);
-        }
-        svzero_za();
-        for (uint32_t k = 0; k < 32; k += 4) {
-          // Pack 4-byte K-slices across rows/batches for svmopa_za32_s8_m
-          alignas(64) int8_t a_col[256];
-          alignas(64) int8_t b_col[256];
-          std::memset(a_col, 0, svl_w * 4);
-          std::memset(b_col, 0, svl_w * 4);
-          for (uint32_t rr = 0; rr < rm; ++rr) {
-            std::memcpy(a_col + rr * 4, w_tile + rr * 32 + k, 4);
-          }
-          for (uint32_t bb = 0; bb < bm; ++bb) {
-            std::memcpy(b_col + bb * 4, x_tile + bb * 32 + k, 4);
-          }
-          svint8_t va = svld1_s8(pg8, a_col);
-          svint8_t vb = svld1_s8(pg8, b_col);
-          svmopa_za32_s8_m(0, pg8, pg8, va, vb);
-        }
-        alignas(64) int32_t row_out[64];
-        for (uint32_t rr = 0; rr < rm; ++rr) {
-          svint32_t vz = svread_hor_za32_s32_m(svdup_s32(0), pg32, 0, rr);
-          svst1_s32(pg32, row_out, vz);
-          const float* sf32 =
-              mat.scales ? (mat.scales + static_cast<size_t>(r0 + rr) * n_groups) : nullptr;
-          const uint16_t* sf16 =
-              mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r0 + rr) * n_groups) : nullptr;
-          float ws = read_scale(sf32, sf16, g);
-          float* dst = acc_tile + static_cast<size_t>(rr) * bm;
-          for (uint32_t bb = 0; bb < bm; ++bb) {
-            dst[bb] += static_cast<float>(row_out[bb]) * ws;
-          }
-        }
-      }
-      for (uint32_t rr = 0; rr < rm; ++rr) {
-        const float* src = acc_tile + static_cast<size_t>(rr) * bm;
-        for (uint32_t bb = 0; bb < bm; ++bb) {
-          out_all[static_cast<size_t>(b0 + bb) * R + (r0 + rr)] = src[bb] * xs_all[b0 + bb];
-        }
-      }
-    }
-  }
-}
-#endif
-
 inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
                                     const float* xs_all, uint32_t N, float* out_all,
                                     const int8_t* xpack_i8mm = nullptr) {
   const uint32_t R = mat.rows;
   const uint32_t C = mat.cols;
-#if defined(__ARM_FEATURE_SME)
-  if (mat.is_int4 && N >= 8 && R >= 64 && (C % 32) == 0 && cpu_has_sme()) {
-    const uint64_t work = static_cast<uint64_t>(N) * R * C;
-    if (work >= 262144ULL) {
-      SylmThreadPool::instance().parallel_for_chunks(R, 32, [&](uint32_t r0, uint32_t r1) {
-        matmul_q4_sme_range(mat, qx_all, xs_all, N, r0, r1, out_all);
-      });
-    } else {
-      matmul_q4_sme_range(mat, qx_all, xs_all, N, 0, R, out_all);
-    }
-    return;
-  }
-#endif
 #if defined(__ARM_FEATURE_MATMUL_INT8) || defined(SYLM_RUNTIME_I8MM)
   if (xpack_i8mm && N >= 2 && C <= 4096 && (C % 8) == 0 && cpu_has_i8mm()) {
     if (mat.is_int4) {
