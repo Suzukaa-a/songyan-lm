@@ -58,3 +58,13 @@ columns: [text, code, weight]
 错因	cuo yin	10500
 就正	jiu zheng	10500
 纠正	jiu zheng	10000
+今	jin	9000
+仅	jin	9500
+天	tian	10000
+气	qi	9500
+以	yi	9500
+按	an	9500
+今天	jin tian	10000
+天气	tian qi	10000
+仅以	jin yi	10000
+议案	yi an	10500

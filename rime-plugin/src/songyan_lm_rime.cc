@@ -633,6 +633,35 @@ class SongyanLmFilter : public rime::Filter {
       translation->Next();
     }
 
+    // On folded layouts (9/14/18-key), `folded_en_filter` places up to 2 high-frequency exact
+    // English matches right after the top 2 Chinese candidates. Hold them aside before Chinese
+    // SpanGroup neural reranking so they spend zero LM compute and are not buried behind an
+    // entire Chinese SpanGroup, then re-insert them after the top 2 reranked Chinese candidates.
+    std::vector<rime::an<rime::Candidate>> preserved_folded_en;
+    if (layout_ == Layout::kOther && !cur_input.empty()) {
+      const size_t scan_n = std::min<size_t>(pool.size(), 4);
+      size_t keep_mask = 0;
+      for (size_t i = 0; i < scan_n && preserved_folded_en.size() < 2; ++i) {
+        const auto& c = pool[i];
+        if (!c || c->start() != 0 || c->end() != cur_input.size()) continue;
+        auto genuine = rime::Candidate::GetGenuineCandidate(c);
+        const std::string& ctype = genuine ? genuine->type() : c->type();
+        if (ctype == "table" && IsAsciiEnglishWord(c->text())) {
+          preserved_folded_en.push_back(c);
+          keep_mask |= (size_t{1} << i);
+        }
+      }
+      if (keep_mask != 0) {
+        std::vector<rime::an<rime::Candidate>> remaining;
+        remaining.reserve(pool.size() - preserved_folded_en.size());
+        for (size_t i = 0; i < pool.size(); ++i) {
+          if (i < scan_n && (keep_mask & (size_t{1} << i))) continue;
+          remaining.push_back(std::move(pool[i]));
+        }
+        pool = std::move(remaining);
+      }
+    }
+
     const bool tier3_active = IsTier3Active();
     if (!last_tier3_input_.empty() && cur_input != last_tier3_input_) {
       last_tier3_input_.clear();
@@ -654,6 +683,18 @@ class SongyanLmFilter : public rime::Filter {
     if (can_broken_repair && !HasTopExactEnglishMatch(pool, cur_input.size())) {
       MaybeRepairBrokenInput(st.session, st.grammar, cur_input, seg_start_, seg_end_, pool,
                              broken_repairs);
+    } else if (typo_repair_enabled_ && !rapid_deleting && layout_ == Layout::kFullPinyin &&
+               parse_kind == InputParseKind::kCleanComplete && cur_input.size() >= 5 &&
+               seg_start_ == 0 && seg_end_ == cur_input.size() && !pool.empty() &&
+               !HasTopExactEnglishMatch(pool, cur_input.size())) {
+      // `t` -> `y` before `ian`/`iao`/`ie` splits into two valid syllables (`yi` + `an`/`ao`/`e`),
+      // bypassing broken-input repair and fixed-length surgical patching (e.g. `jinyian` -> `仅以按`
+      // instead of `今天`). Gate strictly on sentence top-1 so valid phrases (`议案`) are untouched.
+      auto top_genuine = rime::Candidate::GetGenuineCandidate(pool[0]);
+      if (top_genuine && top_genuine->type() == "sentence" && HasYianGlideSlip(cur_input)) {
+        MaybeRepairYianGlideSlip(st.session, st.grammar, cur_input, seg_start_, seg_end_, pool,
+                                 broken_repairs);
+      }
     }
     // When broken-input repair already produced top neural-ranked repairs, keep Rime's broken
     // fallback pool below them in Rime+.sygr order without spending a second neural pass and
@@ -672,6 +713,16 @@ class SongyanLmFilter : public rime::Filter {
     }
 
     if (pool.empty() || (pool.size() == 1 && !tier3_active && st.grammar == nullptr)) {
+      if (!preserved_folded_en.empty()) {
+        size_t insert_pos = 0;
+        while (insert_pos < pool.size() && insert_pos < 2 &&
+               pool[insert_pos]->start() == 0 && pool[insert_pos]->end() == cur_input.size()) {
+          ++insert_pos;
+        }
+        pool.insert(pool.begin() + static_cast<std::ptrdiff_t>(insert_pos),
+                    std::make_move_iterator(preserved_folded_en.begin()),
+                    std::make_move_iterator(preserved_folded_en.end()));
+      }
       return rime::New<RerankedTranslation>(std::move(pool), translation);
     }
 
@@ -1040,6 +1091,18 @@ class SongyanLmFilter : public rime::Filter {
       }
     }
 
+    if (!preserved_folded_en.empty()) {
+      size_t insert_pos = 0;
+      while (insert_pos < reranked.size() && insert_pos < 2 &&
+             reranked[insert_pos]->start() == 0 &&
+             reranked[insert_pos]->end() == cur_input.size()) {
+        ++insert_pos;
+      }
+      reranked.insert(reranked.begin() + static_cast<std::ptrdiff_t>(insert_pos),
+                      std::make_move_iterator(preserved_folded_en.begin()),
+                      std::make_move_iterator(preserved_folded_en.end()));
+    }
+
     return rime::New<RerankedTranslation>(std::move(reranked), translation);
   }
 
@@ -1366,6 +1429,108 @@ class SongyanLmFilter : public rime::Filter {
     for (size_t k = 0; k < dp[m].size(); ++k) {
       materialize(static_cast<uint32_t>(m), static_cast<uint32_t>(k), text_a);
       if (!text_a.empty()) out_sentences.push_back(text_a);
+    }
+  }
+
+  static bool HasYianGlideSlip(const std::string& input) {
+    return input.find("yian") != std::string::npos || input.find("yiao") != std::string::npos ||
+           input.find("yie") != std::string::npos;
+  }
+
+  // Repairs `t` -> `y` slips before `ian`/`iao`/`ie` that accidentally parse as `yi` + `an`/`ao`/`e`
+  // (e.g. `jinyian` -> `今天`, `mingyian` -> `明天`, `yianqi` -> `天气`, `jinyianyianqi` -> `今天天气`).
+  // Only promotes when neural per-char LM score beats Rime's sentence top-1 by a strict margin.
+  void MaybeRepairYianGlideSlip(sylm_session_t* session, const SygrModel* grammar,
+                                const std::string& cur_input, size_t span_start, size_t span_end,
+                                const std::vector<rime::an<rime::Candidate>>& pool,
+                                std::vector<rime::an<rime::Candidate>>& out_repairs) {
+    if (pool.empty() || !EnsureDictionaryLoaded()) return;
+    EnsureSyllableReverseIndex();
+
+    struct SlipEdit {
+      std::string keys;
+      float cost;
+    };
+    std::vector<SlipEdit> edits;
+    std::unordered_set<std::string> seen_keys;
+    std::vector<size_t> positions;
+    for (size_t i = 0; i + 3 <= cur_input.size(); ++i) {
+      if (cur_input[i] != 'y' || cur_input[i + 1] != 'i') continue;
+      const bool is_yian = (i + 4 <= cur_input.size() && cur_input.compare(i, 4, "yian") == 0);
+      const bool is_yiao = (i + 4 <= cur_input.size() && cur_input.compare(i, 4, "yiao") == 0);
+      const bool is_yie = (cur_input.compare(i, 3, "yie") == 0);
+      if (is_yian || is_yiao || is_yie) {
+        positions.push_back(i);
+        std::string mut = cur_input;
+        mut[i] = 't';
+        if (seen_keys.insert(mut).second) edits.push_back({std::move(mut), 1.0f});
+      }
+    }
+    if (positions.size() >= 2 && positions.size() <= 3) {
+      std::string all_mut = cur_input;
+      for (size_t pos : positions) all_mut[pos] = 't';
+      if (seen_keys.insert(all_mut).second) {
+        edits.push_back({std::move(all_mut), static_cast<float>(positions.size())});
+      }
+    }
+    if (edits.empty()) return;
+
+    std::unordered_map<std::string, float> cand_cost;
+    std::vector<std::string> texts;
+    texts.reserve(12);
+    const std::string& orig_text = pool[0]->text();
+    texts.push_back(orig_text);
+
+    std::vector<std::vector<rime::SyllableId>> groups;
+    std::vector<std::string> decoded;
+    for (const auto& ed : edits) {
+      if (!ParseFullPinyinToSids(ed.keys, groups)) continue;
+      decoded.clear();
+      DecodeSyllableGroupsViterbi(groups, grammar, decoded, /*beam_width=*/4);
+      for (size_t di = 0; di < std::min<size_t>(decoded.size(), 3); ++di) {
+        const std::string& s = decoded[di];
+        if (s == orig_text) continue;
+        auto it = cand_cost.find(s);
+        if (it == cand_cost.end()) {
+          cand_cost[s] = ed.cost;
+          texts.push_back(s);
+        } else if (ed.cost < it->second) {
+          it->second = ed.cost;
+        }
+      }
+    }
+    if (texts.size() <= 1) return;
+
+    std::vector<const char*> cstrs;
+    cstrs.reserve(texts.size());
+    for (const auto& s : texts) cstrs.push_back(s.c_str());
+    std::vector<float> lm_scores(texts.size(), -1e9f);
+    if (sylm_score_candidates(session, cstrs.data(), cstrs.size(), lm_scores.data(), 0) != 0) {
+      return;
+    }
+
+    const size_t orig_clen = std::max<size_t>(1, CountUtf8Codepoints(orig_text));
+    const float orig_avg = lm_scores[0] / static_cast<float>(orig_clen);
+    constexpr float kYianPromotePerCharMargin = 0.25f;
+    constexpr float kYianPromoteTotalMargin = 5.0f;
+
+    std::vector<std::pair<float, size_t>> winners;
+    for (size_t i = 1; i < texts.size(); ++i) {
+      const size_t clen = std::max<size_t>(1, CountUtf8Codepoints(texts[i]));
+      const float adj_total = lm_scores[i] - kRepairEditCostLmWeight * cand_cost[texts[i]];
+      const float adj = adj_total / static_cast<float>(clen);
+      if (adj - orig_avg >= kYianPromotePerCharMargin &&
+          adj_total - lm_scores[0] >= kYianPromoteTotalMargin) {
+        winners.push_back({adj, i});
+      }
+    }
+    if (winners.empty()) return;
+    std::sort(winners.begin(), winners.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    const size_t emit_n = std::min<size_t>(2, winners.size());
+    for (size_t i = 0; i < emit_n; ++i) {
+      out_repairs.push_back(rime::New<rime::SimpleCandidate>(
+          "songyan_lm_typo_repair", span_start, span_end, texts[winners[i].second]));
     }
   }
 
