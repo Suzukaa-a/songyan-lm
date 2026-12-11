@@ -1,0 +1,6 @@
+# Backspace must preserve LM reranking on 1-2 deletes and recover after rapid 3+ deletes via pause trigger.
+songyan_pinyin	bs_single_women	backspace	womenx<	我们		@0=我们
+songyan_pinyin	bs_double_women	backspace	womenxy<<	我们		@0=我们
+songyan_pinyin	bs_rapid_recover	backspace	womenxyz<<<|	我们		@0=我们
+songyan_pinyin	bs_single_zhongguo	backspace	zhongguoa<	中国		@0=中国
+songyan_pinyin	bs_single_typo	backspace	wpmena<	我们		@0=我们

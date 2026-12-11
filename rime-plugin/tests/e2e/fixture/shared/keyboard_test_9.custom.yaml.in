@@ -1,0 +1,6 @@
+patch:
+  grammar/language: ""
+  engine/processors/@before 0: songyan_lm_predictor
+  engine/filters: [uniquifier, songyan_lm_filter]
+  songyan_lm/model: "@SONGYAN_LM_TEST_MODEL@"
+  songyan_lm/tier3: true

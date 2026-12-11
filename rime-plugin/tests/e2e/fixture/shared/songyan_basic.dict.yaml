@@ -49,3 +49,12 @@ columns: [text, code, weight]
 雪生	xue sheng	10500
 你好	ni hao	10000
 泥好	ni hao	10500
+错	cuo	9000
+音	yin	9000
+因	yin	10000
+纠	jiu	9000
+就	jiu	10000
+正	zheng	9000
+错因	cuo yin	10500
+就正	jiu zheng	10500
+纠正	jiu zheng	10000

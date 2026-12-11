@@ -1,0 +1,8 @@
+# 9-key companion schema LM alignment with QWERTY: reranking and backspace parity.
+keyboard_test_9	t9_women	nine_key	96636	我们		@0=我们
+keyboard_test_9	t9_zhongguo	nine_key	94664486	中国		@0=中国
+keyboard_test_9	t9_nihao	nine_key	64426	你好		@0=你好
+keyboard_test_9	t9_xuesheng	nine_key	98374364	学生		@0=学生
+keyboard_test_9	t9_xuexi	nine_key	98394	学习		@0=学习
+keyboard_test_9	t9_bs_single	nine_key	966362<	我们		@0=我们
+keyboard_test_9	t9_bs_rapid_recover	nine_key	96636234<<<|	我们		@0=我们

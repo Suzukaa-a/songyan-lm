@@ -5,3 +5,4 @@ songyan_pinyin	typo_qomen	typo	qomen	我们		@0=我们
 songyan_pinyin	typo_xuwsheng	typo	xuwsheng	学生		@0=学生
 songyan_pinyin	typo_wmen	typo	wmen	我们		@0=我们
 songyan_pinyin	typo_nhao	typo	nhao	你好		@0=你好
+songyan_pinyin	typo_cuouinjiuzheng	typo	cuouinjiuzheng	错音纠正		@0=错音纠正	songyan_lm.tier3=1;songyan_lm.context=拼音

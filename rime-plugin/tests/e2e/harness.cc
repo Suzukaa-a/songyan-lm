@@ -3,6 +3,8 @@
 //
 // Case TSV columns (tab separated, '#' starts a comment line):
 //   schema  id  category  keys  target  touch  [expect]  [props]
+// keys:   printable ASCII keys, plus '<' for XK_BackSpace (0xff08) and '|' to fire
+//         songyan_lm.tier3_trigger (simulating a typing/backspace pause refresh).
 // touch:  comma separated "dx:dy" per key (hundredths of a key width) or "-" for a missing sample;
 //         empty means no touch data.
 // expect: ';' separated "@N=text" (candidate N must equal text) or "@N!=text"; the process exits
@@ -160,16 +162,23 @@ int main(int argc, char** argv) {
     const std::string& keys = f[3];
     for (size_t i = 0; i < keys.size(); ++i) {
       const auto t0 = std::chrono::steady_clock::now();
-      if (i < touch.size() && touch[i] != "-") {
-        const auto xy = Split(touch[i], ':');
-        if (xy.size() == 2) {
-          char buf[64];
-          std::snprintf(buf, sizeof buf, "%d:%c:%s,%s", ++touch_seq, keys[i], xy[0].c_str(),
-                        xy[1].c_str());
-          api->set_property(sid, "songyan_lm.touch", buf);
+      if (keys[i] == '|') {
+        char nonce[32];
+        std::snprintf(nonce, sizeof nonce, "%d", ++touch_seq);
+        api->set_property(sid, "songyan_lm.tier3_trigger", nonce);
+      } else {
+        if (i < touch.size() && touch[i] != "-") {
+          const auto xy = Split(touch[i], ':');
+          if (xy.size() == 2) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%d:%c:%s,%s", ++touch_seq, keys[i], xy[0].c_str(),
+                          xy[1].c_str());
+            api->set_property(sid, "songyan_lm.touch", buf);
+          }
         }
+        const int keycode = (keys[i] == '<') ? 0xff08 : static_cast<unsigned char>(keys[i]);
+        api->process_key(sid, keycode, 0);
       }
-      api->process_key(sid, keys[i], 0);
       // Reading the context is part of what a frontend does per key.
       RIME_STRUCT(RimeContext, ctx);
       if (api->get_context(sid, &ctx)) api->free_context(&ctx);

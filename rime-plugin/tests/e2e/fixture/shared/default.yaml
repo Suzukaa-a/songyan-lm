@@ -1,5 +1,6 @@
 schema_list:
   - schema: songyan_quanpin
   - schema: songyan_pinyin
+  - schema: keyboard_test_9
 menu:
   page_size: 5
