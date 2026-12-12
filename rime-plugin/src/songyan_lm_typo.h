@@ -186,29 +186,173 @@ inline std::string CanonicalSyllableToFlypy(const std::string& syl) {
   return std::string{init, f};
 }
 
+// Exact Ziranma Double Pinyin (songyan_double_pinyin) encoder matching songyan_algebra.yaml.
+inline std::string CanonicalSyllableToZiranma(const std::string& syl) {
+  if (syl.empty()) return {};
+  if (syl == "a" || syl == "e" || syl == "o") return syl + syl;
+  if (syl == "ai" || syl == "ei" || syl == "ao" || syl == "ou" || syl == "an" || syl == "en" ||
+      syl == "er") {
+    return syl;
+  }
+  if (syl == "ang") return "ah";
+  if (syl == "eng") return "eg";
+
+  char init = syl[0];
+  size_t fin_pos = 1;
+  if (syl.size() >= 2 && syl[1] == 'h') {
+    if (syl[0] == 's') { init = 'u'; fin_pos = 2; }
+    else if (syl[0] == 'c') { init = 'i'; fin_pos = 2; }
+    else if (syl[0] == 'z') { init = 'v'; fin_pos = 2; }
+  }
+  std::string fin = syl.substr(fin_pos);
+  char f = '\0';
+  if (fin == "a" || fin == "o" || fin == "e" || fin == "i" || fin == "u" || fin == "v") f = fin[0];
+  else if (fin == "iu") f = 'q';
+  else if (fin == "ia" || fin == "ua") f = 'w';
+  else if (fin == "uan" || fin == "van") f = 'r';
+  else if (fin == "ue" || fin == "ve") f = 't';
+  else if (fin == "ing" || fin == "uai") f = 'y';
+  else if (fin == "uo") f = 'o';
+  else if (fin == "un" || fin == "vn") f = 'p';
+  else if (fin == "ong" || fin == "iong") f = 's';
+  else if (fin == "iang" || fin == "uang") f = 'd';
+  else if (fin == "en") f = 'f';
+  else if (fin == "eng") f = 'g';
+  else if (fin == "ang") f = 'h';
+  else if (fin == "ian") f = 'm';
+  else if (fin == "an") f = 'j';
+  else if (fin == "iao") f = 'c';
+  else if (fin == "ao") f = 'k';
+  else if (fin == "ai") f = 'l';
+  else if (fin == "ei") f = 'z';
+  else if (fin == "ie") f = 'x';
+  else if (fin == "ui") f = 'v';
+  else if (fin == "ou") f = 'b';
+  else if (fin == "in") f = 'n';
+  if (f == '\0') return {};
+  return std::string{init, f};
+}
+
+// Exact Microsoft Double Pinyin (songyan_mspy) encoder matching songyan_algebra.yaml.
+inline std::string CanonicalSyllableToMspy(const std::string& syl) {
+  if (syl.empty()) return {};
+  if (syl == "a") return "oa";
+  if (syl == "o") return "oo";
+  if (syl == "e") return "oe";
+  if (syl == "ai") return "ol";
+  if (syl == "ei") return "oz";
+  if (syl == "ao") return "ok";
+  if (syl == "ou") return "ob";
+  if (syl == "an") return "oj";
+  if (syl == "en") return "of";
+  if (syl == "ang") return "oh";
+  if (syl == "eng") return "og";
+  if (syl == "er") return "or";
+
+  char init = syl[0];
+  size_t fin_pos = 1;
+  if (syl.size() >= 2 && syl[1] == 'h') {
+    if (syl[0] == 's') { init = 'u'; fin_pos = 2; }
+    else if (syl[0] == 'c') { init = 'i'; fin_pos = 2; }
+    else if (syl[0] == 'z') { init = 'v'; fin_pos = 2; }
+  }
+  std::string fin = syl.substr(fin_pos);
+  char f = '\0';
+  if (fin == "a" || fin == "o" || fin == "e" || fin == "i" || fin == "u") f = fin[0];
+  else if (fin == "v" || fin == "uai") f = 'y';
+  else if (fin == "iu") f = 'q';
+  else if (fin == "ia" || fin == "ua") f = 'w';
+  else if (fin == "uan") f = 'r';
+  else if (fin == "ue") f = 't';
+  else if (fin == "ve" || fin == "ui") f = 'v';
+  else if (fin == "uo") f = 'o';
+  else if (fin == "un") f = 'p';
+  else if (fin == "ong" || fin == "iong") f = 's';
+  else if (fin == "iang" || fin == "uang") f = 'd';
+  else if (fin == "en") f = 'f';
+  else if (fin == "eng") f = 'g';
+  else if (fin == "ang") f = 'h';
+  else if (fin == "ian") f = 'm';
+  else if (fin == "an") f = 'j';
+  else if (fin == "iao") f = 'c';
+  else if (fin == "ao") f = 'k';
+  else if (fin == "ai") f = 'l';
+  else if (fin == "ing") f = ';';
+  else if (fin == "ei") f = 'z';
+  else if (fin == "ie") f = 'x';
+  else if (fin == "ou") f = 'b';
+  else if (fin == "in") f = 'n';
+  if (f == '\0') return {};
+  return std::string{init, f};
+}
+
+enum class Layout { kOther, kFullPinyin, kFlypy, kZiranma, kMspy };
+
+inline bool IsDoublePinyinLayout(Layout layout) {
+  return layout == Layout::kFlypy || layout == Layout::kZiranma || layout == Layout::kMspy;
+}
+
+inline bool IsLayoutKeyChar(char ch, Layout layout) {
+  return (ch >= 'a' && ch <= 'z') || (layout == Layout::kMspy && ch == ';');
+}
+
+inline std::string CanonicalSyllableToDoublePinyin(const std::string& syl, Layout layout) {
+  switch (layout) {
+    case Layout::kFlypy: return CanonicalSyllableToFlypy(syl);
+    case Layout::kZiranma: return CanonicalSyllableToZiranma(syl);
+    case Layout::kMspy: return CanonicalSyllableToMspy(syl);
+    default: return {};
+  }
+}
+
+// Secondary derived double-pinyin code for algebra `derive/` rules (e.g. mspy `ve -> t` for nve/lve).
+inline std::string CanonicalSyllableToDoublePinyinAlt(const std::string& syl, Layout layout) {
+  if (layout == Layout::kMspy && syl.size() == 3 && syl[1] == 'v' && syl[2] == 'e') {
+    return std::string{syl[0], 't'};
+  }
+  return {};
+}
+
 // Longest Mandarin syllable in keys ("zhuang", "chuang", "shuang").
 constexpr size_t kMaxSyllableKeys = 6;
 
-// Packs 1..6 lowercase keys into a unique non-zero integer so syllable lookups on keystroke
-// paths never build substrings. Returns 0 for anything else.
+// Packs 1..6 lowercase keys (plus ';' for mspy `ing`) into a unique non-zero integer so syllable
+// lookups on keystroke paths never build substrings. Returns 0 for anything else.
 inline uint32_t PackKeys(const char* p, size_t len) {
   if (len == 0 || len > kMaxSyllableKeys) return 0;
   uint32_t v = 0;
   for (size_t i = 0; i < len; ++i) {
-    if (p[i] < 'a' || p[i] > 'z') return 0;
-    v = (v << 5) | static_cast<uint32_t>(p[i] - 'a' + 1);
+    uint32_t code = 0;
+    if (p[i] >= 'a' && p[i] <= 'z') {
+      code = static_cast<uint32_t>(p[i] - 'a' + 1);
+    } else if (p[i] == ';') {
+      code = 27u;
+    } else {
+      return 0;
+    }
+    v = (v << 5) | code;
   }
   return v;
 }
 
 inline uint32_t PackKeys(const std::string& s) { return PackKeys(s.data(), s.size()); }
 
-// Static zero-I/O Mandarin syllable & Xiaohe Double Pinyin lookup tables so strict input
+// Static zero-I/O Mandarin syllable & Double Pinyin lookup tables so strict input
 // classification never loads a duplicate 65 MB Rime dictionary on keystroke #1.
 struct StaticPinyinTables {
   std::unordered_set<uint32_t> full_syls;
   std::unordered_set<uint32_t> full_prefixes;
   std::unordered_set<uint32_t> flypy_codes;
+  std::unordered_set<uint32_t> ziranma_codes;
+  std::unordered_set<uint32_t> mspy_codes;
+
+  const std::unordered_set<uint32_t>& DoublePinyinCodes(Layout layout) const {
+    switch (layout) {
+      case Layout::kZiranma: return ziranma_codes;
+      case Layout::kMspy: return mspy_codes;
+      default: return flypy_codes;
+    }
+  }
 };
 
 inline const StaticPinyinTables& GetStaticPinyinTables() {
@@ -241,6 +385,8 @@ inline const StaticPinyinTables& GetStaticPinyinTables() {
     t.full_syls.reserve(512);
     t.full_prefixes.reserve(512);
     t.flypy_codes.reserve(512);
+    t.ziranma_codes.reserve(512);
+    t.mspy_codes.reserve(512);
     const char* p = kSyllables;
     while (*p) {
       while (*p == ' ') ++p;
@@ -254,6 +400,12 @@ inline const StaticPinyinTables& GetStaticPinyinTables() {
         }
         std::string fc = CanonicalSyllableToFlypy(syl);
         if (fc.size() == 2) t.flypy_codes.insert(PackKeys(fc));
+        std::string zc = CanonicalSyllableToZiranma(syl);
+        if (zc.size() == 2) t.ziranma_codes.insert(PackKeys(zc));
+        std::string mc = CanonicalSyllableToMspy(syl);
+        if (mc.size() == 2) t.mspy_codes.insert(PackKeys(mc));
+        std::string mc_alt = CanonicalSyllableToDoublePinyinAlt(syl, Layout::kMspy);
+        if (mc_alt.size() == 2) t.mspy_codes.insert(PackKeys(mc_alt));
       }
     }
     return t;
@@ -309,11 +461,11 @@ inline int StaticFullPinyinMinSyls(const std::string& keys,
   return StaticFullPinyinMinSyls(keys.data(), keys.size(), syls);
 }
 
-enum class Layout { kOther, kFullPinyin, kFlypy };
-
 inline Layout LayoutForSchema(const std::string& schema_id) {
   if (schema_id == "songyan_pinyin") return Layout::kFullPinyin;
   if (schema_id == "songyan_flypy") return Layout::kFlypy;
+  if (schema_id == "songyan_double_pinyin") return Layout::kZiranma;
+  if (schema_id == "songyan_mspy") return Layout::kMspy;
   return Layout::kOther;
 }
 
@@ -322,7 +474,7 @@ constexpr size_t kMaxClassifiedInputKeys = 48;
 
 enum class InputParseKind { kOther, kCleanComplete, kIncompleteTrailing, kBroken };
 
-// Single-pass zero-I/O strict parse classification for Songyan Pinyin / Xiaohe schemas:
+// Single-pass zero-I/O strict parse classification for Songyan Pinyin & Double Pinyin schemas:
 //   - kCleanComplete: cleanly parses into complete syllables/pairs (skip broken repair).
 //   - kIncompleteTrailing: cleanly formed up to an unfinished trailing syllable (skip both
 //     broken repair and surgical Tier-3 while mid-syllable).
@@ -332,13 +484,14 @@ inline InputParseKind ClassifyInputParse(const std::string& input, Layout layout
   const size_t n = input.size();
   if (n < 2 || n > kMaxClassifiedInputKeys) return InputParseKind::kOther;
   for (char ch : input) {
-    if (ch < 'a' || ch > 'z') return InputParseKind::kOther;
+    if (!IsLayoutKeyChar(ch, layout)) return InputParseKind::kOther;
   }
 
   const auto& tbl = GetStaticPinyinTables();
-  if (layout == Layout::kFlypy) {
+  if (IsDoublePinyinLayout(layout)) {
+    const auto& dp_codes = tbl.DoublePinyinCodes(layout);
     for (size_t i = 0; i + 1 < n; i += 2) {
-      if (!tbl.flypy_codes.count(PackKeys(input.data() + i, 2))) return InputParseKind::kBroken;
+      if (!dp_codes.count(PackKeys(input.data() + i, 2))) return InputParseKind::kBroken;
     }
     return (n % 2) == 0 ? InputParseKind::kCleanComplete : InputParseKind::kIncompleteTrailing;
   }
@@ -351,6 +504,24 @@ inline InputParseKind ClassifyInputParse(const std::string& input, Layout layout
     return InputParseKind::kIncompleteTrailing;
   }
   return InputParseKind::kBroken;
+}
+
+// Detects trailing `[bpmdtnl]ain` transpositions of `-ian` (e.g. `jintain` -> `jintian`,
+// `fangbain` -> `fangbian`, `yidain` -> `yidian`) that parse as `<C>ai` + trailing `n`
+// (kIncompleteTrailing) and thus bypass broken-input repair. Requires at least 5 keys so short
+// single syllables and 4-letter English words (`main`, `pain`) stay untouched.
+inline bool TrailingAinTransposition(const std::string& input, std::string& out_repaired) {
+  const size_t n = input.size();
+  if (n < 5 || n > kMaxClassifiedInputKeys) return false;
+  if (input[n - 3] != 'a' || input[n - 2] != 'i' || input[n - 1] != 'n') return false;
+  const char c = input[n - 4];
+  if (c != 'b' && c != 'p' && c != 'm' && c != 'd' && c != 't' && c != 'n' && c != 'l') {
+    return false;
+  }
+  out_repaired = input;
+  out_repaired[n - 3] = 'i';
+  out_repaired[n - 2] = 'a';
+  return ClassifyInputParse(out_repaired, Layout::kFullPinyin) == InputParseKind::kCleanComplete;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,12 +651,12 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
                                                  const RepairLexicon& lex,
                                                  const std::vector<TouchSample>& touch) {
   std::vector<KeyRepair> ranked;
-  const bool is_flypy = (layout == Layout::kFlypy);
+  const bool is_dp = IsDoublePinyinLayout(layout);
   if (layout == Layout::kOther) return ranked;
   const size_t n = input.size();
   if (n < 3 || n > kMaxClassifiedInputKeys) return ranked;
   for (char ch : input) {
-    if (ch < 'a' || ch > 'z') return ranked;
+    if (!IsLayoutKeyChar(ch, layout)) return ranked;
   }
 
   const auto& static_tbl = GetStaticPinyinTables();
@@ -499,7 +670,7 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
   // clean suffix boundary within one syllable after b, so most edits are rejected in O(1).
   bool sfwd[kMaxClassifiedInputKeys + 1] = {};
   bool sbwd[kMaxClassifiedInputKeys + 1] = {};
-  if (!is_flypy) {
+  if (!is_dp) {
     sfwd[0] = true;
     for (size_t i = 0; i < n; ++i) {
       if (!sfwd[i]) continue;
@@ -535,7 +706,7 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
   buf.reserve(n + 1);
   auto add_repair = [&](const std::string& cand, float cost) {
     int sc = 0;
-    if (is_flypy) {
+    if (is_dp) {
       if (cand.empty() || (cand.size() % 2) != 0) return;
       for (size_t i = 0; i < cand.size(); i += 2) {
         if (!flypy_valid(cand.data() + i)) return;
@@ -561,7 +732,7 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
   // Key span where the parse breaks; edits further away are mildly penalised.
   size_t focus_lo = 0;
   size_t focus_hi = n > 0 ? n - 1 : 0;
-  if (is_flypy) {
+  if (is_dp) {
     for (size_t i = 0; i + 1 < n; i += 2) {
       if (!flypy_valid(input.data() + i)) {
         focus_lo = i;
@@ -573,7 +744,7 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
     }
   }
 
-  if (is_flypy) {
+  if (is_dp) {
     if ((n % 2) == 0) {
       std::vector<size_t> bad;
       for (size_t i = 0; i < n; i += 2) {
@@ -641,16 +812,18 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
         if (even ? !(p < n && pref_ok[p] && suff_ok[p + 1]) : !(pref_ok[p - 1] && suff_ok[p])) {
           continue;
         }
-        for (char ch = 'a'; ch <= 'z'; ++ch) {
+        auto try_insert = [&](char ch) {
           float cost = 0.0f;
           if (!(even ? insert_cost(ch, input[p], cost) : insert_cost(input[p - 1], ch, cost))) {
-            continue;
+            return;
           }
           buf.assign(input, 0, p);
           buf.push_back(ch);
           buf.append(input, p, std::string::npos);
           add_repair(buf, cost + RepairPositionBias(p, focus_lo, focus_hi));
-        }
+        };
+        for (char ch = 'a'; ch <= 'z'; ++ch) try_insert(ch);
+        if (layout == Layout::kMspy) try_insert(';');
       }
     }
   } else {
@@ -745,9 +918,9 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
   }
   auto cmp_repair = [&](const KeyRepair& a, const KeyRepair& b) {
     const float sa =
-        a.cost + (is_flypy ? 0.0f : kRepairFullPerSyllableCost * static_cast<float>(a.syl_count));
+        a.cost + (is_dp ? 0.0f : kRepairFullPerSyllableCost * static_cast<float>(a.syl_count));
     const float sb =
-        b.cost + (is_flypy ? 0.0f : kRepairFullPerSyllableCost * static_cast<float>(b.syl_count));
+        b.cost + (is_dp ? 0.0f : kRepairFullPerSyllableCost * static_cast<float>(b.syl_count));
     if (sa != sb) return sa < sb;
     return a.keys < b.keys;
   };
@@ -755,7 +928,7 @@ inline std::vector<KeyRepair> GenerateKeyRepairs(const std::string& input, Layou
   std::sort(ins_only.begin(), ins_only.end(), cmp_repair);
 
   ranked.reserve(kMaxKeyRepairs);
-  const size_t ins_quota = is_flypy ? 5 : 3;
+  const size_t ins_quota = is_dp ? 5 : 3;
   const size_t non_ins_take =
       std::min(non_ins.size(), kMaxKeyRepairs - std::min(ins_only.size(), ins_quota));
   for (size_t i = 0; i < non_ins_take; ++i) ranked.push_back(std::move(non_ins[i]));

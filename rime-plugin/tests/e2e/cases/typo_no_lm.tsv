@@ -5,6 +5,7 @@
 songyan_pinyin	nolm_bieu	typo	bieu	比如		@0=比如
 songyan_pinyin	nolm_bieu_right	typo	bieu	比如	-,-,45:0,-	@0=比如
 songyan_pinyin	nolm_bieu_left	typo	bieu	比武	-,-,-45:0,-	@0=比武
+songyan_pinyin	nolm_jintain	typo	jintain	今天		@0=今天
 songyan_pinyin	nolm_wpmen	typo	wpmen	我门		@0=我门;@1=我们
 songyan_pinyin	nolm_wmen	typo	wmen	我门		@0=我门;@1=我们
 songyan_pinyin	nolm_xuwsheng	typo	xuwsheng	雪生		@0=雪生;@1=学生

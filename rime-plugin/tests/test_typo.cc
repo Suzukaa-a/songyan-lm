@@ -237,6 +237,40 @@ void TestRepairGenerator() {
   // "hq" is not a Xiaohe code; q->w (horizontal neighbour) spells "hw" (hei).
   CHECK(ContainsRepair(GenerateKeyRepairs("nihq", Layout::kFlypy, lex, no_touch), "nihw"));
 
+  // Trailing `[bpmdtnl]ain` transposition detection (e.g. `jintain` -> `jintian`).
+  std::string ain_fixed;
+  CHECK(TrailingAinTransposition("jintain", ain_fixed) && ain_fixed == "jintian");
+  CHECK(TrailingAinTransposition("fangbain", ain_fixed) && ain_fixed == "fangbian");
+  CHECK(TrailingAinTransposition("yidain", ain_fixed) && ain_fixed == "yidian");
+  CHECK(!TrailingAinTransposition("main", ain_fixed));   // Too short / English word.
+  CHECK(!TrailingAinTransposition("pain", ain_fixed));   // Too short / English word.
+  CHECK(!TrailingAinTransposition("jintian", ain_fixed));
+
+  // Ziranma & Microsoft Double Pinyin layout detection, encoding, and broken-input repair.
+  CHECK(LayoutForSchema("songyan_double_pinyin") == Layout::kZiranma);
+  CHECK(LayoutForSchema("songyan_mspy") == Layout::kMspy);
+  CHECK(CanonicalSyllableToZiranma("zhong") == "vs");
+  CHECK(CanonicalSyllableToZiranma("zhuang") == "vd");
+  CHECK(CanonicalSyllableToZiranma("hao") == "hk");
+  CHECK(CanonicalSyllableToZiranma("qing") == "qy");
+  CHECK(CanonicalSyllableToMspy("zhong") == "vs");
+  CHECK(CanonicalSyllableToMspy("ai") == "ol");
+  CHECK(CanonicalSyllableToMspy("qing") == "q;");
+  CHECK(CanonicalSyllableToMspy("nv") == "ny");
+  CHECK(CanonicalSyllableToMspy("nve") == "nv");
+  CHECK(CanonicalSyllableToDoublePinyinAlt("nve", Layout::kMspy) == "nt");
+  CHECK(ClassifyInputParse("q;tm", Layout::kMspy) == InputParseKind::kCleanComplete);
+  CHECK(ClassifyInputParse("nihk", Layout::kZiranma) == InputParseKind::kCleanComplete);
+  // Build Ziranma/MSPY test lexicons and verify double-tap & neighbour repair.
+  RepairLexicon zlex;
+  RepairLexicon mlex;
+  for (const auto& code : GetStaticPinyinTables().ziranma_codes) zlex.flypy_codes[code] = 8.0f;
+  for (const auto& code : GetStaticPinyinTables().mspy_codes) mlex.flypy_codes[code] = 8.0f;
+  mlex.flypy_codes[PackKeys("q;")] = 12.0f;
+  CHECK(ContainsRepair(GenerateKeyRepairs("vffbuco", Layout::kZiranma, zlex, no_touch), "vfbuco"));
+  CHECK(ContainsRepair(GenerateKeyRepairs("q;;tm", Layout::kMspy, mlex, no_touch), "q;tm"));
+  CHECK(ContainsRepair(GenerateKeyRepairs("qtm", Layout::kMspy, mlex, no_touch), "q;tm"));
+
   // Every emitted full-pinyin repair parses, and syl_count matches the static parse.
   const auto& t = GetStaticPinyinTables();
   for (const char* in : {"kuaidkgui", "meiweti", "jintianlushangducehdule", "xainzai"}) {

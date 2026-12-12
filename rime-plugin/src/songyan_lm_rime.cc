@@ -147,13 +147,16 @@ double SygrWindowPerCharLogp(const SygrModel* grammar, const std::string& window
          static_cast<double>(std::max<size_t>(1, chars));
 }
 
-using songyan_lm::CanonicalSyllableToFlypy;
+using songyan_lm::CanonicalSyllableToDoublePinyin;
+using songyan_lm::CanonicalSyllableToDoublePinyinAlt;
 using songyan_lm::CountUtf8Codepoints;
 using songyan_lm::GetQwertyNeighbors;
 using songyan_lm::InputParseKind;
+using songyan_lm::IsDoublePinyinLayout;
 using songyan_lm::Layout;
 using songyan_lm::TouchAdjustedNeighborDist;
 using songyan_lm::TouchSample;
+using songyan_lm::TrailingAinTransposition;
 using songyan_lm::Utf8CodepointOffsets;
 
 struct GlobalLmState {
@@ -631,13 +634,18 @@ class SongyanLmFilter : public rime::Filter {
     const bool can_broken_repair =
         typo_repair_enabled_ && !rapid_deleting && parse_kind == InputParseKind::kBroken &&
         cur_input.size() >= 3 && seg_start_ == 0 && seg_end_ == cur_input.size();
+    std::string ain_repaired_keys;
+    const bool can_ain_repair =
+        typo_repair_enabled_ && !rapid_deleting && layout_ == Layout::kFullPinyin &&
+        parse_kind == InputParseKind::kIncompleteTrailing && seg_start_ == 0 &&
+        seg_end_ == cur_input.size() && TrailingAinTransposition(cur_input, ain_repaired_keys);
     // Without a loaded .sylm model, stay completely out of the way on clean/incomplete input.
-    if (!has_session && !can_broken_repair) {
+    if (!has_session && !can_broken_repair && !can_ain_repair) {
       return translation;
     }
-    // Allow broken-input repair to rescue empty translations (e.g. first-syllable Xiaohe typo
-    // like "iwdmqi" for "isdmqi" where Rime produces 0 candidates).
-    if (translation->exhausted() && !can_broken_repair) {
+    // Allow broken-input repair to rescue empty translations (e.g. first-syllable double-pinyin
+    // typo like "iwdmqi" for "isdmqi" where Rime produces 0 candidates).
+    if (translation->exhausted() && !can_broken_repair && !can_ain_repair) {
       return translation;
     }
 
@@ -700,6 +708,9 @@ class SongyanLmFilter : public rime::Filter {
     if (can_broken_repair && !HasTopExactEnglishMatch(pool, cur_input.size())) {
       MaybeRepairBrokenInput(st.session, st.grammar, cur_input, seg_start_, seg_end_, pool,
                              broken_repairs);
+    } else if (can_ain_repair && !HasTopExactEnglishMatch(pool, cur_input.size())) {
+      MaybeRepairTrailingAin(st.session, st.grammar, cur_input, ain_repaired_keys, seg_start_,
+                             seg_end_, pool, broken_repairs);
     } else if (has_session && typo_repair_enabled_ && !rapid_deleting &&
                layout_ == Layout::kFullPinyin &&
                parse_kind == InputParseKind::kCleanComplete && cur_input.size() >= 5 &&
@@ -1188,7 +1199,7 @@ class SongyanLmFilter : public rime::Filter {
     if (syl_index_built_ || !dict_ || !dict_->primary_table()) return;
     syl_index_built_ = true;
     auto* tbl = dict_->primary_table().get();
-    const bool need_flypy = (layout_ == Layout::kFlypy);
+    const bool need_dp = IsDoublePinyinLayout(layout_);
     // Table syllable IDs are dense [0 .. syllabary_size); query until empty.
     for (rime::SyllableId sid = 0; sid < 2048; ++sid) {
       std::string syl = tbl->GetSyllableById(sid);
@@ -1204,12 +1215,12 @@ class SongyanLmFilter : public rime::Filter {
       if (const uint32_t packed = songyan_lm::PackKeys(syl)) {
         repair_lexicon_.full_syllables.insert(packed);
       }
-      if (need_flypy) {
-        std::string fc = CanonicalSyllableToFlypy(syl);
-        const uint32_t packed_fc = songyan_lm::PackKeys(fc);
-        if (fc.size() == 2 && packed_fc != 0) {
-          flypy_to_sids_[fc].push_back(sid);
-          float& logfreq = repair_lexicon_.flypy_codes.emplace(packed_fc, -1.0f).first->second;
+      if (need_dp) {
+        auto register_dp = [&](const std::string& code) {
+          const uint32_t packed_dp = songyan_lm::PackKeys(code);
+          if (code.size() != 2 || packed_dp == 0) return;
+          flypy_to_sids_[code].push_back(sid);
+          float& logfreq = repair_lexicon_.flypy_codes.emplace(packed_dp, -1.0f).first->second;
           // Estimate syllable log-frequency from top entry weight for omission repair ranking.
           rime::TableAccessor acc = tbl->QueryWords(sid);
           if (!acc.exhausted()) {
@@ -1219,7 +1230,9 @@ class SongyanLmFilter : public rime::Filter {
               logfreq = std::max(logfreq, lf);
             }
           }
-        }
+        };
+        register_dp(CanonicalSyllableToDoublePinyin(syl, layout_));
+        register_dp(CanonicalSyllableToDoublePinyinAlt(syl, layout_));
       }
     }
   }
@@ -1558,8 +1571,72 @@ class SongyanLmFilter : public rime::Filter {
     }
   }
 
+  // Repairs trailing `[bpmdtnl]ain` -> `[bpmdtnl]ian` transpositions (e.g. `jintain` -> `今天`,
+  // `fangbain` -> `方便`, `yidain` -> `一点`) that parse as `<C>ai` + trailing `n`. Works with or
+  // without a loaded .sylm model. Because `cur_input` is already classified as kIncompleteTrailing
+  // (ending in bare `n`) and exact English matches are filtered by the caller, any full-span
+  // candidate in `pool` relies on a trailing 1-letter `n` abbreviation (e.g. `一袋奶` for `yidain`).
+  void MaybeRepairTrailingAin(sylm_session_t* session, const SygrModel* grammar,
+                              const std::string& cur_input, const std::string& repaired_keys,
+                              size_t span_start, size_t span_end,
+                              const std::vector<rime::an<rime::Candidate>>& pool,
+                              std::vector<rime::an<rime::Candidate>>& out_repairs) {
+    if (cur_input == last_repair_input_ && session == last_repair_session_ &&
+        grammar == last_repair_grammar_) {
+      for (const auto& txt : last_repair_texts_) {
+        out_repairs.push_back(rime::New<rime::SimpleCandidate>("songyan_lm_typo_repair",
+                                                               span_start, span_end, txt));
+      }
+      return;
+    }
+    if (!EnsureDictionaryLoaded()) return;
+    EnsureSyllableReverseIndex();
+
+    std::vector<std::vector<rime::SyllableId>> groups;
+    if (!ParseFullPinyinToSids(repaired_keys, groups)) return;
+    std::vector<std::string> decoded;
+    std::vector<double> decoded_scores;
+    DecodeSyllableGroupsViterbi(groups, grammar, decoded, /*beam_width=*/6, &decoded_scores);
+    if (decoded.empty()) return;
+
+    std::vector<float> scores(decoded.size(), -1e9f);
+    if (session) {
+      std::vector<const char*> cstrs;
+      cstrs.reserve(decoded.size());
+      for (const auto& s : decoded) cstrs.push_back(s.c_str());
+      if (sylm_score_candidates(session, cstrs.data(), cstrs.size(), scores.data(), 0) != 0) {
+        return;
+      }
+    } else {
+      for (size_t i = 0; i < decoded.size(); ++i) {
+        scores[i] = (i < decoded_scores.size()) ? static_cast<float>(decoded_scores[i]) : -1e9f;
+      }
+    }
+
+    std::vector<std::pair<float, size_t>> ranked;
+    ranked.reserve(decoded.size());
+    for (size_t i = 0; i < decoded.size(); ++i) {
+      ranked.push_back({scores[i], i});
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    const size_t emit_n = std::min<size_t>(3, ranked.size());
+    last_repair_input_ = cur_input;
+    last_repair_session_ = session;
+    last_repair_grammar_ = grammar;
+    last_repair_texts_.clear();
+    for (size_t i = 0; i < emit_n; ++i) {
+      const std::string& txt = decoded[ranked[i].second];
+      if (!pool.empty() && pool[0]->text() == txt) continue;
+      last_repair_texts_.push_back(txt);
+      out_repairs.push_back(rime::New<rime::SimpleCandidate>("songyan_lm_typo_repair",
+                                                             span_start, span_end, txt));
+    }
+  }
+
   // Hard-gated broken-input typo repair (works for ALL tiers, including no-.sylm fallback via
-  // Table+.sygr Viterbi scoring): triggers ONLY when raw ASCII input fails strict syllable/flypy
+  // Table+.sygr Viterbi scoring): triggers ONLY when raw ASCII input fails strict syllable/double-pinyin
   // parsing, generates localized 1-edit repairs, decodes via fast Table+.sygr Viterbi, and ranks
   // in ONE batched Tier-1 call when a .sylm session is loaded (or directly by Viterbi score
   // minus edit cost when no .sylm is loaded).
@@ -1570,7 +1647,7 @@ class SongyanLmFilter : public rime::Filter {
                               const std::vector<rime::an<rime::Candidate>>& pool,
                               std::vector<rime::an<rime::Candidate>>& out_repairs) {
     if (layout_ == Layout::kOther) return;
-    const bool is_flypy = (layout_ == Layout::kFlypy);
+    const bool is_dp = IsDoublePinyinLayout(layout_);
 
     // Fast repeat-query cache (e.g., paging candidates)
     if (cur_input == last_repair_input_ && session == last_repair_session_ &&
@@ -1607,8 +1684,8 @@ class SongyanLmFilter : public rime::Filter {
              (old_viterbi - kRepairEditCostLmWeight * old_cost);
     };
     for (const auto& kr : ranked) {
-      bool ok = is_flypy ? ParseFlypyToSids(kr.keys, groups)
-                         : ParseFullPinyinToSids(kr.keys, groups);
+      bool ok = is_dp ? ParseFlypyToSids(kr.keys, groups)
+                      : ParseFullPinyinToSids(kr.keys, groups);
       if (!ok) continue;
       rime::Code primary_code;
       primary_code.reserve(groups.size());
@@ -1882,7 +1959,7 @@ class SongyanLmFilter : public rime::Filter {
           (SygrWindowPerCharLogp(grammar, orig_win, w_len) > kSygrKnownWindowPerCharLogp);
 
       const bool allow_neighbor_this_pass =
-          (layout_ == Layout::kFullPinyin || layout_ == Layout::kFlypy) &&
+          (layout_ == Layout::kFullPinyin || IsDoublePinyinLayout(layout_)) &&
           tier3_neighbor_patch_ && (prof[worst_idx] < kNeighborPatchSpikeLogp);
       if (allow_neighbor_this_pass) EnsureSyllableReverseIndex();
 
@@ -1891,13 +1968,13 @@ class SongyanLmFilter : public rime::Filter {
           (engine_ && engine_->context()) ? engine_->context()->input() : std::string();
       std::vector<size_t> syl_input_offs;
       if (allow_neighbor_this_pass && !touch.empty() && !cur_input.empty()) {
-        const bool is_flypy = (layout_ == Layout::kFlypy);
+        const bool is_dp = IsDoublePinyinLayout(layout_);
         syl_input_offs.reserve(char_len + 1);
         size_t acc = 0;
         bool ok_offs = true;
         for (size_t j = 0; j < char_len; ++j) {
           syl_input_offs.push_back(acc);
-          if (is_flypy) {
+          if (is_dp) {
             acc += 2;
           } else {
             std::string s = dict_->primary_table()->GetSyllableById(code[j]);
@@ -2390,8 +2467,8 @@ class SongyanLmFilter : public rime::Filter {
         entry.edits.push_back({nsid, static_cast<uint8_t>(off), typed, nb, is_swap, dist});
         append_chars(GetAllowedCharsForSyllableId(nsid), kMaxSurgicalNeighborChars, edit_id);
       };
-      if (layout_ == Layout::kFlypy) {
-        const std::string fc = CanonicalSyllableToFlypy(syl);
+      if (IsDoublePinyinLayout(layout_)) {
+        const std::string fc = CanonicalSyllableToDoublePinyin(syl, layout_);
         if (fc.size() == 2) {
           for (size_t off = 0; off < 2; ++off) {
             for (const auto& nb : GetQwertyNeighbors(fc[off])) {
