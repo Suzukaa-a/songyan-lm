@@ -158,6 +158,13 @@ if(SONGYAN_LM_TEST_MODEL)
   endforeach()
 endif()
 
+# No-LM fixture: wires songyan_lm_filter with no .sylm model to verify Viterbi-only typo repair.
+set(_fixture_no_lm "${CMAKE_CURRENT_BINARY_DIR}/fixture_no_lm")
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/fixture/shared" DESTINATION "${_fixture_no_lm}"
+     PATTERN "*.in" EXCLUDE)
+file(WRITE "${_fixture_no_lm}/shared/songyan_pinyin.custom.yaml"
+     "patch:\n  grammar/language: \"\"\n  engine/filters: [uniquifier, songyan_lm_filter]\n  songyan_lm/model: \"\"\n")
+
 # Each test gets a private user directory so deploy output never leaks between tests.
 function(songyan_lm_e2e_test name cases)
   add_test(NAME ${name}
@@ -166,8 +173,13 @@ function(songyan_lm_e2e_test name cases)
                    --cases "${CMAKE_CURRENT_LIST_DIR}/cases/${cases}")
 endfunction()
 
+enable_testing()
+add_test(NAME e2e_typo_no_lm
+         COMMAND songyan_lm_e2e --shared "${_fixture_no_lm}/shared"
+                 --user "${CMAKE_CURRENT_BINARY_DIR}/user_e2e_typo_no_lm"
+                 --cases "${CMAKE_CURRENT_LIST_DIR}/cases/typo_no_lm.tsv")
+
 if(SONGYAN_LM_TEST_MODEL)
-  enable_testing()
   songyan_lm_e2e_test(e2e_rerank rerank.tsv)
   songyan_lm_e2e_test(e2e_privacy privacy.tsv)
   songyan_lm_e2e_test(e2e_typo typo.tsv)

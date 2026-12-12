@@ -68,3 +68,9 @@ columns: [text, code, weight]
 天气	tian qi	10000
 仅以	jin yi	10000
 议案	yi an	10500
+比	bi	9000
+如	ru	9000
+别	bie	10000
+武	wu	8000
+比如	bi ru	10000
+比武	bi wu	8500

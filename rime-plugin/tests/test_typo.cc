@@ -206,6 +206,27 @@ void TestRepairGenerator() {
   for (const auto& k : rt) if (k.keys == "kuaidigui") cost_touch = k.cost;
   CHECK(cost_static > 0 && cost_touch > 0 && cost_touch < cost_static);
 
+  // "bieu" (intended "biru", slipped r->e) is broken because trailing "u" cannot start a syllable;
+  // touch bias toward 'r' vs 'w' steers the substitution cost accordingly.
+  CHECK(ClassifyInputParse("bieu", Layout::kFullPinyin) == InputParseKind::kBroken);
+  auto bieu_static = GenerateKeyRepairs("bieu", Layout::kFullPinyin, lex, no_touch);
+  CHECK(ContainsRepair(bieu_static, "biru"));
+  CHECK(ContainsRepair(bieu_static, "biwu"));
+  auto bieu_right = GenerateKeyRepairs("bieu", Layout::kFullPinyin, lex, {{2, 2, 'e', 0.45f, 0.0f}});
+  auto bieu_left = GenerateKeyRepairs("bieu", Layout::kFullPinyin, lex, {{3, 2, 'e', -0.45f, 0.0f}});
+  auto cost_of = [](const std::vector<KeyRepair>& list, const std::string& keys) {
+    for (const auto& k : list) if (k.keys == keys) return k.cost;
+    return -1.0f;
+  };
+  CHECK(cost_of(bieu_right, "biru") > 0 &&
+        cost_of(bieu_right, "biru") < cost_of(bieu_static, "biru"));
+  CHECK(cost_of(bieu_left, "biwu") > 0 &&
+        cost_of(bieu_left, "biwu") < cost_of(bieu_static, "biwu"));
+  const float right_biwu = cost_of(bieu_right, "biwu");
+  CHECK(right_biwu < 0 || cost_of(bieu_right, "biru") < right_biwu);
+  const float left_biru = cost_of(bieu_left, "biru");
+  CHECK(left_biru < 0 || cost_of(bieu_left, "biwu") < left_biru);
+
   // Omission repair for full pinyin.
   CHECK(ContainsRepair(GenerateKeyRepairs("meiweti", Layout::kFullPinyin, lex, no_touch),
                        "meiwenti"));

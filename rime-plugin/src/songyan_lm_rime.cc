@@ -121,6 +121,10 @@ constexpr int kLegacyTier3MinChars = 4;
 constexpr double kViterbiDictWeightScale = 0.35;
 constexpr double kViterbiSingleCharSegmentPenalty = -2.8;
 constexpr double kViterbiWordSegmentPenalty = -0.6;
+// Per-segment baseline when no .sygr grammar is loaded (matches songyan_app_settings.yaml's
+// no_model_edge_penalty), keeping Viterbi scores negative so per-character normalization
+// compares repairs of different lengths fairly without a neural model.
+constexpr double kViterbiNoGrammarSegmentPenalty = -5.0;
 // 4+-syllable phrases share one weight-sorted tail bucket per 3-syllable prefix; entries past this
 // rank are lighter than every scanned one; on the typo benchmark no match ranked past 106.
 constexpr size_t kViterbiLongPhraseMaxScan = 128;
@@ -544,6 +548,8 @@ class SongyanLmFilter : public rime::Filter {
         last_tier3_input_.clear();
         last_repair_input_.clear();
         last_repair_texts_.clear();
+        last_repair_session_ = nullptr;
+        last_repair_grammar_ = nullptr;
         OnCommitFromNotifier(c);
       });
       prop_conn_ = ctx->property_update_notifier().connect(
@@ -569,15 +575,22 @@ class SongyanLmFilter : public rime::Filter {
   rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation,
                                     rime::CandidateList* /*candidates*/) override {
     auto& st = state();
-    if (!translation || !st.session ||
-        !st.enabled.load(std::memory_order_acquire) ||
+    if (!translation || !st.enabled.load(std::memory_order_acquire) ||
         st.pending_keys.load(std::memory_order_acquire) > 0) {
+      return translation;
+    }
+    const bool has_session = (st.session != nullptr);
+    if (!has_session && (!typo_repair_enabled_ || layout_ == Layout::kOther)) {
       return translation;
     }
     st.last_commit_record = nullptr;
 
     const std::string cur_input =
         (engine_ && engine_->context()) ? engine_->context()->input() : std::string();
+    if (!last_repair_input_.empty() && cur_input != last_repair_input_) {
+      last_repair_input_.clear();
+      last_repair_texts_.clear();
+    }
     // Drop samples of deleted keys here too: a backspace sends no touch sample of its own.
     songyan_lm::TrimTouchTrace(st.touch_trace, cur_input.size());
     const bool input_shrank =
@@ -618,6 +631,10 @@ class SongyanLmFilter : public rime::Filter {
     const bool can_broken_repair =
         typo_repair_enabled_ && !rapid_deleting && parse_kind == InputParseKind::kBroken &&
         cur_input.size() >= 3 && seg_start_ == 0 && seg_end_ == cur_input.size();
+    // Without a loaded .sylm model, stay completely out of the way on clean/incomplete input.
+    if (!has_session && !can_broken_repair) {
+      return translation;
+    }
     // Allow broken-input repair to rescue empty translations (e.g. first-syllable Xiaohe typo
     // like "iwdmqi" for "isdmqi" where Rime produces 0 candidates).
     if (translation->exhausted() && !can_broken_repair) {
@@ -683,7 +700,8 @@ class SongyanLmFilter : public rime::Filter {
     if (can_broken_repair && !HasTopExactEnglishMatch(pool, cur_input.size())) {
       MaybeRepairBrokenInput(st.session, st.grammar, cur_input, seg_start_, seg_end_, pool,
                              broken_repairs);
-    } else if (typo_repair_enabled_ && !rapid_deleting && layout_ == Layout::kFullPinyin &&
+    } else if (has_session && typo_repair_enabled_ && !rapid_deleting &&
+               layout_ == Layout::kFullPinyin &&
                parse_kind == InputParseKind::kCleanComplete && cur_input.size() >= 5 &&
                seg_start_ == 0 && seg_end_ == cur_input.size() && !pool.empty() &&
                !HasTopExactEnglishMatch(pool, cur_input.size())) {
@@ -696,7 +714,7 @@ class SongyanLmFilter : public rime::Filter {
                                  broken_repairs);
       }
     }
-    // When broken-input repair already produced top neural-ranked repairs, keep Rime's broken
+    // When broken-input repair already produced top ranked repairs, keep Rime's broken
     // fallback pool below them in Rime+.sygr order without spending a second neural pass and
     // evicting cand_pool on low-value fallback candidates.
     if (!broken_repairs.empty()) {
@@ -710,6 +728,9 @@ class SongyanLmFilter : public rime::Filter {
         if (seen.insert(c->text()).second) merged.push_back(std::move(c));
       }
       return rime::New<RerankedTranslation>(std::move(merged), translation);
+    }
+    if (!has_session) {
+      return rime::New<RerankedTranslation>(std::move(pool), translation);
     }
 
     if (pool.empty() || (pool.size() == 1 && !tier3_active && st.grammar == nullptr)) {
@@ -1253,7 +1274,8 @@ class SongyanLmFilter : public rime::Filter {
   void DecodeSyllableGroupsViterbi(const std::vector<std::vector<rime::SyllableId>>& groups,
                                    const SygrModel* grammar,
                                    std::vector<std::string>& out_sentences,
-                                   size_t beam_width = 2) const {
+                                   size_t beam_width = 2,
+                                   std::vector<double>* out_scores = nullptr) const {
     const size_t m = groups.size();
     if (m == 0 || m > 24 || !dict_) return;
 
@@ -1386,10 +1408,9 @@ class SongyanLmFilter : public rime::Filter {
           const State prev = dp[i][pi];
           for (size_t ci = 0; ci < cands.size(); ++ci) {
             const std::string& word = cands[ci].first;
-            double gram = 0.0;
-            if (grammar) {
-              gram = sygr_query(grammar, words[prev.word].c_str(), word.c_str(), is_rear);
-            }
+            const double gram =
+                grammar ? sygr_query(grammar, words[prev.word].c_str(), word.c_str(), is_rear)
+                        : kViterbiNoGrammarSegmentPenalty;
             const double sc = prev.score + seg_pen + kViterbiDictWeightScale * cands[ci].second + gram;
             uint64_t h = prev.text_hash;
             for (unsigned char ch : word) h = (h ^ ch) * kFnvPrime;
@@ -1428,7 +1449,10 @@ class SongyanLmFilter : public rime::Filter {
 
     for (size_t k = 0; k < dp[m].size(); ++k) {
       materialize(static_cast<uint32_t>(m), static_cast<uint32_t>(k), text_a);
-      if (!text_a.empty()) out_sentences.push_back(text_a);
+      if (!text_a.empty()) {
+        out_sentences.push_back(text_a);
+        if (out_scores) out_scores->push_back(dp[m][k].score);
+      }
     }
   }
 
@@ -1534,9 +1558,11 @@ class SongyanLmFilter : public rime::Filter {
     }
   }
 
-  // Hard-gated broken-input typo repair (works for ALL tiers including Lite 18M, no Tier-3 needed):
-  // Triggers ONLY when raw ASCII input fails strict syllable/flypy parsing, generates localized
-  // 1-edit repairs, decodes via fast Table+.sygr Viterbi, and ranks in ONE batched Tier-1 call.
+  // Hard-gated broken-input typo repair (works for ALL tiers, including no-.sylm fallback via
+  // Table+.sygr Viterbi scoring): triggers ONLY when raw ASCII input fails strict syllable/flypy
+  // parsing, generates localized 1-edit repairs, decodes via fast Table+.sygr Viterbi, and ranks
+  // in ONE batched Tier-1 call when a .sylm session is loaded (or directly by Viterbi score
+  // minus edit cost when no .sylm is loaded).
   // Repairs are plain SimpleCandidates so committing one never teaches the user dictionary that
   // the mistyped keys spell the corrected word.
   void MaybeRepairBrokenInput(sylm_session_t* session, const SygrModel* grammar,
@@ -1547,7 +1573,8 @@ class SongyanLmFilter : public rime::Filter {
     const bool is_flypy = (layout_ == Layout::kFlypy);
 
     // Fast repeat-query cache (e.g., paging candidates)
-    if (cur_input == last_repair_input_) {
+    if (cur_input == last_repair_input_ && session == last_repair_session_ &&
+        grammar == last_repair_grammar_) {
       for (const auto& txt : last_repair_texts_) {
         out_repairs.push_back(rime::New<rime::SimpleCandidate>("songyan_lm_typo_repair",
                                                                span_start, span_end, txt));
@@ -1565,12 +1592,20 @@ class SongyanLmFilter : public rime::Filter {
     // best sentence from every ranked keystring first so earlier keystrings never crowd out later
     // omission insertions, then backfill runner-up beam hypotheses up to 16 unique sentences.
     std::unordered_map<std::string, float> cand_cost;
+    std::unordered_map<std::string, float> cand_viterbi;
     std::unordered_map<std::string, rime::Code> cand_code;
     std::vector<std::string> ordered_texts;
-    std::vector<std::tuple<std::string, float, rime::Code>> secondary_texts;
+    std::vector<std::tuple<std::string, float, float, rime::Code>> secondary_texts;
     ordered_texts.reserve(16);
     std::vector<std::vector<rime::SyllableId>> groups;
     std::vector<std::string> decoded;
+    std::vector<double> decoded_scores;
+    auto better_hypothesis = [&](float new_viterbi, float new_cost, float old_viterbi,
+                                 float old_cost) {
+      if (session) return new_cost < old_cost;
+      return (new_viterbi - kRepairEditCostLmWeight * new_cost) >
+             (old_viterbi - kRepairEditCostLmWeight * old_cost);
+    };
     for (const auto& kr : ranked) {
       bool ok = is_flypy ? ParseFlypyToSids(kr.keys, groups)
                          : ParseFullPinyinToSids(kr.keys, groups);
@@ -1581,46 +1616,59 @@ class SongyanLmFilter : public rime::Filter {
         if (!g.empty()) primary_code.push_back(g[0]);
       }
       decoded.clear();
-      DecodeSyllableGroupsViterbi(groups, grammar, decoded, /*beam_width=*/6);
+      decoded_scores.clear();
+      DecodeSyllableGroupsViterbi(groups, grammar, decoded, /*beam_width=*/6, &decoded_scores);
       for (size_t di = 0; di < decoded.size(); ++di) {
         const std::string& s = decoded[di];
+        const float vscore =
+            (di < decoded_scores.size()) ? static_cast<float>(decoded_scores[di]) : -1e9f;
         if (di == 0) {
           auto it = cand_cost.find(s);
           if (it == cand_cost.end()) {
             cand_cost[s] = kr.cost;
+            cand_viterbi[s] = vscore;
             cand_code[s] = primary_code;
             ordered_texts.push_back(s);
-          } else if (kr.cost < it->second) {
+          } else if (better_hypothesis(vscore, kr.cost, cand_viterbi[s], it->second)) {
             it->second = kr.cost;
+            cand_viterbi[s] = vscore;
             cand_code[s] = primary_code;
           }
         } else {
-          secondary_texts.emplace_back(s, kr.cost, primary_code);
+          secondary_texts.emplace_back(s, kr.cost, vscore, primary_code);
         }
       }
     }
-    for (const auto& [s, cost, pcode] : secondary_texts) {
+    for (const auto& [s, cost, vscore, pcode] : secondary_texts) {
       auto it = cand_cost.find(s);
       if (it == cand_cost.end()) {
         if (ordered_texts.size() < 16) {
           cand_cost[s] = cost;
+          cand_viterbi[s] = vscore;
           cand_code[s] = pcode;
           ordered_texts.push_back(s);
         }
-      } else if (cost < it->second) {
+      } else if (better_hypothesis(vscore, cost, cand_viterbi[s], it->second)) {
         it->second = cost;
+        cand_viterbi[s] = vscore;
         cand_code[s] = pcode;
       }
     }
     if (ordered_texts.empty()) return;
 
     std::vector<std::string> texts = std::move(ordered_texts);
-    std::vector<const char*> cstrs;
-    cstrs.reserve(texts.size());
-    for (const auto& s : texts) cstrs.push_back(s.c_str());
     std::vector<float> lm_scores(texts.size(), -1e9f);
-    if (sylm_score_candidates(session, cstrs.data(), cstrs.size(), lm_scores.data(), 0) != 0) {
-      return;
+    if (session) {
+      std::vector<const char*> cstrs;
+      cstrs.reserve(texts.size());
+      for (const auto& s : texts) cstrs.push_back(s.c_str());
+      if (sylm_score_candidates(session, cstrs.data(), cstrs.size(), lm_scores.data(), 0) != 0) {
+        return;
+      }
+    } else {
+      for (size_t i = 0; i < texts.size(); ++i) {
+        lm_scores[i] = cand_viterbi[texts[i]];
+      }
     }
 
     std::vector<std::pair<float, size_t>> best;
@@ -1637,7 +1685,7 @@ class SongyanLmFilter : public rime::Filter {
     // Unify broken-input repair with surgical homophone Tier-3: if the top repaired sentence still
     // has a surprise spike (e.g. a 2-char phrase in Viterbi hid a single-char composition like
     // 错因纠正 -> 错音纠正), run one fast exact-syllable surgical pass using its repaired syllables.
-    if (IsTier3Active() && tier3_surgical_ && !best.empty()) {
+    if (session && IsTier3Active() && tier3_surgical_ && !best.empty()) {
       const size_t top_i = best[0].second;
       const std::string& top_txt = texts[top_i];
       auto code_it = cand_code.find(top_txt);
@@ -1729,6 +1777,8 @@ class SongyanLmFilter : public rime::Filter {
     // a lower-scoring #2 repair.
     const size_t emit_n = std::min<size_t>(3, best.size());
     last_repair_input_ = cur_input;
+    last_repair_session_ = session;
+    last_repair_grammar_ = grammar;
     last_repair_texts_.clear();
     if (!best.empty() && !pool.empty() && pool[0]->text() == texts[best[0].second]) {
       return;
@@ -2421,6 +2471,8 @@ class SongyanLmFilter : public rime::Filter {
   std::string last_tier3_input_;
   std::string last_repair_input_;
   std::vector<std::string> last_repair_texts_;
+  const sylm_session_t* last_repair_session_ = nullptr;
+  const SygrModel* last_repair_grammar_ = nullptr;
   bool schema_tier3_enabled_ = false;
   bool schema_tier3_on_demand_ = false;
   bool tier3_surgical_ = true;
