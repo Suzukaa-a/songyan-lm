@@ -1,22 +1,41 @@
+<div align="center">
+
 # songyan-lm
 
-[English](README.md)
+**端侧中英文语言模型（`.sylm`）、语法模型（`.sygr`）、C++ `mmap` 运行时与 `librime` 插件。**
 
-面向[松烟输入法](https://github.com/Suzukaa-a/songyan-android)（[iOS](https://github.com/Suzukaa-a/songyan-ios)）和 `librime` 的端侧语言模型（`.sylm`）、字符 n-gram 语法模型（`.sygr`）、C++ `mmap` 运行时、`librime` 插件与训练脚本。
+[![Hugging Face 模型](https://img.shields.io/badge/Hugging%20Face-Suzukaa--a%2Fsongyan--lm-yellow)](https://huggingface.co/Suzukaa-a/songyan-lm)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-- **预训练模型下载**：[huggingface.co/Suzukaa-a/songyan-lm](https://huggingface.co/Suzukaa-a/songyan-lm)
+[English](README.md) · 简体中文
+
+<br>
+
+<img src=".github/screenshots/demo.png" width="820" alt="SongyanLM 实测演示 — 热词长句、冷门科技术语与生僻字整句重排">
+
+</div>
+
+为 [松烟 Android 版](https://github.com/Suzukaa-a/songyan-android)、[松烟 iOS 版](https://github.com/Suzukaa-a/songyan-ios) 与桌面端 `librime` 提供整句重排、错键纠正与上屏联想能力。
+
+## 核心特性
+
+- **零依赖 C++17/20 `mmap` 运行时：** 独立单文件推理引擎（`sylm_engine.cc`、`sygr_engine.cc`），只读 `mmap` 零拷贝加载、ARM64 NEON / i8mm 向量加速、候选前缀 KV-Cache 共享，并支持移动端低内存回收。
+- **整句重排与上屏联想：** `.sygr` 字符 n-gram 语法打分（支持 CJK 扩展 A/B 与普粤联合叠加）配合 `.sylm` 因果 GQA Transformer 整句重排、复用缓存的局部 Tier-3 补全与连续上屏联想预测。
+- **噪声信道错键纠正（有无 `.sylm` 均可用）：** 结合高斯按键落点概率与音节纠错（破音节、多键、漏键、`-ian`/`-ain` 换位、`t`/`y` 滑键），覆盖全拼及小鹤 / 自然码 / 微软双拼，精确命中始终优先、不误抢准确输入。
+- **引擎侧隐私保护：** 通过 `RimeSetProperty`（`songyan_lm.enabled`）在密码框与无痕场景直通绕过并立即清空缓存上下文。
 
 ## 目录结构
 
 - `runtime/` — 独立 C++17/20 `mmap` 运行时（`sylm_engine.cc`、`sygr_engine.cc`）及测试
-- `rime-plugin/` — `librime` 插件（`songyan_lm_filter`、`songyan_lm_predictor`、`songyan_lm_predict_translator`、`songyan_grammar`）
+- `rime-plugin/` — `librime` 插件（`songyan_lm_filter`、`songyan_lm_predictor`、`songyan_lm_predict_translator`、`songyan_grammar`）与真实 `librime` 端到端测试
 - `src/songyan_lm/` — 模型训练、导出与 `.sygr` 构建脚本
-- `eval/` — 输入法评测集
+- `eval/` — 输入法错键与候选评测集（`typo_benchmark_v1.json`）
+- `scripts/` — 端到端基准测试（`run_e2e_benchmark.py`）与评测工具
 
-## Rime 接入
+## RIME 接入
 
 1. 将本仓库放到 `librime/plugins/songyan-lm` 并正常编译 `librime`。
-2. 从 [huggingface.co/Suzukaa-a/songyan-lm](https://huggingface.co/Suzukaa-a/songyan-lm) 下载模型到 Rime 用户数据目录。
+2. 从 [huggingface.co/Suzukaa-a/songyan-lm](https://huggingface.co/Suzukaa-a/songyan-lm) 下载预训练模型到 RIME 用户数据目录。
 3. 在 `<schema>.custom.yaml` 中加入补丁：
 
 ```yaml
@@ -38,11 +57,13 @@ patch:
 前端可通过标准 `RimeSetProperty` 传递光标前文、隐私状态和按需 Tier-3 触发信号：
 
 - `songyan_lm.context`：光标前的 UTF-8 文本
-- `songyan_lm.enabled`：`"1"` 或 `"0"`（密码/无痕输入框关闭并清空缓存）
+- `songyan_lm.enabled`：`"1"` 或 `"0"`（密码 / 无痕输入框关闭并清空缓存）
 - `songyan_lm.prediction`：`"1"` 或 `"0"`
 - `songyan_lm.tier3_trigger`：在 `songyan_lm/tier3_on_demand: true` 下，输入停顿约 100 ms 后设为 `"1"` 触发候选补充
 
-## 编译运行时测试
+## 编译与测试
+
+### 运行时测试
 
 ```bash
 cmake -B runtime/build -S runtime -DCMAKE_BUILD_TYPE=Release
@@ -51,9 +72,9 @@ cmake --build runtime/build -j
 ./runtime/build/test_grammar path/to/songyan_gram_12m.sygr
 ```
 
-## 插件测试（真实 librime）
+### 插件端到端测试（真实 `librime`）
 
-`rime-plugin/tests/e2e/` 用真实的 librime 加载插件，覆盖重排、隐私场景直通与错键纠正。需要一份 librime 构建和一个 `.sylm` 模型：
+`rime-plugin/tests/e2e/` 使用真实 `librime` 加载插件，覆盖整句重排、隐私直通与错键纠正：
 
 ```bash
 cmake -S rime-plugin -B build/rime-plugin -DCMAKE_BUILD_TYPE=Release \
@@ -63,11 +84,11 @@ cmake --build build/rime-plugin -j
 ctest --test-dir build/rime-plugin --output-on-failure
 ```
 
-`SONGYAN_LM_LIBRIME_PREFIX` 可以是安装前缀（`include/rime_api.h`、`lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}`），也可以是 songyan-ios 的 `.local/engine` 目录。插件还需要 librime 源码头文件和 Boost；找不到时用 `SONGYAN_LM_LIBRIME_SOURCE`、`SONGYAN_LM_LIBRIME_GEN_DIR`（含 `rime/build_config.h`）和 `SONGYAN_LM_BOOST_ROOT` 指定。没有前缀或模型时，`e2e_*` 测试显示为跳过。运行时测试同样用 `-DSONGYAN_LM_TEST_MODEL` / `-DSONGYAN_LM_TEST_GRAMMAR`（`cmake -S runtime -B runtime/build`，再 `ctest --test-dir runtime/build`）。
+`SONGYAN_LM_LIBRIME_PREFIX` 可以是安装前缀（`include/rime_api.h`、`lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}`）或 `songyan-ios` 的 `.local/engine` 目录；未自动找到时可通过 `SONGYAN_LM_LIBRIME_SOURCE`、`SONGYAN_LM_LIBRIME_GEN_DIR` 与 `SONGYAN_LM_BOOST_ROOT` 指定。
 
-## 错键基准
+### 错键基准
 
-把 `eval/typo_benchmark_v1.json` 经 librime 与插件按三种触点模式（none、full、holes）回放，输出准确率与延迟表：
+将 `eval/typo_benchmark_v1.json` 经 `librime` 与插件按三种触点模式（`none`、`full`、`holes`）回放，输出准确率与延迟表：
 
 ```bash
 python3 scripts/run_e2e_benchmark.py --librime-prefix <前缀> \
@@ -75,8 +96,17 @@ python3 scripts/run_e2e_benchmark.py --librime-prefix <前缀> \
   --scheme-zip path/to/songyan-pinyin.zip [--baseline <git-ref>]
 ```
 
-中间文件写在 `.scratch/e2e_benchmark/`。`--baseline` 会用该 git ref 另建一个 harness，用于前后对比。`scripts/eval_typo_benchmark.py` 是另一套 Python 侧的多策略对比，依赖 Squirrel 的 librime，予以保留。
+## 松烟生态
+
+| 仓库 | 说明 |
+| --- | --- |
+| **songyan-lm**（本仓库） | 端侧 `.sylm` 语言模型、`.sygr` 语法模型、C++ `mmap` 运行时与 `librime` 插件 |
+| [songyan-android](https://github.com/Suzukaa-a/songyan-android) | 松烟输入法 Android 版 |
+| [songyan-ios](https://github.com/Suzukaa-a/songyan-ios) | 松烟输入法 iPhone / iPad 版 |
+| [songyan-pinyin](https://github.com/Suzukaa-a/songyan-pinyin) | 松烟拼音与双拼 RIME 输入方案、词库、粤语词表与热词库 |
+| [songyan-asr](https://github.com/Suzukaa-a/songyan-asr) | 端侧流式普通话 / 方言 / 粤语 / 英文语音识别模型（`.syasr`）与独立 Android 扩展 |
+| [songyan-themes](https://github.com/Suzukaa-a/songyan-themes) | 网页外观编辑器（[在线打开](https://suzukaa-a.github.io/songyan-themes/)），Android 与 iOS 通用 |
 
 ## 许可
 
-本仓库源代码及 Hugging Face（`Suzukaa-a/songyan-lm`）上发布的预训练模型权重均采用 GNU General Public License v3.0（`GPL-3.0-only`）许可，详见 [LICENSE](LICENSE)。
+Copyright © 2026 Suzukaa-a。本仓库源代码及 Hugging Face（`Suzukaa-a/songyan-lm`）发布的预训练模型权重均采用 [GPL-3.0-only](LICENSE) 许可。
