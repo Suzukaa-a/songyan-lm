@@ -18,6 +18,10 @@ runtime/build/
 *.safetensors
 *.npz
 *.sygr
+*.sybase
+*.sypack
+*.syasr
+*.sypost
 .scratch/
 .local/
 .env

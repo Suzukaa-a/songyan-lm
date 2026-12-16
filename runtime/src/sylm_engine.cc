@@ -3,6 +3,7 @@
 // Designed for static linking into songyan-ios (RimeKit) and songyan-android (libsongyan_rime.so).
 
 #include "songyan_lm.h"
+#include "songyan_omni_v10.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1689,6 +1690,7 @@ inline void apply_rope_vec(float* vec, uint32_t n_heads, uint32_t head_dim, cons
 }  // namespace
 
 struct sylm_model {
+  syv10_base_t* v10_base = nullptr;
   void* mmap_ptr = nullptr;
   size_t mmap_size = 0;
   Header hdr{};
@@ -1713,6 +1715,10 @@ struct sylm_model {
   size_t max_ascii_len = 1;
 
   ~sylm_model() {
+    if (v10_base) {
+      syv10_base_release(v10_base);
+      v10_base = nullptr;
+    }
 #if defined(_WIN32)
     if (mmap_ptr) {
       UnmapViewOfFile(mmap_ptr);
@@ -1899,7 +1905,20 @@ struct sylm_session {
     tier3_last_topk = 0;
   }
 
+  syv10_session_t* v10_session = nullptr;
+
+  ~sylm_session() {
+    if (v10_session) {
+      syv10_session_free(v10_session);
+      v10_session = nullptr;
+    }
+  }
+
   explicit sylm_session(const sylm_model* m) : model(m) {
+    if (m->v10_base) {
+      v10_session = syv10_session_create(m->v10_base);
+      return;
+    }
     const auto& h = m->hdr;
     last_hidden.resize(h.d_model, 0.0f);
     x.resize(h.d_model);
@@ -2562,10 +2581,52 @@ struct sylm_session {
   }
 };
 
+static sylm_model_t* sylm_model_from_mmap_ptr(void* ptr, size_t fsize);
+
 extern "C" {
+
+SYLM_API sylm_model_t* sylm_model_load_fd(int fd) {
+#if defined(_WIN32)
+  (void)fd;
+  return nullptr;
+#else
+  if (fd < 0) return nullptr;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < kHeaderSize) {
+    return nullptr;
+  }
+  const size_t fsize = static_cast<size_t>(st.st_size);
+  void* ptr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (ptr == MAP_FAILED) return nullptr;
+  if (std::memcmp(ptr, "SYBS", 4) == 0) {
+    munmap(ptr, fsize);
+    syv10_base_t* v10 = nullptr;
+    if (syv10_base_load_fd(fd, 0, fsize, SYV10_LOAD_DEFAULT, &v10) != SYV10_OK || !v10) {
+      return nullptr;
+    }
+    auto model = std::make_unique<sylm_model>();
+    model->v10_base = v10;
+    return model.release();
+  }
+  return sylm_model_from_mmap_ptr(ptr, fsize);
+#endif
+}
 
 SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   if (!path) return nullptr;
+  {
+    syv10_base_info_t info{};
+    if (syv10_inspect_file_mmap(path, &info) == SYV10_OK &&
+        std::memcmp(info.format_magic, "SYBS", 4) == 0) {
+      syv10_base_t* v10 = nullptr;
+      if (syv10_base_load_mmap(path, SYV10_LOAD_DEFAULT, &v10) != SYV10_OK || !v10) {
+        return nullptr;
+      }
+      auto model = std::make_unique<sylm_model>();
+      model->v10_base = v10;
+      return model.release();
+    }
+  }
   void* ptr = nullptr;
   size_t fsize = 0;
 #if defined(_WIN32)
@@ -2601,7 +2662,12 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   close(fd);
   if (ptr == MAP_FAILED) return nullptr;
 #endif
+  return sylm_model_from_mmap_ptr(ptr, fsize);
+}
 
+}  // extern "C"
+
+static sylm_model_t* sylm_model_from_mmap_ptr(void* ptr, size_t fsize) {
   auto model = std::make_unique<sylm_model>();
   model->mmap_ptr = ptr;
   model->mmap_size = fsize;
@@ -2751,17 +2817,36 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   return model.release();
 }
 
+extern "C" {
+
+SYV10_API const syv10_base_t* syv10_base_from_sylm_model(const sylm_model_t* model) {
+  return model ? model->v10_base : nullptr;
+}
+
+SYV10_API syv10_session_t* syv10_session_from_sylm_session(sylm_session_t* session) {
+  return session ? session->v10_session : nullptr;
+}
+
 SYLM_API void sylm_model_free(sylm_model_t* model) { delete model; }
 
 SYLM_API sylm_session_t* sylm_session_create(const sylm_model_t* model) {
   if (!model) return nullptr;
-  return new sylm_session(model);
+  auto* sess = new sylm_session(model);
+  if (model->v10_base && !sess->v10_session) {
+    delete sess;
+    return nullptr;
+  }
+  return sess;
 }
 
 SYLM_API void sylm_session_free(sylm_session_t* session) { delete session; }
 
 SYLM_API void sylm_session_trim_memory(sylm_session_t* session) {
   if (!session) return;
+  if (session->v10_session) {
+    syv10_session_trim_memory(session->v10_session);
+    return;
+  }
   session->cached_ids.clear();
   std::vector<uint16_t>().swap(session->k_cache);
   std::vector<uint16_t>().swap(session->v_cache);
@@ -2792,6 +2877,9 @@ SYLM_API void sylm_session_trim_memory(sylm_session_t* session) {
 SYLM_API int sylm_session_set_context(sylm_session_t* session, const char* utf8_text,
                                       size_t byte_len) {
   if (!session || !session->model) return -1;
+  if (session->v10_session) {
+    return syv10_session_set_context(session->v10_session, utf8_text, byte_len);
+  }
   std::string_view sv(utf8_text ? utf8_text : "", byte_len);
   auto ids = session->model->encode(sv, /*add_bos=*/true);
 
@@ -2916,6 +3004,10 @@ SYLM_API int sylm_session_set_context(sylm_session_t* session, const char* utf8_
 SYLM_API int sylm_score_candidates(sylm_session_t* session, const char* const* candidates_utf8,
                                    size_t candidate_count, float* out_scores, int length_norm) {
   if (!session || !session->model || !candidates_utf8 || !out_scores) return -1;
+  if (session->v10_session) {
+    return static_cast<int>(syv10_score_candidates(session->v10_session, candidates_utf8,
+                                                   candidate_count, out_scores, length_norm));
+  }
   if (candidate_count == 0) return 0;
   if (session->cached_ids.empty()) {
     sylm_session_set_context(session, "", 0);
@@ -3353,6 +3445,17 @@ extern "C" {
 
 SYLM_API int sylm_predict_next(sylm_session_t* session, int beam_width, int max_steps, int top_k,
                                sylm_prediction_t* out_preds) {
+  if (session && session->v10_session) {
+    if (!out_preds || top_k <= 0) return 0;
+    std::vector<syv10_prediction_t> tmp(static_cast<size_t>(top_k));
+    int n = syv10_predict_next(session->v10_session, beam_width, max_steps, top_k, tmp.data());
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; ++i) {
+      std::memcpy(out_preds[i].text, tmp[i].text, sizeof(out_preds[i].text));
+      out_preds[i].score = tmp[i].score;
+    }
+    return n;
+  }
   return predict_next_impl(session, beam_width, max_steps, top_k, out_preds,
                            /*allow_ascii_word_continuation=*/false);
 }
@@ -3361,6 +3464,18 @@ SYLM_API int sylm_complete_prefix(sylm_session_t* session, const char* prefix_ut
                                   size_t prefix_len, int max_steps, int top_k,
                                   sylm_prediction_t* out_preds) {
   if (!session || !session->model || !prefix_utf8 || prefix_len == 0 || !out_preds) return 0;
+  if (session->v10_session) {
+    if (top_k <= 0) return 0;
+    std::vector<syv10_prediction_t> tmp(static_cast<size_t>(top_k));
+    int n = syv10_complete_prefix(session->v10_session, prefix_utf8, prefix_len, max_steps, top_k,
+                                  tmp.data());
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; ++i) {
+      std::memcpy(out_preds[i].text, tmp[i].text, sizeof(out_preds[i].text));
+      out_preds[i].score = tmp[i].score;
+    }
+    return n;
+  }
   if (session->cached_ids.empty()) {
     sylm_session_set_context(session, "", 0);
   }
@@ -3386,6 +3501,18 @@ SYLM_API int sylm_generate_from_pinyin(sylm_session_t* session, const char* cons
                                        const char* const* allowed_chars_utf8, size_t syllable_count,
                                        int beam_width, int top_k, sylm_hypothesis_t* out_hyps) {
   if (!session || !session->model || !syllables || !allowed_chars_utf8 || !out_hyps) return 0;
+  if (session->v10_session) {
+    if (syllable_count == 0 || top_k <= 0) return 0;
+    std::vector<syv10_hypothesis_t> tmp(static_cast<size_t>(top_k));
+    int n = syv10_generate_from_pinyin(session->v10_session, syllables, allowed_chars_utf8,
+                                       syllable_count, beam_width, top_k, tmp.data());
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; ++i) {
+      std::memcpy(out_hyps[i].text, tmp[i].text, sizeof(out_hyps[i].text));
+      out_hyps[i].score = tmp[i].score;
+    }
+    return n;
+  }
   if (syllable_count == 0 || top_k <= 0) return 0;
   if (session->cached_ids.empty()) {
     sylm_session_set_context(session, "", 0);
@@ -3585,6 +3712,10 @@ SYLM_API int sylm_score_token_profile(sylm_session_t* session, const char* candi
   if (!session || !session->model || !candidate_utf8 || !out_char_scores || max_chars == 0) {
     return -1;
   }
+  if (session->v10_session) {
+    return syv10_score_token_profile(session->v10_session, candidate_utf8, out_char_scores,
+                                     max_chars);
+  }
   if (candidate_utf8[0] == '\0') return 0;
   if (session->cached_ids.empty()) {
     sylm_session_set_context(session, "", 0);
@@ -3739,6 +3870,19 @@ SYLM_API int sylm_patch_span(sylm_session_t* session, const char* prefix_utf8,
                              const char* suffix_utf8, int beam_width, int top_k,
                              sylm_hypothesis_t* out_hyps) {
   if (!session || !session->model || !allowed_chars_utf8 || !out_hyps) return 0;
+  if (session->v10_session) {
+    if (span_len == 0 || span_len > 6 || top_k <= 0) return 0;
+    std::vector<syv10_hypothesis_t> tmp(static_cast<size_t>(top_k));
+    int n = syv10_patch_span(session->v10_session, prefix_utf8, allowed_chars_utf8,
+                             allowed_penalties, span_len, suffix_utf8, beam_width, top_k,
+                             tmp.data());
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; ++i) {
+      std::memcpy(out_hyps[i].text, tmp[i].text, sizeof(out_hyps[i].text));
+      out_hyps[i].score = tmp[i].score;
+    }
+    return n;
+  }
   if (span_len == 0 || span_len > 6 || top_k <= 0) return 0;
   if (session->cached_ids.empty()) {
     sylm_session_set_context(session, "", 0);

@@ -10,9 +10,10 @@ extern "C" {
 
 typedef struct SygrModel SygrModel;
 
-/* Open a read-only mmap'd .sygr (Songyan Grammar v1) binary file.
+/* Open a read-only mmap'd .sygr (Songyan Grammar v1) binary file (by path or open POSIX fd).
  * Returns NULL on failure. Zero heap allocation for N-gram tables. */
 SygrModel* sygr_model_load_mmap(const char* path);
+SygrModel* sygr_model_load_fd(int fd);
 
 /* Free model and unmap memory. */
 void sygr_model_free(SygrModel* model);

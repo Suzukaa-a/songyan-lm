@@ -11,19 +11,33 @@ find_package(Threads REQUIRED)
 add_library(songyan_lm STATIC
     src/sylm_engine.cc
     src/sygr_engine.cc
+    src/songyan_omni_v10.cpp
 )
 target_include_directories(songyan_lm PUBLIC include)
 target_link_libraries(songyan_lm PUBLIC Threads::Threads)
 
+add_library(songyan_omni_v10_shared SHARED
+    src/songyan_omni_v10.cpp
+    src/sylm_engine.cc
+    src/sygr_engine.cc
+)
+set_target_properties(songyan_omni_v10_shared PROPERTIES OUTPUT_NAME "songyan_omni_v10")
+target_include_directories(songyan_omni_v10_shared PUBLIC include)
+target_link_libraries(songyan_omni_v10_shared PUBLIC Threads::Threads)
+
 if(MSVC)
   target_compile_options(songyan_lm PRIVATE /O2 /W4)
+  target_compile_options(songyan_omni_v10_shared PRIVATE /O2 /W4)
   if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
     target_compile_options(songyan_lm PRIVATE /arch:AVX2)
+    target_compile_options(songyan_omni_v10_shared PRIVATE /arch:AVX2)
   endif()
 else()
   target_compile_options(songyan_lm PRIVATE -O3 -fvisibility=hidden -Wall -Wextra)
+  target_compile_options(songyan_omni_v10_shared PRIVATE -O3 -fvisibility=hidden -Wall -Wextra)
   if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(songyan_lm PRIVATE -mavx2 -mfma)
+    target_compile_options(songyan_omni_v10_shared PRIVATE -mavx2 -mfma)
   endif()
 endif()
 
@@ -51,6 +65,14 @@ else()
   target_compile_options(test_grammar PRIVATE -O3 -Wall -Wextra)
 endif()
 
+add_executable(test_omni_v10 tests/test_omni_v10.cc)
+target_link_libraries(test_omni_v10 PRIVATE songyan_lm)
+if(MSVC)
+  target_compile_options(test_omni_v10 PRIVATE /O2 /W4)
+else()
+  target_compile_options(test_omni_v10 PRIVATE -O3 -Wall -Wextra)
+endif()
+
 # Model-driven tests run only when a .sylm / .sygr path is supplied, e.g.
 #   cmake -B build -S . -DSONGYAN_LM_TEST_MODEL=/path/model.sylm \
 #                       -DSONGYAN_LM_TEST_GRAMMAR=/path/model.sygr
@@ -58,6 +80,7 @@ set(SONGYAN_LM_TEST_MODEL "" CACHE FILEPATH "Path to a .sylm model used by the r
 set(SONGYAN_LM_TEST_GRAMMAR "" CACHE FILEPATH "Path to a .sygr model used by the grammar tests")
 
 enable_testing()
+add_test(NAME omni_v10 COMMAND test_omni_v10)
 if(SONGYAN_LM_TEST_MODEL)
   add_test(NAME runtime COMMAND test_runtime "${SONGYAN_LM_TEST_MODEL}")
   add_test(NAME runtime_edge COMMAND test_runtime_edge "${SONGYAN_LM_TEST_MODEL}")
