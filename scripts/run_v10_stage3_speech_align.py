@@ -52,7 +52,9 @@ from pathlib import Path
 import queue
 import random
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -1287,10 +1289,13 @@ def evaluate_speech_validation(
                                 cmn_yue_leaks += 1
 
     model.train()
+    val_mer_raw = round(100.0 * sum(mer_vals) / max(len(mer_vals), 1), 2)
+    val_mer_capped = round(100.0 * sum(min(1.0, m) for m in mer_vals) / max(len(mer_vals), 1), 2)
     return {
         "val_ce": round(ce_sum / max(ce_toks, 1), 4),
         "val_ctc": round(ctc_sum / max(ctc_cnt, 1), 4),
-        "val_mer": round(100.0 * sum(mer_vals) / max(len(mer_vals), 1), 2),
+        "val_mer": val_mer_raw,
+        "val_mer_capped": val_mer_capped,
         "val_mer_noisy_5db": round(100.0 * sum(noisy_mer_vals) / max(len(noisy_mer_vals), 1), 2),
         "val_sil_halluc_pct": round(100.0 * sil_halluc / max(sil_total, 1), 2),
         "val_yue_leak_pct": round(100.0 * cmn_yue_leaks / max(cmn_ar_total, 1), 2),
@@ -1389,6 +1394,9 @@ def start_speech_batch_prefetcher(
     long_concat_prob: float = 0.20,
     aug_strength_ref: list[float],
     real_only_ref: list[bool] | None = None,
+    long_concat_prob_ref: list[float] | None = None,
+    max_audio_sec_ref: list[float] | None = None,
+    grpo_hard_only_ref: list[bool] | None = None,
     maxsize: int = 24,
     num_workers: int | None = None,
     step_offset: int = 0,
@@ -1403,7 +1411,15 @@ def start_speech_batch_prefetcher(
         else:
             num_workers = 1
 
-    def _sample_item(np_rng: np.random.Generator, aug_s: float, is_real_only: bool, batch_lang: str) -> dict[str, Any] | None:
+    def _sample_item(
+        np_rng: np.random.Generator,
+        aug_s: float,
+        is_real_only: bool,
+        batch_lang: str,
+        cur_long_prob: float,
+        cur_max_sec: float,
+        is_grpo_hard: bool,
+    ) -> dict[str, Any] | None:
         if float(np_rng.random()) < silence_prob:
             wav = augmenter.generate_silence_negative(np_rng)
             # Attach distractor <ctx> hotwords to 40% of silence/loud-nonspeech negatives (prevents hotword leaks
@@ -1420,22 +1436,32 @@ def start_speech_batch_prefetcher(
             if return_clean_wav:
                 out_sil["clean_wav"] = np.zeros_like(wav)
             return out_sil
+        exclude_substrs = ("aishell1", "aishell3") if is_grpo_hard else ()
         sampled = corpus.sample_train_record(real_only=is_real_only, target_lang=batch_lang)
+        if sampled is not None and exclude_substrs:
+            for _retry in range(4):
+                src_k = str(sampled[0].get("source", "")).lower()
+                if not any(ex in src_k for ex in exclude_substrs):
+                    break
+                alt = corpus.sample_train_record(real_only=is_real_only, target_lang=batch_lang)
+                if alt is not None:
+                    sampled = alt
         if sampled is None:
             return None
         rec, raw_wav = sampled
         text_out = str(rec["text"])
         lang_out = str(rec["lang"])
 
-        # Dynamic multi-utterance long-audio concatenation (12..28s) so Decoder Attention LoRA
-        # natively learns long-horizon speech alignment (eliminating the 18s early-EOS cliff on 20-30s audio!).
-        if max_audio_sec >= 20.0 and float(np_rng.random()) < long_concat_prob:
+        # Dynamic multi-utterance long-audio concatenation (target 18..29.5s, up to 10 parts) so
+        # Decoder Attention LoRA + Projector natively learn long-horizon speech alignment!
+        if cur_max_sec >= 20.0 and float(np_rng.random()) < cur_long_prob:
             wav_parts = [raw_wav]
             txt_parts = [text_out]
             cur_sec = len(raw_wav) / 16000.0
-            target_n_parts = int(np_rng.integers(2, 7))  # 2..6 utterances -> reaches 20..28s cleanly
-            for _ in range(target_n_parts - 1):
-                if cur_sec >= max_audio_sec - 2.5:
+            max_target_sec = max(18.5, float(cur_max_sec) - 0.5)
+            target_sec = float(np_rng.uniform(18.0, max_target_sec))
+            for _ in range(9):
+                if cur_sec >= target_sec or cur_sec >= float(cur_max_sec) - 1.5:
                     break
                 nxt = corpus.sample_train_record(real_only=is_real_only, target_lang=lang_out)
                 if nxt is None:
@@ -1443,7 +1469,7 @@ def start_speech_batch_prefetcher(
                 nrec, nwav = nxt
                 pause_sec = float(np_rng.uniform(0.15, 0.45))
                 n_sec = len(nwav) / 16000.0
-                if cur_sec + pause_sec + n_sec > max_audio_sec:
+                if cur_sec + pause_sec + n_sec > cur_max_sec:
                     break
                 pause_wav = (np_rng.standard_normal(int(pause_sec * 16000)).astype(np.float32) * 1e-4)
                 wav_parts.append(pause_wav)
@@ -1469,13 +1495,13 @@ def start_speech_batch_prefetcher(
 
         if return_clean_wav:
             clean_wav, wav = augmenter.augment_speech_paired(
-                raw_wav, np_rng, aug_strength=aug_s, max_sec=max_audio_sec
+                raw_wav, np_rng, aug_strength=aug_s, max_sec=cur_max_sec
             )
             is_clean_draw = bool(len(wav) == len(clean_wav) and np.array_equal(wav, clean_wav))
         else:
             clean_wav = None
-            wav = augmenter.augment_speech(raw_wav, np_rng, aug_strength=aug_s, max_sec=max_audio_sec)
-            max_n = int(max_audio_sec * augmenter.sr)
+            wav = augmenter.augment_speech(raw_wav, np_rng, aug_strength=aug_s, max_sec=cur_max_sec)
+            max_n = int(cur_max_sec * augmenter.sr)
             exp_len = min(len(raw_wav), max_n)
             is_clean_draw = bool(
                 len(wav) == exp_len
@@ -1504,44 +1530,54 @@ def start_speech_batch_prefetcher(
         return out_rec
 
     def _build_length_packed_batches(
-        np_rng: np.random.Generator, aug_s: float, is_real_only: bool, pool_mult: int = 4
+        np_rng: np.random.Generator,
+        aug_s: float,
+        is_real_only: bool,
+        cur_long_prob: float,
+        cur_max_sec: float,
+        is_grpo_hard: bool,
+        pool_mult: int = 4,
     ) -> list[list[dict[str, Any]]]:
-        """Sample `pool_mult * batch_size` same-lang clips, sort by waveform length, and shuffle emitted micro-batches.
-
-        Cuts wasted zero-padding compute & VRAM by ~45-55% while preserving i.i.d. gradient order across steps.
-        """
+        """Sample `pool_mult * batch_size` same-lang clips, sort by waveform length, and shuffle emitted micro-batches."""
         batch_lang = corpus.sample_batch_lang(real_only=is_real_only)
         target_n = batch_size * max(1, pool_mult)
         pool: list[dict[str, Any]] = []
         while len(pool) < target_n:
-            it = _sample_item(np_rng, aug_s, is_real_only, batch_lang)
+            it = _sample_item(np_rng, aug_s, is_real_only, batch_lang, cur_long_prob, cur_max_sec, is_grpo_hard)
             if it is not None:
                 pool.append(it)
         pool.sort(key=lambda x: len(x["wav"]))
         batches = [pool[i : i + batch_size] for i in range(0, target_n, batch_size)]
-        # Shuffle micro-batch order so consecutive steps see varied lengths (no curriculum bias)
         perm = np_rng.permutation(len(batches))
         return [batches[int(k)] for k in perm]
 
     if num_workers >= 2 and sys.platform.startswith("linux"):
-        # Close any parent tar FDs before fork so every worker owns 100% isolated file descriptors.
-        # Child workers touch pure CPU NumPy/soundfile/tarfile/Python ONLY (never CUDA).
         corpus.close()
         ctx = mp.get_context("fork")
         mq = ctx.Queue(maxsize=max(maxsize, num_workers * 3))
         shared_aug = ctx.Value("d", float(aug_strength_ref[0]))
         shared_real = ctx.Value("i", int(bool(real_only_ref[0])) if real_only_ref is not None else 0)
+        shared_long_prob = ctx.Value("d", float(long_concat_prob_ref[0]) if long_concat_prob_ref is not None else float(long_concat_prob))
+        shared_max_sec = ctx.Value("d", float(max_audio_sec_ref[0]) if max_audio_sec_ref is not None else float(max_audio_sec))
+        shared_grpo_hard = ctx.Value("i", int(bool(grpo_hard_only_ref[0])) if grpo_hard_only_ref is not None else 0)
 
         def _mp_worker(wid: int) -> None:
             os.environ["OMP_NUM_THREADS"] = "1"
             os.environ["OPENBLAS_NUM_THREADS"] = "1"
             corpus._tar_cache = _TarLRUCache(max_open=32)
-            # Disjoint worker sharding + independent per-worker reshuffle (eliminates 12x duplicate cursor replay!)
             corpus.shard_for_worker(wid, num_workers, step_offset=step_offset)
             np_rng = np.random.default_rng(20261216 + wid * 7919 + int(step_offset) * 131)
             try:
                 while True:
-                    for b in _build_length_packed_batches(np_rng, float(shared_aug.value), bool(shared_real.value), pool_mult=4):
+                    for b in _build_length_packed_batches(
+                        np_rng,
+                        float(shared_aug.value),
+                        bool(shared_real.value),
+                        float(shared_long_prob.value),
+                        float(shared_max_sec.value),
+                        bool(shared_grpo_hard.value),
+                        pool_mult=4,
+                    ):
                         mq.put(b)
             except BaseException as exc:
                 try:
@@ -1559,6 +1595,12 @@ def start_speech_batch_prefetcher(
             shared_aug.value = float(aug_strength_ref[0])
             if real_only_ref is not None:
                 shared_real.value = int(bool(real_only_ref[0]))
+            if long_concat_prob_ref is not None:
+                shared_long_prob.value = float(long_concat_prob_ref[0])
+            if max_audio_sec_ref is not None:
+                shared_max_sec.value = float(max_audio_sec_ref[0])
+            if grpo_hard_only_ref is not None:
+                shared_grpo_hard.value = int(bool(grpo_hard_only_ref[0]))
             item = mq.get()
             if isinstance(item, BaseException):
                 raise item
@@ -1571,7 +1613,12 @@ def start_speech_batch_prefetcher(
         try:
             while True:
                 is_real_only = bool(real_only_ref[0]) if real_only_ref is not None else False
-                for b in _build_length_packed_batches(np_rng, float(aug_strength_ref[0]), is_real_only, pool_mult=4):
+                cur_lp = float(long_concat_prob_ref[0]) if long_concat_prob_ref is not None else float(long_concat_prob)
+                cur_ms = float(max_audio_sec_ref[0]) if max_audio_sec_ref is not None else float(max_audio_sec)
+                is_gh = bool(grpo_hard_only_ref[0]) if grpo_hard_only_ref is not None else False
+                for b in _build_length_packed_batches(
+                    np_rng, float(aug_strength_ref[0]), is_real_only, cur_lp, cur_ms, is_gh, pool_mult=4
+                ):
                     q.put(b)
         except BaseException as exc:
             q.put(exc)
@@ -1771,6 +1818,16 @@ def main() -> None:
     parser.add_argument("--denoise-weight", type=float, default=0.0, help="Offline-to-streaming clean-feature denoising distillation weight on upper semantic layers (L11/17/23) vs frozen enc_ref(clean, W=104)")
     parser.add_argument("--l2-sp-weight", type=float, default=0.0, help="Mild L2-SP weight anchoring unfrozen encoder weights to pretrained enc_ref (legacy full-FT mode)")
     parser.add_argument("--aug-strength", type=float, default=0.70, help="Base speech augmentation probability (0.70 = 30%% clean speech from step 1)")
+    parser.add_argument("--sft-aug-mid", type=float, default=-1.0, help="If >=0, linearly decay aug_strength from --aug-strength to --sft-aug-mid across pre-annealing SFT steps")
+    parser.add_argument("--anneal-aug-start", type=float, default=-1.0, help="If >=0, Stage A2 clean-annealing start aug_strength (e.g. 0.25)")
+    parser.add_argument("--anneal-aug-end", type=float, default=0.15, help="Stage A2 clean-annealing end aug_strength (e.g. 0.10)")
+    parser.add_argument("--anneal-long-concat-prob", type=float, default=-1.0, help="If >=0, long_concat_prob during clean annealing (e.g. 0.35)")
+    parser.add_argument("--anneal-max-audio-sec", type=float, default=-1.0, help="If >0, max_audio_sec during clean annealing (e.g. 30.0)")
+    parser.add_argument("--anneal-clean-anchor-weight", type=float, default=-1.0, help="If >=0, target clean_anchor_weight at end of clean annealing (e.g. 0.35)")
+    parser.add_argument("--anneal-denoise-weight", type=float, default=-1.0, help="If >=0, target denoise_weight at end of clean annealing (e.g. 0.75)")
+    parser.add_argument("--synth-max-epochs", type=int, default=2, help="Per-source repeat cap for synthetic clips (set 1 on resume)")
+    parser.add_argument("--pool-min-clips", type=int, default=200, help="Pool real/synth shards smaller than this clip count before weighting/sharding")
+    parser.add_argument("--small-anneal-decay", type=float, default=0.05, help="Annealing weight multiplier for small sources past max_draws (prevents replay overfit)")
     parser.add_argument("--sft-steps", type=int, default=16000)
     parser.add_argument("--grpo-steps", type=int, default=500)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -1785,21 +1842,26 @@ def main() -> None:
     parser.add_argument("--hotword-neg-prob", type=float, default=0.17)
     parser.add_argument("--clean-anneal-frac", type=float, default=0.15)
     parser.add_argument("--max-audio-sec", type=float, default=26.0)
-    parser.add_argument("--long-concat-prob", type=float, default=0.20, help="Probability of concatenating 2..6 same-lang clips up to max_audio_sec (fixes 20-30s long-audio alignment)")
+    parser.add_argument("--long-concat-prob", type=float, default=0.20, help="Probability of concatenating multi-utterance long clips up to max_audio_sec")
     parser.add_argument("--grpo-lr", type=float, default=1.5e-5, help="Pure AdamW learning rate for Phase 3B GRPO (NO Muon)")
     parser.add_argument("--grpo-lr-scale", type=float, default=0.15, help="Legacy unused fallback retained for CLI compatibility")
     parser.add_argument("--grpo-num-groups", type=int, default=6)
     parser.add_argument("--grpo-temp", type=float, default=0.65)
     parser.add_argument("--grpo-kill-step", type=int, default=200, help="Abort GRPO and roll back to SFT best if guard score has not improved by this step (0=disable)")
     parser.add_argument("--grpo-batch-items", type=int, default=8, help="Informative utterances accumulated per GRPO optimizer step")
-    parser.add_argument("--grpo-max-new-tokens", type=int, default=128)
-    parser.add_argument("--grpo-max-audio-sec", type=float, default=15.0, help="Skip utterances longer than this in GRPO rollouts to avoid truncation bias")
+    parser.add_argument("--grpo-max-new-tokens", type=int, default=192)
+    parser.add_argument("--grpo-max-audio-sec", type=float, default=18.0, help="Skip utterances longer than this in GRPO rollouts to avoid truncation bias")
+    parser.add_argument("--grpo-aug-strength", type=float, default=0.35, help="Acoustic augmentation probability during Phase 3B GRPO")
     parser.add_argument("--grpo-sft-anchor-weight", type=float, default=0.15, help="Teacher-forced GT CE anchor weight on non-silence utterances during GRPO")
     parser.add_argument("--beta-kl", "--grpo-beta-kl", dest="beta_kl", type=float, default=0.08)
     parser.add_argument("--sft-eval-every", type=int, default=500)
     parser.add_argument("--grpo-eval-every", type=int, default=50)
     parser.add_argument("--save-every", type=int, default=1000)
-    parser.add_argument("--early-stop-patience", type=int, default=0)
+    parser.add_argument("--early-stop-patience", type=int, default=0, help="Legacy fallback if phase-specific patience is unset")
+    parser.add_argument("--sft-early-stop-patience", type=int, default=-1, help="SFT early stop patience (default 0/disabled unless >=0)")
+    parser.add_argument("--grpo-early-stop-patience", type=int, default=-1, help="GRPO early stop patience (default falls back to --early-stop-patience)")
+    parser.add_argument("--reset-best-on-resume", action="store_true", help="Reset SFT best_val & worse counter on --resume into a fresh run dir")
+    parser.add_argument("--post-save-cmd", type=str, default="", help="Optional command invoked after each local checkpoint save (receives saved file path as final arg)")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--out-dir", default="/content/artifacts_v10/stage3_speech")
     parser.add_argument("--drive-dir", default="/content/drive/MyDrive/songyan_v10/stage3_speech")
@@ -2054,7 +2116,20 @@ def main() -> None:
         assert step0_cka >= 0.9999, f"Step-0 Encoder LoRA CKA must be 1.0000, got {step0_cka:.6f}"
         print(f"[stage3-smoke] Step-0 Encoder LoRA clean CKA={step0_cka:.6f} (exact identity verified!)", flush=True)
 
-    # Optional resume for Stage 3A / 3B
+    # Optional resume for Stage 3A / 3B with separate SFT & GRPO early-stop patience
+    sft_patience = args.sft_early_stop_patience if args.sft_early_stop_patience >= 0 else args.early_stop_patience
+    grpo_patience = args.grpo_early_stop_patience if args.grpo_early_stop_patience >= 0 else args.early_stop_patience
+    post_save_hook = None
+    if args.post_save_cmd.strip() and not args.smoke:
+        base_sync_cmd = shlex.split(args.post_save_cmd.strip())
+
+        def _run_post_save_cmd(ckpt_path: Path) -> None:
+            res = subprocess.run(base_sync_cmd + [str(ckpt_path)], check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"post-save-cmd exited with code {res.returncode} for {ckpt_path.name}")
+
+        post_save_hook = _run_post_save_cmd
+
     sft_start_step = 0
     grpo_start_step = 0
     sft_tracker = OverfitGuardTracker(
@@ -2062,7 +2137,7 @@ def main() -> None:
         lower_is_better=True,
         min_delta=1e-3,
         warn_patience=3,
-        stop_patience=args.early_stop_patience,
+        stop_patience=sft_patience,
         history_path=out_dir / "stage3a_eval_history.jsonl",
     )
     grpo_tracker = OverfitGuardTracker(
@@ -2070,7 +2145,7 @@ def main() -> None:
         lower_is_better=True,
         min_delta=0.05,
         warn_patience=3,
-        stop_patience=args.early_stop_patience,
+        stop_patience=grpo_patience,
         history_path=out_dir / "stage3b_eval_history.jsonl",
     )
 
@@ -2090,6 +2165,7 @@ def main() -> None:
             sft_start_step = args.sft_steps
             grpo_start_step = int(blob.get("step", 0))
             grpo_tracker.load_state_dict(blob.get("overfit_tracker", {}))
+            grpo_tracker.consecutive_worse = 0
             resumed_grpo_blob = blob
             print(f"[stage3] Resumed Phase 3B GRPO from {grpo_res} at step={grpo_start_step}", flush=True)
         elif sft_res is not None:
@@ -2098,6 +2174,10 @@ def main() -> None:
             _restore_encoder_from_blob(encoder, blob, use_encoder_lora)
             sft_start_step = int(blob.get("step", 0))
             sft_tracker.load_state_dict(blob.get("overfit_tracker", {}))
+            sft_tracker.consecutive_worse = 0
+            if args.reset_best_on_resume:
+                sft_tracker.best_val = float("inf")
+                sft_tracker.best_step = 0
             enc_unfrozen = bool(blob.get("enc_unfrozen", joint_enc and sft_start_step > args.encoder_warmup_freeze_steps))
             if enc_unfrozen and joint_enc:
                 if use_encoder_lora:
@@ -2116,7 +2196,11 @@ def main() -> None:
                         opt_encoder.adamw.load_state_dict(blob["opt_encoder_adamw"])
                 elif blob.get("opt_encoder_adamw") is not None:
                     opt_encoder.load_state_dict(blob["opt_encoder_adamw"])
-            print(f"[stage3] Resumed Phase 3A SFT from {sft_res} at step={sft_start_step} (enc_unfrozen={enc_unfrozen})", flush=True)
+            print(
+                f"[stage3] Resumed Phase 3A SFT from {sft_res} at step={sft_start_step} "
+                f"(enc_unfrozen={enc_unfrozen}, sft_patience={sft_patience}, reset_best={args.reset_best_on_resume})",
+                flush=True,
+            )
         ensure_fp32_critical_params(model)
         model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
 
@@ -2127,6 +2211,9 @@ def main() -> None:
     eval_augmenter = AcousticAugmenter(None if args.smoke else (data_dir / "acoustic_bank"), split="eval")
     aug_strength_ref = [float(args.aug_strength)]
     real_only_ref = [False]
+    long_concat_prob_ref = [float(args.long_concat_prob)]
+    max_audio_sec_ref = [float(args.max_audio_sec)]
+    grpo_hard_only_ref = [False]
 
     need_clean_wav = (args.denoise_weight > 0.0) or (args.clean_anchor_weight > 0.0)
     corpus: ShardedSpeechCorpus | None = None
@@ -2171,7 +2258,14 @@ def main() -> None:
         excl = [s.strip() for s in str(args.exclude_sources or "").split(",") if s.strip()]
         excl_anneal = [s.strip() for s in str(args.exclude_anneal_sources or "").split(",") if s.strip()]
         corpus = ShardedSpeechCorpus(
-            data_dir, isolator, exclude_sources=excl, exclude_anneal_sources=excl_anneal, csw_boost=args.csw_boost
+            data_dir,
+            isolator,
+            exclude_sources=excl,
+            exclude_anneal_sources=excl_anneal,
+            csw_boost=args.csw_boost,
+            synth_max_epochs=args.synth_max_epochs,
+            pool_min_clips=args.pool_min_clips,
+            small_anneal_decay=args.small_anneal_decay,
         )
         if excl or excl_anneal:
             print(
@@ -2193,6 +2287,9 @@ def main() -> None:
             long_concat_prob=args.long_concat_prob,
             aug_strength_ref=aug_strength_ref,
             real_only_ref=real_only_ref,
+            long_concat_prob_ref=long_concat_prob_ref,
+            max_audio_sec_ref=max_audio_sec_ref,
+            grpo_hard_only_ref=grpo_hard_only_ref,
             step_offset=sft_start_step,
             return_clean_wav=need_clean_wav,
         )
@@ -2224,17 +2321,39 @@ def main() -> None:
                 )
             enc_unfrozen = True
 
-        # Final 15% clean-speech annealing (aug_strength -> 0.15; 100% REAL human speech only; silence_prob stays >= 10%!)
+        # Two-stage curriculum: Stage A1 smooth aug decay; Stage A2 clean + long-audio annealing (100% real speech, SpecAugment OFF)
         base_aug = float(args.aug_strength)
+        cur_clean_anc_w = float(args.clean_anchor_weight)
+        cur_denoise_w = float(args.denoise_weight)
         if step > anneal_start:
             frac = (step - anneal_start) / float(max(1, args.sft_steps - anneal_start))
-            aug_strength_ref[0] = max(0.15, base_aug - max(0.0, base_aug - 0.15) * frac)
+            a2_start_aug = float(args.anneal_aug_start) if args.anneal_aug_start >= 0.0 else base_aug
+            a2_end_aug = float(args.anneal_aug_end)
+            aug_strength_ref[0] = max(a2_end_aug, a2_start_aug - max(0.0, a2_start_aug - a2_end_aug) * frac)
             real_only_ref[0] = True
+            long_concat_prob_ref[0] = (
+                float(args.anneal_long_concat_prob)
+                if args.anneal_long_concat_prob >= 0.0
+                else float(args.long_concat_prob)
+            )
+            max_audio_sec_ref[0] = (
+                float(args.anneal_max_audio_sec) if args.anneal_max_audio_sec > 0.0 else float(args.max_audio_sec)
+            )
+            if args.anneal_clean_anchor_weight >= 0.0:
+                cur_clean_anc_w = cur_clean_anc_w + (float(args.anneal_clean_anchor_weight) - cur_clean_anc_w) * frac
+            if args.anneal_denoise_weight >= 0.0:
+                cur_denoise_w = cur_denoise_w + (float(args.anneal_denoise_weight) - cur_denoise_w) * frac
         else:
-            aug_strength_ref[0] = base_aug
+            if args.sft_aug_mid >= 0.0 and anneal_start > sft_start_step:
+                a1_prog = max(0.0, min(1.0, (step - sft_start_step) / float(max(1, anneal_start - sft_start_step))))
+                aug_strength_ref[0] = base_aug + (float(args.sft_aug_mid) - base_aug) * a1_prog
+            else:
+                aug_strength_ref[0] = base_aug
             real_only_ref[0] = False
+            long_concat_prob_ref[0] = float(args.long_concat_prob)
+            max_audio_sec_ref[0] = float(args.max_audio_sec)
 
-        lr_scale = cosine_warmup_lr_scale(step, args.sft_steps, warmup_steps=args.warmup_steps, min_scale=0.08)
+        lr_scale = cosine_warmup_lr_scale(step, args.sft_steps, warmup_steps=args.warmup_steps, min_scale=0.05)
         opt_adapter.set_lr_scale(lr_scale, args.muon_lr, args.adamw_lr)
         if opt_encoder is not None and enc_unfrozen:
             enc_ramp = min(1.0, max(1e-3, (step - args.encoder_warmup_freeze_steps) / float(enc_unfreeze_warmup)))
@@ -2280,6 +2399,10 @@ def main() -> None:
             enc_causal = args.encoder_window_mode == "causal"
             if enc_causal:
                 w_tok = 104
+            elif step > anneal_start:
+                # Stage A2 clean annealing: shift mix to 75% W=104 / 15% W=52 / 10% W=26
+                r_w = random.random()
+                w_tok = 104 if r_w < 0.75 else (52 if r_w < 0.90 else 26)
             else:
                 r_w = random.random()
                 w_tok = 104 if r_w < 0.50 else (52 if r_w < 0.70 else 26)
@@ -2299,10 +2422,10 @@ def main() -> None:
 
                 # Dual Anchor Loss (~is_silence ONLY!):
                 # 1. Clean Anchor (L17/L23): encoder(clean_mel NO SpecAug, W=104) vs enc_ref(clean_mel, W=104)
-                # 2. Denoise Anchor (L11/L17/L23): encoder(noisy_mel + SpecAug, dynamic W) vs enc_ref(clean_mel, W=104)
+                # 2. Denoise Anchor (L11/L17/L23): encoder(augmented_mel + SpecAug ONLY, dynamic W) vs enc_ref(clean_mel, W=104)
                 denoise_loss = torch.zeros((), device=device, dtype=torch.float32)
                 clean_anchor_loss = torch.zeros((), device=device, dtype=torch.float32)
-                if enc_unfrozen and enc_ref is not None and (args.denoise_weight > 0.0 or args.clean_anchor_weight > 0.0):
+                if enc_unfrozen and enc_ref is not None and (cur_denoise_w > 0.0 or cur_clean_anc_w > 0.0):
                     speech_idx = [i for i, sf in enumerate(sil_flags) if (not sf) and ("clean_wav" in batch[i])]
                     if speech_idx:
                         clean_wavs = [batch[i]["clean_wav"] for i in speech_idx]
@@ -2312,7 +2435,7 @@ def main() -> None:
                                 enc_ref, clean_mel, clean_vlens, model.cfg.audio_fusion_layers, causal=False, window_tokens=104
                             )
                         n_taps = len(taps)
-                        if args.clean_anchor_weight > 0.0:
+                        if cur_clean_anc_w > 0.0:
                             # Subsample up to 2 clean speech items per micro-batch (~5% FLOP overhead)
                             c_cnt = min(2, len(speech_idx))
                             clean_taps = extract_encoder_taps(
@@ -2340,25 +2463,35 @@ def main() -> None:
                                 ca_acc = ca_acc + cw * ((rel_mse * fmask_c).sum() / denom_c)
                             clean_anchor_loss = ca_acc
 
-                        if args.denoise_weight > 0.0:
-                            tap_weights = (0.0, 0.20, 0.35, 0.45) if n_taps == 4 else tuple(1.0 / n_taps for _ in range(n_taps))
-                            win_scale = 1.0 if w_tok >= 104 else (0.75 if w_tok >= 52 else 0.50)
-                            s_idx_t = torch.tensor(speech_idx, dtype=torch.long, device=device)
-                            d_acc = torch.zeros((), device=device, dtype=torch.float32)
-                            for ti, tw in enumerate(tap_weights):
-                                if tw <= 0.0:
-                                    continue
-                                hs = taps[ti].index_select(0, s_idx_t)  # [B_s, T_s, D]
-                                ht = ref_taps[ti].detach()  # [B_s, T_t, D]
-                                t_min = min(hs.size(1), ht.size(1))
-                                hs_f = hs[:, :t_min, :].float()
-                                ht_f = ht[:, :t_min, :].float()
-                                vl = torch.minimum(v_lens.index_select(0, s_idx_t), clean_vlens).clamp(max=t_min)
-                                fmask = (torch.arange(t_min, device=device)[None, :] < vl[:, None]).float()
-                                denom = fmask.sum().clamp(min=1.0)
-                                rel_mse = (hs_f - ht_f).pow(2).mean(dim=-1) / ht_f.pow(2).mean(dim=-1).clamp(min=1e-4)
-                                d_acc = d_acc + tw * ((rel_mse * fmask).sum() / denom)
-                            denoise_loss = win_scale * d_acc
+                        if cur_denoise_w > 0.0:
+                            # Restrict denoise_loss strictly to acoustically augmented draws (no double-counting clean draws!)
+                            noisy_pairs = [
+                                (idx, pos)
+                                for pos, idx in enumerate(speech_idx)
+                                if not bool(batch[idx].get("is_clean_draw", False))
+                            ]
+                            if noisy_pairs:
+                                tap_weights = (0.0, 0.20, 0.35, 0.45) if n_taps == 4 else tuple(1.0 / n_taps for _ in range(n_taps))
+                                win_scale = 1.0 if w_tok >= 104 else (0.75 if w_tok >= 52 else 0.50)
+                                n_abs_t = torch.tensor([p[0] for p in noisy_pairs], dtype=torch.long, device=device)
+                                n_rel_t = torch.tensor([p[1] for p in noisy_pairs], dtype=torch.long, device=device)
+                                vl_clean_n = clean_vlens.index_select(0, n_rel_t)
+                                vl_noisy_n = v_lens.index_select(0, n_abs_t)
+                                d_acc = torch.zeros((), device=device, dtype=torch.float32)
+                                for ti, tw in enumerate(tap_weights):
+                                    if tw <= 0.0:
+                                        continue
+                                    hs = taps[ti].index_select(0, n_abs_t)  # [B_n, T_s, D]
+                                    ht = ref_taps[ti].detach().index_select(0, n_rel_t)  # [B_n, T_t, D]
+                                    t_min = min(hs.size(1), ht.size(1))
+                                    hs_f = hs[:, :t_min, :].float()
+                                    ht_f = ht[:, :t_min, :].float()
+                                    vl = torch.minimum(vl_noisy_n, vl_clean_n).clamp(max=t_min)
+                                    fmask = (torch.arange(t_min, device=device)[None, :] < vl[:, None]).float()
+                                    denom = fmask.sum().clamp(min=1.0)
+                                    rel_mse = (hs_f - ht_f).pow(2).mean(dim=-1) / ht_f.pow(2).mean(dim=-1).clamp(min=1e-4)
+                                    d_acc = d_acc + tw * ((rel_mse * fmask).sum() / denom)
+                                denoise_loss = win_scale * d_acc
 
                 audio_embeds, ctc_logits = model.speech_adapter(taps, model.embed_tokens.weight, compute_aux_ctc=True)
                 full_emb, amask, eids, rmask, ce_tgt = assemble_multimodal_sft_batch(
@@ -2410,8 +2543,8 @@ def main() -> None:
                 loss_micro = (
                     ce
                     + args.ctc_weight * ctc_loss
-                    + args.denoise_weight * denoise_loss
-                    + args.clean_anchor_weight * clean_anchor_loss
+                    + cur_denoise_w * denoise_loss
+                    + cur_clean_anc_w * clean_anchor_loss
                 ) / float(args.grad_accum)
             loss_micro.backward()
             ce_acc_t.add_(ce.detach().float())
@@ -2468,9 +2601,9 @@ def main() -> None:
             last_sft_metrics["train_val_gap"] = st["train_val_gap"]
             print(
                 f"[stage3A-eval] step={step} val_ce={ev['val_ce']:.4f} (best={st['best_val']:.4f}@{st['best_step']}) "
-                f"val_ctc={ev['val_ctc']:.4f} val_mer={ev['val_mer']:.2f}% val_mer_5db={ev['val_mer_noisy_5db']:.2f}% "
-                f"sil_halluc={ev['val_sil_halluc_pct']:.2f}% yue_leak={ev['val_yue_leak_pct']:.2f}% "
-                f"gap={st['train_val_gap']:+.4f} buckets={ev.get('val_mer_buckets', {})}",
+                f"val_ctc={ev['val_ctc']:.4f} val_mer={ev['val_mer']:.2f}% (cap={ev['val_mer_capped']:.2f}%) "
+                f"val_mer_5db={ev['val_mer_noisy_5db']:.2f}% sil_halluc={ev['val_sil_halluc_pct']:.2f}% "
+                f"yue_leak={ev['val_yue_leak_pct']:.2f}% gap={st['train_val_gap']:+.4f} buckets={ev.get('val_mer_buckets', {})}",
                 flush=True,
             )
             if st["is_best"]:
@@ -2483,6 +2616,7 @@ def main() -> None:
                     drive_dir=drive_dir,
                     tag="stage3A-best",
                     async_save=True,
+                    post_save_hook=post_save_hook,
                 )
             if st["should_stop"]:
                 print(f"[stage3A] Early-stopping SFT at step={step} -> rolling back to stage3_sft_best.pt.", flush=True)
@@ -2499,6 +2633,7 @@ def main() -> None:
                 drive_dir=drive_dir,
                 tag="stage3A",
                 async_save=True,
+                post_save_hook=post_save_hook,
             )
 
     # Flush all queued background saves before reloading best SFT checkpoint!
@@ -2507,10 +2642,12 @@ def main() -> None:
     best_sft_path = resolve_existing_checkpoint(
         [out_dir / "stage3_sft_best.pt", (drive_dir / "stage3_sft_best.pt") if drive_dir else ""]
     )
+    best_sft_metrics: dict[str, Any] = {}
     if best_sft_path is not None and grpo_start_step == 0:
         best_sft = torch.load(best_sft_path, map_location="cpu", weights_only=False)
         model.load_state_dict(best_sft["model_state_dict"], strict=True)
         _restore_encoder_from_blob(encoder, best_sft, use_encoder_lora)
+        best_sft_metrics = dict(best_sft.get("metrics") or {})
         ensure_fp32_critical_params(model)
         model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
         print(
@@ -2524,7 +2661,7 @@ def main() -> None:
     # =========================================================================
     # PHASE 3B: Stabilized Verifiable-MER Dr. GRPO + SFT Anchor + Pure AdamW (NO Muon)
     # =========================================================================
-    last_grpo_metrics: dict[str, Any] = dict(last_sft_metrics)
+    last_grpo_metrics: dict[str, Any] = dict(best_sft_metrics or last_sft_metrics)
     if args.grpo_steps > 0:
         if use_encoder_lora:
             set_encoder_lora_trainable(encoder, trainable=False)
@@ -2544,6 +2681,8 @@ def main() -> None:
             # When resuming Phase 3B, anchor KL to the ORIGINAL Phase 3A SFT best checkpoint (not drifted GRPO weights!)
             cur_grpo_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             best_sft_ref = torch.load(best_sft_path, map_location="cpu", weights_only=False)
+            if not best_sft_metrics:
+                best_sft_metrics = dict(best_sft_ref.get("metrics") or {})
             model.load_state_dict(best_sft_ref["model_state_dict"], strict=True)
             ref_speech = FrozenSpeechReference(model)
             model.load_state_dict(cur_grpo_sd, strict=True)
@@ -2569,12 +2708,24 @@ def main() -> None:
         if resumed_grpo_blob is not None and resumed_grpo_blob.get("opt_grpo_adamw") is not None:
             opt_grpo.load_state_dict(resumed_grpo_blob["opt_grpo_adamw"])
 
-        aug_strength_ref[0] = 0.50  # Moderate realistic noise + >=10% silence negatives during GRPO
+        aug_strength_ref[0] = float(args.grpo_aug_strength)
         real_only_ref[0] = True  # Always 100% real human speech in GRPO (even on --resume)
+        long_concat_prob_ref[0] = 0.0
+        max_audio_sec_ref[0] = float(args.grpo_max_audio_sec)
+        grpo_hard_only_ref[0] = True
+
+        # Compute baseline guard strictly from loaded best SFT checkpoint (never uninitialized 100.0!)
+        if "val_mer" not in best_sft_metrics:
+            best_sft_metrics = evaluate_speech_validation(
+                model, encoder, mel_ext, tok, val_items, device=device, amp_dtype=amp_dtype,
+                max_ar_decode=4 if args.smoke else 200,
+                max_new_tokens=10 if args.smoke else 192,
+                encoder_causal=(args.encoder_window_mode == "causal"),
+            )
         sft_base_guard = (
-            float(last_sft_metrics.get("val_mer", 100.0))
-            + 5.0 * float(last_sft_metrics.get("val_sil_halluc_pct", 0.0))
-            + 5.0 * float(last_sft_metrics.get("val_yue_leak_pct", 0.0))
+            float(best_sft_metrics["val_mer"])
+            + 5.0 * float(best_sft_metrics.get("val_sil_halluc_pct", 0.0))
+            + 5.0 * float(best_sft_metrics.get("val_yue_leak_pct", 0.0))
         )
         grpo_improved_over_sft = False
         grpo_saw_sft_anchor = False
@@ -2668,6 +2819,7 @@ def main() -> None:
                         drive_dir=drive_dir,
                         tag="stage3B-best",
                         async_save=True,
+                        post_save_hook=post_save_hook,
                     )
                 if (not args.smoke) and args.grpo_kill_step > 0 and step >= args.grpo_kill_step and (not grpo_improved_over_sft):
                     print(
@@ -2695,6 +2847,7 @@ def main() -> None:
                     drive_dir=drive_dir,
                     tag="stage3B",
                     async_save=True,
+                    post_save_hook=post_save_hook,
                 )
 
         if args.smoke and args.grpo_sft_anchor_weight > 0.0:
@@ -2732,6 +2885,7 @@ def main() -> None:
         ),
         drive_dir=drive_dir,
         tag="stage3-final",
+        post_save_hook=post_save_hook,
     )
 
     if corpus is not None:

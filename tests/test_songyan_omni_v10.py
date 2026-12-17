@@ -514,7 +514,14 @@ def test_stage3_v4_specaug_gating_and_soft_source_cap() -> None:
         )
 
         iso = EvalIsolator.load(ROOT / "artifacts" / "v10" / "eval_isolator_v10.json")
-        corp = ShardedSpeechCorpus(td_p, iso, small_source_max_epochs=2, synth_max_epochs=2)
+        corp = ShardedSpeechCorpus(
+            td_p,
+            iso,
+            small_source_max_epochs=2,
+            synth_max_epochs=2,
+            pool_min_clips=0,
+            small_anneal_decay=1.0,
+        )
         k_dial = [k for k in corp._source_keys if "sichuan" in k][0]
         k_other = [k for k in corp._source_keys if "clean_cmn_other" in k][0]
         k_synth = [k for k in corp._source_keys if "tts_synth_test" in k][0]
@@ -539,6 +546,91 @@ def test_stage3_v4_specaug_gating_and_soft_source_cap() -> None:
     print("[PASS] Stage 3 v4 SpecAugment clean/anneal gating + real-source 0.25x soft floor (1.0x anneal unmute)")
 
 
+def test_stage3_v45_corpus_and_short_clip_guards() -> None:
+    import io
+    import json
+    import tarfile
+    import tempfile
+    import wave
+    import numpy as np
+    from songyan_omni.eval_isolator import EvalIsolator
+    from songyan_omni.train_utils import AcousticAugmenter, ShardedSpeechCorpus, atomic_save_checkpoint
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        real_dir = td_p / "real_shards"
+        real_dir.mkdir()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes((np.sin(np.linspace(0, 80, 12800)) * 5000).astype(np.int16).tobytes())
+        wav_bytes = buf.getvalue()
+        tar_p = real_dir / "s0.tar"
+        with tarfile.open(tar_p, "w") as tf:
+            for nm in ("w1.wav", "w2.wav", "big.wav"):
+                info = tarfile.TarInfo(nm)
+                info.size = len(wav_bytes)
+                tf.addfile(info, io.BytesIO(wav_bytes))
+
+        # Two tiny wild_csw sources (<200 clips) must pool into real:cmn:pooled_wild_csw,
+        # and sharding across 12 workers MUST preserve pre-shard `n_full` weighting (no 4.44x inflation!).
+        rows = [
+            {"tar": "s0.tar", "member": "w1.wav", "text": "我在GitHub提交了一个PR代码", "lang": "cmn", "source": "src_a", "dur": 0.8},
+            {"tar": "s0.tar", "member": "w2.wav", "text": "我们用Docker部署服务看看结果", "lang": "cmn", "source": "src_b", "dur": 0.8},
+        ]
+        for idx in range(250):
+            rows.append(
+                {"tar": "s0.tar", "member": "big.wav", "text": f"今天天气真好第{idx}条测试普通话", "lang": "cmn", "source": "src_large", "dur": 0.8}
+            )
+        (real_dir / "s0.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+        iso = EvalIsolator.load(ROOT / "artifacts" / "v10" / "eval_isolator_v10.json")
+        corp = ShardedSpeechCorpus(
+            td_p,
+            iso,
+            small_source_max_epochs=2,
+            pool_min_clips=200,
+            small_anneal_decay=0.05,
+        )
+        assert "real:cmn:pooled_csw" in corp._source_keys
+        sft_shares, ann_shares = corp.compute_bucket_shares()
+        assert "csw" in sft_shares and "cmn" in sft_shares
+        k_csw = "real:cmn:pooled_csw"
+        k_large = [k for k in corp._source_keys if "src_large" in k][0]
+        w_ratio_before = corp._source_weights[corp._source_keys.index(k_csw)] / corp._source_weights[corp._source_keys.index(k_large)]
+        corp.shard_for_worker(0, 12, step_offset=7000)
+        w_ratio_after = corp._source_weights[corp._source_keys.index(k_csw)] / corp._source_weights[corp._source_keys.index(k_large)]
+        assert abs(w_ratio_before - w_ratio_after) < 1e-6, f"Worker sharding inflated tiny source ratio: {w_ratio_before} -> {w_ratio_after}"
+
+        # Hitting max_draws must also decay annealing weight to small_anneal_decay=0.05x
+        corp.source_meta[k_csw]["seen"] = corp.source_meta[k_csw]["max_draws"]
+        corp._compute_source_weights()
+        ann_ratio = corp._anneal_source_weights[corp._source_keys.index(k_csw)] / corp._anneal_source_weights[corp._source_keys.index(k_large)]
+        expected_ann = w_ratio_before * 0.05
+        assert abs(ann_ratio - expected_ann) < 1e-5, f"Expected 0.05x anneal decay ({expected_ann}), got {ann_ratio}"
+        corp.close()
+
+        # Short (<1.2s) real-speech augmentation protection: zero excessive WSOLA speedups or >0.15s pad
+        aug = AcousticAugmenter(None, split="train")
+        rng = np.random.default_rng(20261217)
+        short_wav = (0.15 * np.sin(np.linspace(0, 120, int(0.45 * 16000)))).astype(np.float32)
+        for _ in range(25):
+            cln, nsy = aug.augment_speech_paired(short_wav, rng, aug_strength=1.0, max_sec=26.0)
+            assert len(nsy) == len(cln)
+            # Clean length cannot shrink below len(short_wav)/1.25 or grow past len(short_wav)/0.85 + 0.30s pad
+            assert len(cln) >= int(len(short_wav) / 1.26) - 64
+            assert len(cln) <= int(len(short_wav) / 0.84) + int(0.32 * 16000)
+
+        # post_save_hook fires on atomic_save_checkpoint
+        hooked: list[str] = []
+        ckpt_p = td_p / "ckpt_test.pt"
+        atomic_save_checkpoint(ckpt_p, {"step": 1}, drive_dir=None, tag="test", post_save_hook=lambda p: hooked.append(p.name))
+        assert hooked == ["ckpt_test.pt"]
+    print("[PASS] Stage 3 v4.5 pooling + pre-shard n_full weighting + 0.05x anneal cap + <1.2s protection + post_save_hook")
+
+
 if __name__ == "__main__":
     tok_p = ROOT / "artifacts" / "v10" / "tokenizer_v10.json"
     if tok_p.is_file():
@@ -547,6 +639,7 @@ if __name__ == "__main__":
         print(f"[PASS] Loaded locked tokenizer_v10.json (V={tok.vocab_size})")
     test_zero_nc_blacklist_and_asr_hygiene()
     test_stage3_v4_specaug_gating_and_soft_source_cap()
+    test_stage3_v45_corpus_and_short_clip_guards()
     test_sinkhorn_mhc_doubly_stochastic_and_single_kv()
     test_engram_zero_init_and_phonetic_isolation()
     test_boundary_conv1d_audio_reset()

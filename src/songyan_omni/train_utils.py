@@ -91,7 +91,7 @@ def ensure_fp32_critical_params(model: SongyanOmniV10) -> None:
 
 
 _ASYNC_SAVE_LOCK = threading.Lock()
-_ASYNC_SAVE_QUEUE: queue.Queue[tuple[Path, dict[str, Any], Path | None, str] | None] | None = None
+_ASYNC_SAVE_QUEUE: queue.Queue[tuple[Path, dict[str, Any], Path | None, str, Callable[[Path], None] | None] | None] | None = None
 _ASYNC_SAVE_THREAD: threading.Thread | None = None
 _ASYNC_SAVE_ERRORS: list[str] = []
 
@@ -116,11 +116,19 @@ def _write_and_mirror_checkpoint(
     tag: str,
     *,
     async_drive: bool = False,
+    post_save_hook: Callable[[Path], None] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     torch.save(payload, tmp)
     tmp.replace(path)
+    if post_save_hook is not None:
+        try:
+            post_save_hook(path)
+        except Exception as exc:
+            msg = f"[{tag}-post-save] ERROR syncing {path.name}: {exc}"
+            _ASYNC_SAVE_ERRORS.append(msg)
+            print(msg, flush=True)
     if drive_dir is not None and drive_dir.parent.is_dir():
         drive_dir.mkdir(parents=True, exist_ok=True)
         dst = drive_dir / path.name
@@ -142,11 +150,11 @@ def _write_and_mirror_checkpoint(
                 _mirror()
 
 
-def _ensure_async_save_worker() -> queue.Queue[tuple[Path, dict[str, Any], Path | None, str] | None]:
+def _ensure_async_save_worker() -> queue.Queue[tuple[Path, dict[str, Any], Path | None, str, Callable[[Path], None] | None] | None]:
     global _ASYNC_SAVE_QUEUE, _ASYNC_SAVE_THREAD
     with _ASYNC_SAVE_LOCK:
         if _ASYNC_SAVE_QUEUE is None:
-            q: queue.Queue[tuple[Path, dict[str, Any], Path | None, str] | None] = queue.Queue()
+            q: queue.Queue[tuple[Path, dict[str, Any], Path | None, str, Callable[[Path], None] | None] | None] = queue.Queue()
 
             def _worker() -> None:
                 while True:
@@ -154,8 +162,8 @@ def _ensure_async_save_worker() -> queue.Queue[tuple[Path, dict[str, Any], Path 
                     try:
                         if job is None:
                             return
-                        p, cpu_payload, ddir, t = job
-                        _write_and_mirror_checkpoint(p, cpu_payload, ddir, t, async_drive=False)
+                        p, cpu_payload, ddir, t, hook = job
+                        _write_and_mirror_checkpoint(p, cpu_payload, ddir, t, async_drive=False, post_save_hook=hook)
                     except Exception as exc:
                         msg = f"[async-save] Warning saving checkpoint: {exc}"
                         _ASYNC_SAVE_ERRORS.append(msg)
@@ -177,7 +185,7 @@ def flush_async_saves() -> None:
         q.join()
 
 
-atexit.register(flush_async_saves)
+at_exit_registered = atexit.register(flush_async_saves)
 
 
 def atomic_save_checkpoint(
@@ -187,19 +195,22 @@ def atomic_save_checkpoint(
     tag: str = "ckpt",
     async_drive: bool = False,
     async_save: bool = False,
+    post_save_hook: Callable[[Path], None] | None = None,
 ) -> None:
     """Write checkpoint atomically locally and mirror atomically to Google Drive when mounted.
 
     When `async_save=True`, snapshots tensors to CPU on the calling thread and runs `torch.save`,
-    atomic rename, and Drive mirroring sequentially on a single background worker thread (eliminating
-    20-30s GPU stalls mid-training). Always call `flush_async_saves()` before reloading saved files or exiting.
+    atomic rename, optional `post_save_hook`, and Drive mirroring sequentially on a single background worker thread.
+    Always call `flush_async_saves()` before reloading saved files or exiting.
     """
     if async_save:
         cpu_payload = _clone_payload_to_cpu(payload)
         q = _ensure_async_save_worker()
-        q.put((Path(path), cpu_payload, drive_dir, tag))
+        q.put((Path(path), cpu_payload, drive_dir, tag, post_save_hook))
         return
-    _write_and_mirror_checkpoint(Path(path), payload, drive_dir, tag, async_drive=async_drive)
+    _write_and_mirror_checkpoint(
+        Path(path), payload, drive_dir, tag, async_drive=async_drive, post_save_hook=post_save_hook
+    )
 
 
 def resolve_existing_checkpoint(candidates: Sequence[str | Path]) -> Path | None:
@@ -1031,6 +1042,7 @@ class AcousticAugmenter:
             return c, c.copy()
 
         do_aug = float(rng.random()) <= aug_strength
+        is_short_real = len(x) < int(1.2 * self.sr)
         active = 0
         max_active = 3
 
@@ -1038,7 +1050,10 @@ class AcousticAugmenter:
         if do_aug:
             r_spd = float(rng.random())
             if r_spd < 0.28:
-                if r_spd < 0.16:
+                if is_short_real:
+                    # Keep short (<1.2s) real clips intelligible (no 1.65-2.05x speedups that erase 1-syllable words)
+                    speed = float(rng.uniform(0.85, 1.25))
+                elif r_spd < 0.16:
                     speed = float(rng.uniform(1.10, 1.45))
                 elif r_spd < 0.25:
                     speed = float(rng.uniform(0.75, 0.92))
@@ -1050,8 +1065,9 @@ class AcousticAugmenter:
         pad_lead = 0
         pad_tail = 0
         if do_aug and rng.random() < 0.30:
-            pad_lead = int(rng.uniform(0.05, 0.40) * self.sr)
-            pad_tail = int(rng.uniform(0.05, 0.45) * self.sr)
+            max_pad = 0.15 if is_short_real else 0.40
+            pad_lead = int(rng.uniform(0.02 if is_short_real else 0.05, max_pad) * self.sr)
+            pad_tail = int(rng.uniform(0.02 if is_short_real else 0.05, 0.15 if is_short_real else 0.45) * self.sr)
 
         if pad_lead > 0 or pad_tail > 0:
             clean = np.concatenate(
@@ -1081,7 +1097,10 @@ class AcousticAugmenter:
         if active < max_active and rng.random() < 0.55:
             sig_rms = float(np.sqrt(np.mean(noisy * noisy) + 1e-10))
             if sig_rms > 1e-5:
-                snr_db = float(rng.uniform(5.0, 22.0)) if rng.random() < 0.85 else float(rng.uniform(-2.0, 5.0))
+                if is_short_real:
+                    snr_db = float(rng.uniform(12.0, 24.0))
+                else:
+                    snr_db = float(rng.uniform(5.0, 22.0)) if rng.random() < 0.85 else float(rng.uniform(-2.0, 5.0))
                 noise = self._sample_noise_segment(len(noisy), rng)
                 noise_rms = sig_rms / (10.0 ** (snr_db / 20.0))
                 noisy = noisy + noise * noise_rms
@@ -1096,10 +1115,10 @@ class AcousticAugmenter:
                 noisy = _apply_bluetooth_hfp_bandlimit(noisy, self.sr, rng)
                 active += 1
 
-        if active < max_active and rng.random() < 0.10:
+        if (not is_short_real) and active < max_active and rng.random() < 0.10:
             noisy = _apply_ptt_leading_agc_fade(noisy, self.sr, rng)
             active += 1
-        elif active < max_active and rng.random() < 0.15:
+        elif (not is_short_real) and active < max_active and rng.random() < 0.15:
             cur_rms = float(np.sqrt(np.mean(noisy * noisy) + 1e-10))
             target_db = float(rng.uniform(-52.0, -20.0))
             target_rms = 10.0 ** (target_db / 20.0)
@@ -1228,6 +1247,8 @@ class ShardedSpeechCorpus:
         exclude_sources: Sequence[str] = (),
         exclude_anneal_sources: Sequence[str] = (),
         csw_boost: float = 1.0,
+        pool_min_clips: int = 200,
+        small_anneal_decay: float = 0.05,
         seed: int = 20261214,
     ) -> None:
         self.data_dir = Path(data_dir)
@@ -1235,6 +1256,8 @@ class ShardedSpeechCorpus:
         self.exclude_sources = tuple(s.strip().lower() for s in exclude_sources if s and s.strip())
         self.exclude_anneal_sources = tuple(s.strip().lower() for s in exclude_anneal_sources if s and s.strip())
         self.csw_boost = max(1.0, float(csw_boost))
+        self.pool_min_clips = max(0, int(pool_min_clips))
+        self.small_anneal_decay = max(0.0, float(small_anneal_decay))
         self.zoengjyutgaai_max_share = zoengjyutgaai_max_share
         self.synth_max_share = synth_max_share
         self.synth_max_mer_cmn = synth_max_mer_cmn
@@ -1292,7 +1315,7 @@ class ShardedSpeechCorpus:
 
             raw_txt = str(row.get("text") or row.get("transcript") or "").strip()
             txt = normalize_asr_transcript(raw_txt, lang)
-            if len(txt) < 1 or len(txt) > 240:
+            if len(txt) < 1 or len(txt) > 450:
                 self.stats["dropped_empty"] += 1
                 return
             if not is_clean_cantonese_guard(txt, lang):
@@ -1350,7 +1373,7 @@ class ShardedSpeechCorpus:
                 train_hashes.add(norm_key)
                 s_key = self._canonical_source_key(source, lang, is_synth)
                 if (not is_synth) and is_csw_flag and ("csw" not in s_key):
-                    s_key = f"{s_key}_wild_csw"
+                    s_key = f"real:{lang}:pooled_wild_csw"
                 self.train_by_source.setdefault(s_key, []).append(rec)
                 if s_key not in self.source_meta:
                     s_low = source.lower()
@@ -1363,6 +1386,8 @@ class ShardedSpeechCorpus:
                         "lang": lang,
                         "is_synth": is_synth,
                         "is_zoeng": "zoengjyutgaai" in s_low,
+                        "is_regional": bool(is_regional and lang == "cmn"),
+                        "is_csw_source": bool("csw" in k_low),
                         "is_anneal_excluded": anneal_excl,
                         "seen": 0,
                         "cursor": 0,
@@ -1459,11 +1484,38 @@ class ShardedSpeechCorpus:
                     self.val_items.append(s[i])
         self.val_items = self.val_items[:max_val_samples]
 
-        # Shuffle each training source pool and set strict per-source repeat caps
+        # Pool tiny (< pool_min_clips) fragments into canonical pooled buckets BEFORE weights/sharding
+        if self.pool_min_clips > 0:
+            merged_sources: dict[str, list[dict[str, Any]]] = {}
+            merged_meta: dict[str, dict[str, Any]] = {}
+            for s_key in sorted(self.train_by_source.keys()):
+                recs = self.train_by_source[s_key]
+                meta = self.source_meta[s_key]
+                if len(recs) < self.pool_min_clips and not meta["is_zoeng"]:
+                    pfx = "synth" if meta["is_synth"] else "real"
+                    kind = (
+                        "pooled_regional"
+                        if meta.get("is_regional")
+                        else ("pooled_csw" if meta.get("is_csw_source") else "pooled_small")
+                    )
+                    ex_sfx = "_noanneal" if meta.get("is_anneal_excluded") else ""
+                    dst_key = f"{pfx}:{meta['lang']}:{kind}{ex_sfx}"
+                else:
+                    dst_key = s_key
+                merged_sources.setdefault(dst_key, []).extend(recs)
+                if dst_key not in merged_meta:
+                    merged_meta[dst_key] = dict(meta)
+                    merged_meta[dst_key]["seen"] = 0
+                    merged_meta[dst_key]["cursor"] = 0
+            self.train_by_source = merged_sources
+            self.source_meta = merged_meta
+
+        # Shuffle each training source pool, lock pre-shard `n_full`, and set strict per-source repeat caps
         for s_key, recs in self.train_by_source.items():
             self.rng.shuffle(recs)
             meta = self.source_meta[s_key]
             n = len(recs)
+            meta["n_full"] = n
             if meta["is_synth"]:
                 max_ep = self.synth_max_epochs
             elif n < 5000:
@@ -1478,11 +1530,13 @@ class ShardedSpeechCorpus:
             self.hotword_bank = ["GitHub", "Docker", "Kubernetes", "PyTorch", "OAuth2", "API", "Cloudflare", "DeepSeek"]
 
         self._compute_source_weights()
+        bkt_sft, bkt_ann = self.compute_bucket_shares()
         print(
             f"[stage3-corpus] Indexed train={self.stats['train_total']:,} (synth={self.stats['synth_indexed']:,}, "
             f"synth_missing_tar={self.stats['synth_dropped_missing_tar']:,}, synth_mer_drop={self.stats['dropped_synth_mer']:,}) "
             f"across {len(self.train_by_source)} sources | disjoint_val={self.stats['val_total']} "
-            f"| dropped={self.stats['dropped_leaked']+self.stats['dropped_empty']+self.stats['dropped_yue_leak']}",
+            f"| dropped={self.stats['dropped_leaked']+self.stats['dropped_empty']+self.stats['dropped_yue_leak']}\n"
+            f"[stage3-shares] sft={bkt_sft} | anneal={bkt_ann}",
             flush=True,
         )
 
@@ -1554,28 +1608,49 @@ class ShardedSpeechCorpus:
         raw_w: list[float] = []
         raw_w_anneal: list[float] = []
         for k in self._source_keys:
-            n = len(self.train_by_source[k])
             meta = self.source_meta[k]
-            # Sub-linear smoothing (n ** 0.60) prevents giant corpora from drowning out yue/CSW/regional
-            # while preventing tiny corpora from getting excessive weight!
-            base_w = float(n) ** 0.60
+            n_eff = max(1, int(meta.get("n_full") or len(self.train_by_source[k])))
+            # Pre-shard sub-linear smoothing (n_full ** 0.60) prevents giant corpora from drowning out
+            # yue/CSW/regional AND eliminates 4.44x-11.1x <12-clip inflation across forked workers!
+            base_w = float(n_eff) ** 0.60
             if meta["is_synth"]:
                 base_w *= 0.85
             elif self.csw_boost > 1.0 and ("csw" in k):
                 base_w *= self.csw_boost
 
-            # Normal SFT weights: synthetic sources hard-mute past max_draws; real sources decay to a
-            # 0.25x soft floor (never 0.0) so small dialect/CSW splits never go extinct mid-run!
+            # Enforce max_draws repeat cap in BOTH normal SFT and clean annealing:
+            # synthetic hard-mutes at 0.0; capped real sources decay (0.25x SFT / small_anneal_decay in annealing).
             if meta["seen"] >= meta["max_draws"]:
                 raw_w.append(0.0 if meta["is_synth"] else (base_w * 0.25))
             else:
                 raw_w.append(base_w)
 
-            # Clean annealing / GRPO weights: allowed real sources are unmuted at 1.0x (synthetic excluded).
-            raw_w_anneal.append(base_w if self._allowed_in_real_only(k) else 0.0)
+            if not self._allowed_in_real_only(k):
+                raw_w_anneal.append(0.0)
+            elif meta["seen"] >= meta["max_draws"]:
+                raw_w_anneal.append(base_w * self.small_anneal_decay)
+            else:
+                raw_w_anneal.append(base_w)
 
         self._source_weights = _normalize_weights(raw_w)
         self._anneal_source_weights = _normalize_weights(raw_w_anneal) if sum(raw_w_anneal) > 0.0 else list(self._source_weights)
+
+    def compute_bucket_shares(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Return effective `(sft_pct, anneal_pct)` sampling shares by `(cmn, csw, regional_cmn, yue, en)`."""
+        def _agg(weights: Sequence[float]) -> dict[str, float]:
+            tot: dict[str, float] = {}
+            for k, w in zip(self._source_keys, weights):
+                m = self.source_meta[k]
+                if "csw" in k or m.get("is_csw_source"):
+                    b = "csw"
+                elif m.get("is_regional") and m["lang"] == "cmn":
+                    b = "regional_cmn"
+                else:
+                    b = str(m["lang"])
+                tot[b] = tot.get(b, 0.0) + float(w)
+            return {bk: round(100.0 * v, 1) for bk, v in sorted(tot.items()) if v > 0.0}
+
+        return _agg(self._source_weights), _agg(self._anneal_source_weights)
 
     def shard_for_worker(self, wid: int, num_workers: int, *, step_offset: int = 0) -> None:
         """Partition every source pool disjointly for forked worker `wid` and reshuffle independently.
