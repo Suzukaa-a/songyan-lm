@@ -581,6 +581,137 @@ class ASRSharedFFNLoRA(nn.Module):
             nn.init.zeros_(lin_b.weight)
 
 
+class EncoderLoRALinear(nn.Module):
+    """LoRA wrapper around a frozen encoder `nn.Linear` supporting lossless detached weight merge."""
+
+    def __init__(self, base_linear: nn.Linear, rank: int, alpha: float) -> None:
+        super().__init__()
+        assert isinstance(base_linear, nn.Linear)
+        self.base = base_linear
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.rank = int(rank)
+        self.alpha = float(alpha if alpha > 0.0 else float(rank))
+        self.scale = self.alpha / float(self.rank)
+        dev = base_linear.weight.device
+        dt = base_linear.weight.dtype
+        self.lora_a = nn.Linear(base_linear.in_features, self.rank, bias=False, device=dev, dtype=dt)
+        self.lora_b = nn.Linear(self.rank, base_linear.out_features, bias=False, device=dev, dtype=dt)
+        nn.init.kaiming_uniform_(self.lora_a.weight, a=math.sqrt(5.0))
+        nn.init.zeros_(self.lora_b.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        delta = self.lora_b(self.lora_a(x)) * self.scale
+        return out + delta.to(dtype=out.dtype)
+
+    @torch.no_grad()
+    def merged_weight(self) -> torch.Tensor:
+        """Compute `W + scale * (B @ A)` in a detached tensor without mutating live training weights."""
+        w = self.base.weight.detach().float()
+        dw = (self.lora_b.weight.detach().float() @ self.lora_a.weight.detach().float()) * self.scale
+        return (w + dw).to(dtype=self.base.weight.dtype)
+
+
+def attach_encoder_lora(
+    encoder: nn.Module,
+    *,
+    mid_rank: int = 8,
+    mid_alpha: float = 8.0,
+    top_rank: int = 16,
+    top_alpha: float = 16.0,
+) -> list[str]:
+    """Freeze 100% of pretrained encoder weights and attach tiered LoRA adapters.
+
+    - `subsampler`, lower layers (`0..n//4-1`), and `ln_post` remain 100% frozen.
+    - Mid layers (`n//4..n//2-1`, i.e. L6-L11 on 24L): Q/K/V/O LoRA (`r=mid_rank`).
+    - Upper layers (`n//2..n-1`, i.e. L12-L23 on 24L): Q/K/V/O + FC1/FC2 LoRA (`r=top_rank`).
+    """
+    for p in encoder.parameters():
+        p.requires_grad = False
+    layers = getattr(encoder, "layers", None)
+    assert layers is not None and len(layers) > 0, "Encoder must expose non-empty .layers"
+    n_layers = len(layers)
+    mid_start = n_layers // 4
+    top_start = n_layers // 2
+    attached: list[str] = []
+    for li, layer in enumerate(layers):
+        if li < mid_start:
+            continue
+        if li < top_start:
+            targets = ("q_proj", "k_proj", "v_proj", "o_proj")
+            r, a = int(mid_rank), float(mid_alpha)
+        else:
+            targets = ("q_proj", "k_proj", "v_proj", "o_proj", "fc1", "fc2")
+            r, a = int(top_rank), float(top_alpha)
+        if r <= 0:
+            continue
+        for attr in targets:
+            mod = getattr(layer, attr, None)
+            if isinstance(mod, nn.Linear):
+                setattr(layer, attr, EncoderLoRALinear(mod, rank=r, alpha=a))
+                attached.append(f"layers.{li}.{attr}")
+    return attached
+
+
+def set_encoder_lora_trainable(encoder: nn.Module, trainable: bool) -> None:
+    """Toggle ONLY EncoderLoRALinear A/B weights while keeping all base encoder weights 100% frozen."""
+    for p in encoder.parameters():
+        p.requires_grad = False
+    if trainable:
+        for mod in encoder.modules():
+            if isinstance(mod, EncoderLoRALinear):
+                mod.lora_a.weight.requires_grad = True
+                mod.lora_b.weight.requires_grad = True
+
+
+@torch.no_grad()
+def export_merged_encoder_state_dict(encoder: nn.Module) -> dict[str, torch.Tensor]:
+    """Return a standard CausalAuTEncoder state_dict with LoRA weights losslessly merged (live weights untouched)."""
+    lora_prefixes: dict[str, EncoderLoRALinear] = {
+        name: mod for name, mod in encoder.named_modules() if isinstance(mod, EncoderLoRALinear)
+    }
+    if not lora_prefixes:
+        return encoder.state_dict()
+    merged: dict[str, torch.Tensor] = {}
+    for k, v in encoder.state_dict().items():
+        handled = False
+        for pref, mod in lora_prefixes.items():
+            pdot = f"{pref}."
+            if k.startswith(pdot):
+                suffix = k[len(pdot) :]
+                if suffix == "base.weight":
+                    merged[f"{pref}.weight"] = mod.merged_weight()
+                elif suffix == "base.bias":
+                    merged[f"{pref}.bias"] = v.detach().clone()
+                handled = True
+                break
+        if not handled:
+            merged[k] = v
+    return merged
+
+
+def extract_encoder_lora_state_dict(encoder: nn.Module) -> dict[str, torch.Tensor]:
+    """Extract only EncoderLoRALinear A/B tensors for exact Stage 3 resume."""
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in encoder.state_dict().items()
+        if k.endswith(".lora_a.weight") or k.endswith(".lora_b.weight")
+    }
+
+
+def load_encoder_lora_state_dict(encoder: nn.Module, lora_sd: dict[str, torch.Tensor]) -> int:
+    """Load saved EncoderLoRALinear A/B tensors into an already-wrapped encoder."""
+    sd = encoder.state_dict()
+    loaded = 0
+    with torch.no_grad():
+        for k, v in lora_sd.items():
+            if k in sd and sd[k].shape == v.shape:
+                sd[k].copy_(v.to(device=sd[k].device, dtype=sd[k].dtype))
+                loaded += 1
+    return loaded
+
+
 class BaseGQAAttention(nn.Module):
     """Frozen-Base GQA Attention (W_Q, W_K, W_V, W_O 100% inside .sybase; optional ASR-only LoRA in .syasr)."""
 
@@ -835,6 +966,8 @@ class SongyanOmniBlock(nn.Module):
         self.speech_ffn: Optional[SwiGLUFFN] = None
         # Text-position ASR-only LoRA on shared_ffn (strictly gated by asr_mode & ~audio_frame_mask)
         self.speech_ffn_lora: Optional[ASRSharedFFNLoRA] = None
+        # Teacher-only high-capacity ASR text-position FFN (0 on mobile v10-M/S; strictly gated by asr_mode & ~audio_frame_mask)
+        self.speech_text_ffn: Optional[SwiGLUFFN] = None
 
     def add_language_pack(self, name: str, init_router_bias: float = -1.5) -> None:
         if name not in self.pack_ffns:
@@ -868,6 +1001,7 @@ class SongyanOmniBlock(nn.Module):
         attn_lora_alpha: float = 0.0,
         ffn_lora_rank: int = 0,
         ffn_lora_alpha: float = 0.0,
+        speech_text_ffn_dim: int = 0,
     ) -> None:
         if self.speech_ffn is None:
             self.speech_ffn = SwiGLUFFN(
@@ -887,6 +1021,18 @@ class SongyanOmniBlock(nn.Module):
                 rank=ffn_lora_rank,
                 alpha=ffn_lora_alpha,
             )
+        if speech_text_ffn_dim > 0 and self.speech_text_ffn is None:
+            self.speech_text_ffn = SwiGLUFFN(
+                self.cfg.d_model,
+                int(speech_text_ffn_dim),
+                self.cfg.qat_group_size,
+                self.cfg.qat_bits,
+                self.cfg.qat_hadamard,
+                self.cfg.qat_trust_mult,
+            )
+            # Zero-init w_down so step-0 forward output is bit-exact before SFT begins.
+            with torch.no_grad():
+                self.speech_text_ffn.w_down.weight.zero_()
 
     def forward(
         self,
@@ -1019,6 +1165,15 @@ class SongyanOmniBlock(nn.Module):
         if audio_frame_mask is not None and self.speech_ffn is not None:
             am = audio_frame_mask.unsqueeze(-1).type_as(h_norm)
             ffn_out = ffn_out + am * self.speech_ffn(h_norm)
+
+        # Teacher-only ASR text-position parallel FFN (strictly bypassed when asr_mode=False -> 0.0% IME drift)
+        if asr_mode and self.speech_text_ffn is not None:
+            st_out = self.speech_text_ffn(h_norm)
+            if audio_frame_mask is not None:
+                tm = (~audio_frame_mask).unsqueeze(-1).type_as(h_norm)
+                ffn_out = ffn_out + tm * st_out
+            else:
+                ffn_out = ffn_out + st_out
 
         x_streams = self.mhc_ffn.apply_residual(x_streams, ffn_out, h_post_f, h_res_f)
 
@@ -1252,6 +1407,7 @@ class SongyanOmniV10(nn.Module):
         attn_lora_alpha: Optional[float] = None,
         ffn_lora_rank: Optional[int] = None,
         ffn_lora_alpha: Optional[float] = None,
+        speech_text_ffn_dim: Optional[int] = None,
     ) -> None:
         rank = int(self.cfg.speech_attn_lora_rank if attn_lora_rank is None else attn_lora_rank)
         alpha = float(
@@ -1265,10 +1421,12 @@ class SongyanOmniV10(nn.Module):
             if ffn_lora_alpha is None
             else ffn_lora_alpha
         )
+        st_dim = int(self.cfg.speech_text_ffn_dim if speech_text_ffn_dim is None else speech_text_ffn_dim)
         self.cfg.speech_attn_lora_rank = rank
         self.cfg.speech_attn_lora_alpha = alpha if rank > 0 else 0.0
         self.cfg.speech_ffn_lora_rank = ffn_r
         self.cfg.speech_ffn_lora_alpha = ffn_a if ffn_r > 0 else 0.0
+        self.cfg.speech_text_ffn_dim = st_dim
         if self.speech_adapter is None:
             self.speech_adapter = StreamingMultiLayerAudioAdapter(self.cfg)
             self.init_asr_ctrl_embeds_from_vocab()
@@ -1278,6 +1436,7 @@ class SongyanOmniV10(nn.Module):
                 attn_lora_alpha=self.cfg.speech_attn_lora_alpha,
                 ffn_lora_rank=ffn_r,
                 ffn_lora_alpha=self.cfg.speech_ffn_lora_alpha,
+                speech_text_ffn_dim=st_dim,
             )
 
     @torch.no_grad()
@@ -1330,7 +1489,12 @@ class SongyanOmniV10(nn.Module):
                     m.bits = bits
                 m.invalidate_qat_cache()
 
-    def freeze_base_and_packs(self, trainable_packs: Sequence[str] = (), train_speech: bool = False) -> None:
+    def freeze_base_and_packs(
+        self,
+        trainable_packs: Sequence[str] = (),
+        train_speech: bool = False,
+        freeze_speech_ffns: bool = False,
+    ) -> None:
         """Freeze .sybase and existing packs so Stage 2 (new pack) or Stage 3 (speech) has 0.00% drift."""
         self.invalidate_qat_caches()
         for p in self.parameters():
@@ -1348,8 +1512,11 @@ class SongyanOmniV10(nn.Module):
                 if layer.has_engram and pname in layer.engram_packs:
                     for p in layer.engram_packs[pname].parameters():
                         p.requires_grad = True
-            if train_speech and layer.speech_ffn is not None:
+            if train_speech and (not freeze_speech_ffns) and layer.speech_ffn is not None:
                 for p in layer.speech_ffn.parameters():
+                    p.requires_grad = True
+            if train_speech and (not freeze_speech_ffns) and layer.speech_text_ffn is not None:
+                for p in layer.speech_text_ffn.parameters():
                     p.requires_grad = True
             if train_speech and layer.attn.speech_lora is not None:
                 for p in layer.attn.speech_lora.parameters():
@@ -1548,7 +1715,12 @@ class SongyanOmniV10(nn.Module):
         speech_p = 0
         for name, p in self.named_parameters():
             n = p.numel()
-            if "speech_adapter" in name or "speech_ffn" in name or "speech_lora" in name:
+            if (
+                "speech_adapter" in name
+                or "speech_ffn" in name
+                or "speech_text_ffn" in name
+                or "speech_lora" in name
+            ):
                 speech_p += n
             elif (
                 ".pack_ffns." in name

@@ -264,7 +264,11 @@ def load_omni_checkpoint(
     cfg = reconstruct_omni_config(ckpt["config"])
     sd = ckpt["model_state_dict"]
     has_speech_in_sd = any(
-        k.startswith("speech_adapter.") or ".speech_ffn." in k or ".speech_lora." in k or ".speech_ffn_lora." in k
+        k.startswith("speech_adapter.")
+        or ".speech_ffn." in k
+        or ".speech_text_ffn." in k
+        or ".speech_lora." in k
+        or ".speech_ffn_lora." in k
         for k in sd
     )
     if cfg.speech_attn_lora_rank <= 0:
@@ -281,6 +285,11 @@ def load_omni_checkpoint(
                 if cfg.speech_ffn_lora_alpha <= 0.0:
                     cfg.speech_ffn_lora_alpha = float(2 * cfg.speech_ffn_lora_rank)
                 break
+    if cfg.speech_text_ffn_dim <= 0:
+        for k, v in sd.items():
+            if k.endswith(".speech_text_ffn.w_gate.weight") and v.ndim == 2:
+                cfg.speech_text_ffn_dim = int(v.shape[0])
+                break
     model = SongyanOmniV10(cfg, with_speech_adapter=(with_speech_adapter or has_speech_in_sd))
 
     legacy_speech_optional = {"speech_adapter.asr_ctrl_embeds", "speech_adapter.ctc_blank_bias"}
@@ -293,6 +302,7 @@ def load_omni_checkpoint(
             if not (
                 k.startswith("speech_adapter.")
                 or ".speech_ffn." in k
+                or ".speech_text_ffn." in k
                 or ".speech_lora." in k
                 or ".speech_ffn_lora." in k
             )
@@ -1216,12 +1226,14 @@ class ShardedSpeechCorpus:
         synth_max_epochs: int = 2,
         large_source_max_epochs: int = 8,
         exclude_sources: Sequence[str] = (),
+        exclude_anneal_sources: Sequence[str] = (),
         csw_boost: float = 1.0,
         seed: int = 20261214,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.isolator = isolator
         self.exclude_sources = tuple(s.strip().lower() for s in exclude_sources if s and s.strip())
+        self.exclude_anneal_sources = tuple(s.strip().lower() for s in exclude_anneal_sources if s and s.strip())
         self.csw_boost = max(1.0, float(csw_boost))
         self.zoengjyutgaai_max_share = zoengjyutgaai_max_share
         self.synth_max_share = synth_max_share
@@ -1341,10 +1353,17 @@ class ShardedSpeechCorpus:
                     s_key = f"{s_key}_wild_csw"
                 self.train_by_source.setdefault(s_key, []).append(rec)
                 if s_key not in self.source_meta:
+                    s_low = source.lower()
+                    k_low = s_key.lower()
+                    anneal_excl = bool(
+                        self.exclude_anneal_sources
+                        and any((ex in s_low or ex in k_low) for ex in self.exclude_anneal_sources)
+                    )
                     self.source_meta[s_key] = {
                         "lang": lang,
                         "is_synth": is_synth,
-                        "is_zoeng": "zoengjyutgaai" in source.lower(),
+                        "is_zoeng": "zoengjyutgaai" in s_low,
+                        "is_anneal_excluded": anneal_excl,
                         "seen": 0,
                         "cursor": 0,
                     }
@@ -1562,6 +1581,10 @@ class ShardedSpeechCorpus:
             meta["max_draws"] = max(len(shard), int(math.ceil(meta["max_draws"] / float(nw))))
         self._compute_source_weights()
 
+    def _allowed_in_real_only(self, s_key: str) -> bool:
+        meta = self.source_meta[s_key]
+        return (not meta["is_synth"]) and (not meta.get("is_anneal_excluded", False))
+
     def sample_batch_lang(self, *, real_only: bool = False) -> str:
         """Pick a target language for a language-homogeneous micro-batch matching exact source weights."""
         if not self._source_keys:
@@ -1569,7 +1592,7 @@ class ShardedSpeechCorpus:
         cand_idxs = [
             i
             for i, k_s in enumerate(self._source_keys)
-            if self._source_weights[i] > 0.0 and ((not real_only) or (not self.source_meta[k_s]["is_synth"]))
+            if self._source_weights[i] > 0.0 and ((not real_only) or self._allowed_in_real_only(k_s))
         ]
         if not cand_idxs:
             cand_idxs = list(range(len(self._source_keys)))
@@ -1590,7 +1613,7 @@ class ShardedSpeechCorpus:
                 i
                 for i, k_s in enumerate(self._source_keys)
                 if self._source_weights[i] > 0.0
-                and ((not real_only) or (not self.source_meta[k_s]["is_synth"]))
+                and ((not real_only) or self._allowed_in_real_only(k_s))
                 and (target_lang is None or self.source_meta[k_s]["lang"] == target_lang)
             ]
             if not cand_idxs and target_lang is not None:
@@ -1598,7 +1621,7 @@ class ShardedSpeechCorpus:
                     i
                     for i, k_s in enumerate(self._source_keys)
                     if self._source_weights[i] > 0.0
-                    and ((not real_only) or (not self.source_meta[k_s]["is_synth"]))
+                    and ((not real_only) or self._allowed_in_real_only(k_s))
                 ]
             if cand_idxs:
                 r_keys = [self._source_keys[i] for i in cand_idxs]

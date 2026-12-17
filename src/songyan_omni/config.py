@@ -60,6 +60,8 @@ class SongyanOmniConfig:
     speech_attn_lora_alpha: float = 0.0
     speech_ffn_lora_rank: int = 0
     speech_ffn_lora_alpha: float = 0.0
+    # Teacher-only ASR text-position parallel SwiGLU FFN (0 on mobile v10-M/S; 0.0% IME drift)
+    speech_text_ffn_dim: int = 0
 
     # Z-loss & regularization
     z_loss_weight: float = 1e-4
@@ -71,6 +73,8 @@ class SongyanOmniConfig:
         assert self.d_model % self.qat_group_size == 0
         assert self.shared_ffn_dim % self.qat_group_size == 0
         assert self.pack_ffn_dim % self.qat_group_size == 0
+        if self.speech_text_ffn_dim > 0:
+            assert self.speech_text_ffn_dim % self.qat_group_size == 0
         assert self.mhc_streams >= 1
         assert self.qat_bits in (3, 4)
 

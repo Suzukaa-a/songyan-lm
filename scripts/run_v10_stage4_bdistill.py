@@ -923,27 +923,51 @@ def run_phase_4b(args: argparse.Namespace, tok: SongyanUnifiedTokenizer, isolato
         args.grpo_batch_items = 2
         args.grpo_max_new_tokens = 8
 
-        # Smoke teacher (Flagship L proxy: 6L x 64D, mHC=4, 4L x 96D encoder to exercise 64->96 denoise proj!)
-        t_cfg = SongyanOmniConfig(
-            tier="teacher_l_smoke", d_model=64, n_layers=6, n_heads=4, n_kv_heads=2, head_dim=16,
-            shared_ffn_dim=64, mhc_streams=4, pack_names=("cmn", "en", "yue"), pack_ffn_dim=96,
-            engram_layers=(1, 3), engram_num_buckets=256, engram_dim=32, engram_num_heads=4,
-            audio_encoder_dim=96, audio_fusion_layers=(0, 1, 2, 3),
-            audio_projector_ffn_dim=64, speech_pack_ffn_dim=64,
-        )
-        teacher = SongyanOmniV10(t_cfg, with_speech_adapter=True).to(device=device, dtype=amp_dtype).eval()
-        t_encoder, _ = load_causal_aut_encoder("L", device=device, dtype=amp_dtype, smoke=True, smoke_dim=96, smoke_layers=4)
-        t_encoder.eval()
-        t_enc_causal = args.encoder_window_mode == "causal"
+        # Smoke teacher: if --teacher-stage3-ckpt points to an existing smoke checkpoint (e.g. Stage 3 v4 with
+        # speech_text_ffn_dim > 0 + merged encoder_state_dict), load it strictly to verify end-to-end Stage 3->4B handoff!
+        smoke_t3 = Path(args.teacher_stage3_ckpt) if args.teacher_stage3_ckpt else None
+        if smoke_t3 is not None and smoke_t3.is_file():
+            teacher, t3_blob = load_omni_checkpoint(
+                smoke_t3, device=device, amp_dtype=amp_dtype, master_dtype=amp_dtype, with_speech_adapter=True
+            )
+            teacher.eval()
+            t_enc_dim = int(teacher.cfg.audio_encoder_dim)
+            t_enc_layers = len(teacher.cfg.audio_fusion_layers)
+            t_encoder, _ = load_causal_aut_encoder(
+                "L", device=device, dtype=amp_dtype, smoke=True, smoke_dim=t_enc_dim, smoke_layers=t_enc_layers
+            )
+            if "encoder_state_dict" in t3_blob:
+                t_encoder.load_state_dict(t3_blob["encoder_state_dict"], strict=True)
+            t_encoder.eval()
+            t_enc_causal = str(t3_blob.get("encoder_window_mode", args.encoder_window_mode)) == "causal"
+            print(
+                f"[stage4b-smoke] Loaded Stage 3 teacher ckpt {smoke_t3} "
+                f"(speech_text_ffn_dim={teacher.cfg.speech_text_ffn_dim}, enc_dim={t_enc_dim}, "
+                f"t_enc_causal={t_enc_causal})",
+                flush=True,
+            )
+        else:
+            # Default smoke teacher (Flagship L proxy: 6L x 64D, mHC=4, 4L x 96D encoder to exercise 64->96 denoise proj!)
+            t_cfg = SongyanOmniConfig(
+                tier="teacher_l_smoke", d_model=64, n_layers=6, n_heads=4, n_kv_heads=2, head_dim=16,
+                shared_ffn_dim=64, mhc_streams=4, pack_names=("cmn", "en", "yue"), pack_ffn_dim=96,
+                engram_layers=(1, 3), engram_num_buckets=256, engram_dim=32, engram_num_heads=4,
+                audio_encoder_dim=96, audio_fusion_layers=(0, 1, 2, 3),
+                audio_projector_ffn_dim=64, speech_pack_ffn_dim=64,
+            )
+            teacher = SongyanOmniV10(t_cfg, with_speech_adapter=True).to(device=device, dtype=amp_dtype).eval()
+            t_encoder, _ = load_causal_aut_encoder("L", device=device, dtype=amp_dtype, smoke=True, smoke_dim=96, smoke_layers=4)
+            t_encoder.eval()
+            t_enc_causal = args.encoder_window_mode == "causal"
 
-        # Smoke student (from Stage 4A if present, else fresh mHC=2 student with 4L x 64D encoder)
+        # Smoke student (strictly speech_text_ffn_dim=0 for mobile Tier M/S!)
         s_cfg = SongyanOmniConfig(
             tier=f"v10_{tier}_smoke", d_model=64, n_layers=3, n_heads=4, n_kv_heads=2, head_dim=16,
             shared_ffn_dim=64, mhc_streams=2, pack_names=("cmn", "en", "yue"), pack_ffn_dim=64,
             engram_layers=(1, 2), engram_num_buckets=128, engram_dim=32, engram_num_heads=4,
             qat_bits=args.qat_bits,
             audio_encoder_dim=64, audio_fusion_layers=(0, 1, 2, 3),
-            audio_projector_ffn_dim=64, speech_pack_ffn_dim=64,
+            audio_projector_ffn_dim=64, speech_pack_ffn_dim=64, speech_text_ffn_dim=0,
         )
         student = SongyanOmniV10(s_cfg, with_speech_adapter=False).to(device=device, dtype=amp_dtype)
         s_encoder, s_enc_src = load_causal_aut_encoder(
@@ -2134,7 +2158,7 @@ def main() -> None:
     parser.add_argument("--denoise-weight", type=float, default=0.25, help="Teacher Encoder Clean-Feature Denoising Distillation weight (0=off, upper layers 0.15/0.30/0.55)")
     parser.add_argument("--aug-strength", type=float, default=0.70, help="Base speech augmentation probability")
     parser.add_argument("--sft-steps", type=int, default=8000)
-    parser.add_argument("--opd-steps", type=int, default=0, help="Phase 4B-2 Hybrid On-Policy Distillation steps (0=off, 50% T=0.7 rollouts + 50% GT, 0.5*RevKL+0.5*FwdKL)")
+    parser.add_argument("--opd-steps", type=int, default=0, help="Phase 4B-2 Hybrid On-Policy Distillation steps (0=off, 50%% T=0.7 rollouts + 50%% GT, 0.5*RevKL+0.5*FwdKL)")
     parser.add_argument("--opd-temp", type=float, default=0.7, help="On-policy student rollout sampling temperature")
     parser.add_argument("--opd-kl-temp", type=float, default=1.0, help="Hybrid KL temperature for Phase 4B-2 OPD")
     parser.add_argument("--opd-lr-scale", type=float, default=0.25, help="LR multiplier for Phase 4B-2 OPD")

@@ -79,7 +79,14 @@ from songyan_omni.eval_isolator import (
     count_cantonese_leak_chars,
     is_blacklisted_source,
 )
-from songyan_omni.model import SongyanOmniV10
+from songyan_omni.model import (
+    SongyanOmniV10,
+    attach_encoder_lora,
+    export_merged_encoder_state_dict,
+    extract_encoder_lora_state_dict,
+    load_encoder_lora_state_dict,
+    set_encoder_lora_trainable,
+)
 from songyan_omni.optim import PartitionedMuonAdamW
 from songyan_omni.tokenizer import (
     AUDIO_END_ID,
@@ -323,6 +330,7 @@ def compute_teacher_forced_token_logprobs(
     seqs: Sequence[list[int]],
     *,
     router_prior_bias: dict[str, float] | None = None,
+    min_length_denom: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute length-normalized sequence log-probs `[G]`, per-token log-probs `[G, L]`, and valid mask `[G, L]`."""
     device = audio_embeds.device
@@ -382,7 +390,7 @@ def compute_teacher_forced_token_logprobs(
     valid = tgt_pad != -100
     safe_tgt = torch.where(valid, tgt_pad, torch.zeros_like(tgt_pad))
     tok_lp = lp.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1) * valid.float()
-    seq_lp = tok_lp.sum(dim=-1) / valid.float().sum(dim=-1).clamp(min=1.0)
+    seq_lp = tok_lp.sum(dim=-1) / valid.float().sum(dim=-1).clamp(min=float(min_length_denom))
     return seq_lp, tok_lp, valid
 
 
@@ -525,12 +533,26 @@ def sample_rollouts_and_logprobs(
 
 
 class FrozenSpeechReference:
-    """Lightweight frozen reference snapshot of ONLY `speech_adapter` + `speech_ffn` + optional `speech_lora`."""
+    """Lightweight frozen reference snapshot of trainable speech modules for exact GRPO KL."""
 
     def __init__(self, model: SongyanOmniV10) -> None:
         assert model.speech_adapter is not None
         self.speech_adapter = copy.deepcopy(model.speech_adapter).eval()
-        self.speech_ffns = [copy.deepcopy(layer.speech_ffn).eval() for layer in model.layers]
+        self.speech_ffns = [
+            copy.deepcopy(layer.speech_ffn).eval()
+            if (layer.speech_ffn is not None and any(p.requires_grad for p in layer.speech_ffn.parameters()))
+            else layer.speech_ffn
+            for layer in model.layers
+        ]
+        self.speech_text_ffns = [
+            copy.deepcopy(layer.speech_text_ffn).eval()
+            if (
+                layer.speech_text_ffn is not None
+                and any(p.requires_grad for p in layer.speech_text_ffn.parameters())
+            )
+            else layer.speech_text_ffn
+            for layer in model.layers
+        ]
         self.speech_loras = [
             copy.deepcopy(layer.attn.speech_lora).eval() if layer.attn.speech_lora is not None else None
             for layer in model.layers
@@ -542,9 +564,13 @@ class FrozenSpeechReference:
         for p in self.speech_adapter.parameters():
             p.requires_grad = False
         for ffn in self.speech_ffns:
-            assert ffn is not None
-            for p in ffn.parameters():
-                p.requires_grad = False
+            if ffn is not None:
+                for p in ffn.parameters():
+                    p.requires_grad = False
+        for st_ffn in self.speech_text_ffns:
+            if st_ffn is not None:
+                for p in st_ffn.parameters():
+                    p.requires_grad = False
         for lora in self.speech_loras:
             if lora is not None:
                 for p in lora.parameters():
@@ -553,15 +579,26 @@ class FrozenSpeechReference:
             if flora is not None:
                 for p in flora.parameters():
                     p.requires_grad = False
-        ref_params = (
+        copied_params = (
             sum(p.numel() for p in self.speech_adapter.parameters())
-            + sum(p.numel() for ffn in self.speech_ffns for p in ffn.parameters())
+            + sum(
+                p.numel()
+                for ffn, layer in zip(self.speech_ffns, model.layers)
+                if ffn is not None and ffn is not layer.speech_ffn
+                for p in ffn.parameters()
+            )
+            + sum(
+                p.numel()
+                for st_ffn, layer in zip(self.speech_text_ffns, model.layers)
+                if st_ffn is not None and st_ffn is not layer.speech_text_ffn
+                for p in st_ffn.parameters()
+            )
             + sum(p.numel() for lora in self.speech_loras if lora is not None for p in lora.parameters())
             + sum(p.numel() for flora in self.speech_ffn_loras if flora is not None for p in flora.parameters())
         )
         print(
             f"[stage3B:grpo] Snapshotted frozen reference speech modules: "
-            f"{ref_params/1e6:.1f}M params (~{ref_params*2/1e9:.2f} GB BF16)",
+            f"{copied_params/1e6:.1f}M copied params (~{copied_params*2/1e9:.2f} GB BF16)",
             flush=True,
         )
 
@@ -574,28 +611,39 @@ class FrozenSpeechReference:
         seqs: Sequence[list[int]],
         *,
         router_prior_bias: dict[str, float] | None = None,
+        min_length_denom: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute exact reference `(seq_lp, tok_lp, valid)` by temporarily swapping speech module pointers."""
         ref_aud, _ = self.speech_adapter(taps_detached, model.embed_tokens.weight, compute_aux_ctc=False)
         live_adapter = model.speech_adapter
         live_ffns = [layer.speech_ffn for layer in model.layers]
+        live_text_ffns = [layer.speech_text_ffn for layer in model.layers]
         live_loras = [layer.attn.speech_lora for layer in model.layers]
         live_ffn_loras = [layer.speech_ffn_lora for layer in model.layers]
         try:
             model.speech_adapter = self.speech_adapter
-            for layer, r_ffn, r_lora, r_flora in zip(
-                model.layers, self.speech_ffns, self.speech_loras, self.speech_ffn_loras
+            for layer, r_ffn, r_st, r_lora, r_flora in zip(
+                model.layers, self.speech_ffns, self.speech_text_ffns, self.speech_loras, self.speech_ffn_loras
             ):
                 layer.speech_ffn = r_ffn
+                layer.speech_text_ffn = r_st
                 layer.attn.speech_lora = r_lora
                 layer.speech_ffn_lora = r_flora
             return compute_teacher_forced_token_logprobs(
-                model, ref_aud, prefix_ids, seqs, router_prior_bias=router_prior_bias
+                model,
+                ref_aud,
+                prefix_ids,
+                seqs,
+                router_prior_bias=router_prior_bias,
+                min_length_denom=min_length_denom,
             )
         finally:
             model.speech_adapter = live_adapter
-            for layer, l_ffn, l_lora, l_flora in zip(model.layers, live_ffns, live_loras, live_ffn_loras):
+            for layer, l_ffn, l_st, l_lora, l_flora in zip(
+                model.layers, live_ffns, live_text_ffns, live_loras, live_ffn_loras
+            ):
                 layer.speech_ffn = l_ffn
+                layer.speech_text_ffn = l_st
                 layer.attn.speech_lora = l_lora
                 layer.speech_ffn_lora = l_flora
 
@@ -633,28 +681,32 @@ def run_speech_grpo_step(
     device: torch.device,
     amp_dtype: torch.dtype,
     num_groups: int = 4,
-    max_new_tokens: int = 48,
-    batch_items: int = 4,
-    beta_kl: float = 0.04,
+    max_new_tokens: int = 96,
+    batch_items: int = 8,
+    beta_kl: float = 0.08,
+    sft_anchor_weight: float = 0.15,
+    min_length_denom: float = 12.0,
+    max_audio_sec_grpo: float = 15.0,
     temperature: float = 0.65,
     eps_low: float = 0.20,
     eps_high: float = 0.28,
     encoder_causal: bool = True,
     forced_first_item: dict[str, Any] | None = None,
 ) -> dict[str, float | int]:
-    """Execute one 2026 SOTA Speech RL step shared by Stage 3B (Flagship) and Stage 4B (Student).
+    """Execute one stabilized Speech RL step shared by Stage 3B (Flagship) and Stage 4B (Student).
 
     Combines:
       - DAPO Dynamic Sampling: skips zero-variance unanimous rollout groups BEFORE differentiable backward.
       - Multi-item gradient accumulation (`batch_items` informative utterances per optimizer step).
-      - Dr. GRPO unnormalized group advantage (`rewards - mean(rewards)`) preventing noise inflation.
-      - GSPO length-normalized sequence importance ratio + DAPO Clip-Higher (`eps_low=0.20, eps_high=0.28`).
+      - Dr. GRPO unnormalized group advantage + fixed-floor length normalization (`clamp(min=12.0)` on speech)
+        so 1-token `<eos>` rollouts never trigger 40x per-token gradient spikes.
+      - Teacher-forced SFT ground-truth anchor (`sft_anchor_weight * ce_gt`) on non-silence utterances.
       - Unbiased non-negative Schulman k3 per-token KL against `FrozenSpeechReference`.
       - Verifiable MER + anti-silence-hallucination + anti-Yue-leak + `<ctx>` hotword/distractor rewards.
     """
     use_amp = (device.type == "cuda" and amp_dtype == torch.bfloat16)
     target_items = max(1, int(batch_items))
-    max_attempts = max(target_items * 3, target_items + 2)
+    max_attempts = max(target_items * 4, target_items + 4)
 
     active_groups = 0
     skipped_zero_var = 0
@@ -662,9 +714,10 @@ def run_speech_grpo_step(
     loss_sum = 0.0
     pg_sum = 0.0
     kl_sum = 0.0
+    sft_anc_sum = 0.0
     r_mean_sum = 0.0
     r_std_sum = 0.0
-    fallback_entry: tuple[list[torch.Tensor], torch.Tensor, dict[str, float], list[list[int]], torch.Tensor, bool] | None = None
+    fallback_entry: tuple[list[torch.Tensor], torch.Tensor, dict[str, float], list[list[int]], torch.Tensor, bool, list[int]] | None = None
 
     def _accumulate_one(
         taps: list[torch.Tensor],
@@ -672,18 +725,43 @@ def run_speech_grpo_step(
         rpb: dict[str, float],
         seqs: list[list[int]],
         rewards: torch.Tensor,
+        gt_ids: list[int],
         *,
+        is_sil: bool,
         denom_scale: float,
         kl_only: bool = False,
-    ) -> tuple[float, float, float]:
+    ) -> tuple[float, float, float, float]:
+        len_floor = float(min_length_denom) if (not is_sil) else max(4.0, float(min_length_denom) * 0.5)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             audio_embeds, _ = model.speech_adapter(taps, model.embed_tokens.weight, compute_aux_ctc=False)
             seq_lp, tok_lp, valid_mask = compute_teacher_forced_token_logprobs(
-                model, audio_embeds, pref_t, seqs, router_prior_bias=rpb
+                model,
+                audio_embeds,
+                pref_t,
+                seqs,
+                router_prior_bias=rpb,
+                min_length_denom=len_floor,
             )
             _, ref_tok_lp, _ = ref_speech.compute_ref_token_logprobs(
-                model, taps, pref_t, seqs, router_prior_bias=rpb
+                model,
+                taps,
+                pref_t,
+                seqs,
+                router_prior_bias=rpb,
+                min_length_denom=len_floor,
             )
+            ce_gt = tok_lp.new_zeros(())
+            if (not is_sil) and sft_anchor_weight > 0.0 and gt_ids:
+                gt_seq = list(gt_ids) + [EOS_ID]
+                gt_seq_lp, _, _ = compute_teacher_forced_token_logprobs(
+                    model,
+                    audio_embeds,
+                    pref_t,
+                    [gt_seq],
+                    router_prior_bias=rpb,
+                    min_length_denom=1.0,
+                )
+                ce_gt = -gt_seq_lp.mean()
 
         # Unbiased non-negative Schulman k3 per-token KL estimator: exp(log r) - log r - 1
         log_ratio_ref = (ref_tok_lp.detach() - tok_lp).clamp(-10.0, 10.0)
@@ -701,16 +779,19 @@ def run_speech_grpo_step(
             clipped = torch.clamp(ratio, 1.0 - eps_low, 1.0 + eps_high)
             pg_loss = -torch.minimum(ratio * adv.detach(), clipped * adv.detach()).mean()
 
-        total_loss = pg_loss + beta_kl * kl_k3
+        total_loss = pg_loss + beta_kl * kl_k3 + sft_anchor_weight * ce_gt
         (total_loss / denom_scale).backward()
-        return float(total_loss.item()), float(pg_loss.item()), float(kl_k3.item())
+        return float(total_loss.item()), float(pg_loss.item()), float(kl_k3.item()), float(ce_gt.item())
 
     for attempt in range(max_attempts):
         if active_groups >= target_items:
             break
         item = forced_first_item if (attempt == 0 and forced_first_item is not None) else next(item_iter)
         is_sil = bool(item["is_silence"])
+        if (not is_sil) and max_audio_sec_grpo > 0.0 and (len(item["wav"]) > int(max_audio_sec_grpo * 16000)):
+            continue
         hotwords_ctx = str(item.get("ctx", ""))
+        gt_ids = list(item.get("ids") or [])
 
         mel_p, v_lens = mel_ext.batch_wavs_to_mels([item["wav"]], dtype=amp_dtype)
         pref_t = torch.tensor([build_speech_prefix_ids(tok, hotwords_ctx=hotwords_ctx)], dtype=torch.long, device=device)
@@ -752,25 +833,28 @@ def run_speech_grpo_step(
         if r_span < 1e-4:
             skipped_zero_var += 1
             if fallback_entry is None:
-                fallback_entry = (taps, pref_t, rpb, seqs, rewards, is_sil)
+                fallback_entry = (taps, pref_t, rpb, seqs, rewards, is_sil, gt_ids)
             continue
 
-        tot_l, pg_l, kl_l = _accumulate_one(
-            taps, pref_t, rpb, seqs, rewards, denom_scale=float(target_items), kl_only=False
+        tot_l, pg_l, kl_l, anc_l = _accumulate_one(
+            taps, pref_t, rpb, seqs, rewards, gt_ids, is_sil=is_sil, denom_scale=float(target_items), kl_only=False
         )
         active_groups += 1
         sil_groups += int(is_sil)
         loss_sum += tot_l
         pg_sum += pg_l
         kl_sum += kl_l
+        sft_anc_sum += anc_l
         r_mean_sum += float(rewards.mean().item())
         r_std_sum += float(rewards.std(unbiased=False).item())
 
     if active_groups == 0 and fallback_entry is not None:
-        taps, pref_t, rpb, seqs, rewards, is_sil = fallback_entry
-        tot_l, pg_l, kl_l = _accumulate_one(taps, pref_t, rpb, seqs, rewards, denom_scale=1.0, kl_only=True)
+        taps, pref_t, rpb, seqs, rewards, is_sil, gt_ids = fallback_entry
+        tot_l, pg_l, kl_l, anc_l = _accumulate_one(
+            taps, pref_t, rpb, seqs, rewards, gt_ids, is_sil=is_sil, denom_scale=1.0, kl_only=True
+        )
         sil_groups = int(is_sil)
-        loss_sum, pg_sum, kl_sum = tot_l, pg_l, kl_l
+        loss_sum, pg_sum, kl_sum, sft_anc_sum = tot_l, pg_l, kl_l, anc_l
         r_mean_sum = float(rewards.mean().item())
         r_std_sum = 0.0
         denom_report = 1
@@ -786,6 +870,7 @@ def run_speech_grpo_step(
         "grpo_loss": round(loss_sum / denom_report, 4),
         "pg_loss": round(pg_sum / denom_report, 4),
         "kl_pen": round(kl_sum / denom_report, 5),
+        "sft_anchor": round(sft_anc_sum / denom_report, 4),
         "mean_reward": round(r_mean_sum / denom_report, 4),
         "reward_std": round(r_std_sum / denom_report, 4),
         "active_groups": active_groups,
@@ -1348,7 +1433,7 @@ def start_speech_batch_prefetcher(
             wav_parts = [raw_wav]
             txt_parts = [text_out]
             cur_sec = len(raw_wav) / 16000.0
-            target_n_parts = int(np_rng.integers(2, 5))  # 2..4 utterances -> ~14..28s
+            target_n_parts = int(np_rng.integers(2, 7))  # 2..6 utterances -> reaches 20..28s cleanly
             for _ in range(target_n_parts - 1):
                 if cur_sec >= max_audio_sec - 2.5:
                     break
@@ -1503,45 +1588,89 @@ def _build_stage3_ckpt(
     enc_unfrozen: bool = False,
     encoder_window_mode: str = "causal",
     opt_adapter: PartitionedMuonAdamW | None = None,
-    opt_encoder: PartitionedMuonAdamW | None = None,
-    opt_grpo: PartitionedMuonAdamW | None = None,
+    opt_encoder: PartitionedMuonAdamW | torch.optim.Optimizer | None = None,
+    opt_grpo: PartitionedMuonAdamW | torch.optim.Optimizer | None = None,
 ) -> dict[str, Any]:
     from songyan_omni.model import QuESTLinear
 
     base_qat_active = any(
-        isinstance(mod, QuESTLinear) and (".speech_ffn." not in name) and bool(mod.qat_enabled)
+        isinstance(mod, QuESTLinear)
+        and (".speech_ffn." not in name)
+        and (".speech_text_ffn." not in name)
+        and bool(mod.qat_enabled)
         for name, mod in model.named_modules()
     )
     speech_qat_active = any(
-        isinstance(mod, QuESTLinear) and (".speech_ffn." in name) and bool(mod.qat_enabled)
+        isinstance(mod, QuESTLinear)
+        and ((".speech_ffn." in name) or (".speech_text_ffn." in name))
+        and bool(mod.qat_enabled)
         for name, mod in model.named_modules()
     )
+    enc_lora_sd = extract_encoder_lora_state_dict(encoder)
     d: dict[str, Any] = {
         "stage": f"stage3_{phase}",
         "phase": phase,
         "step": step,
         "enc_unfrozen": bool(enc_unfrozen),
         "encoder_window_mode": str(encoder_window_mode),
+        "encoder_lora_active": bool(enc_lora_sd),
         "qat_active": base_qat_active,
         "base_qat_active": base_qat_active,
         "speech_qat_active": speech_qat_active,
         "config": asdict(model.cfg),
         "encoder_source": encoder_source,
         "model_state_dict": model.state_dict(),
-        "encoder_state_dict": encoder.state_dict(),
+        "encoder_state_dict": export_merged_encoder_state_dict(encoder),
         "metrics": metrics,
         "overfit_tracker": tracker.state_dict(),
     }
+    if enc_lora_sd:
+        d["encoder_lora_state_dict"] = enc_lora_sd
     if opt_adapter is not None:
         d["opt_adapter_muon"] = opt_adapter.muon.state_dict() if opt_adapter.muon is not None else None
         d["opt_adapter_adamw"] = opt_adapter.adamw.state_dict() if opt_adapter.adamw is not None else None
     if opt_encoder is not None:
-        d["opt_encoder_muon"] = opt_encoder.muon.state_dict() if opt_encoder.muon is not None else None
-        d["opt_encoder_adamw"] = opt_encoder.adamw.state_dict() if opt_encoder.adamw is not None else None
+        if isinstance(opt_encoder, PartitionedMuonAdamW):
+            d["opt_encoder_muon"] = opt_encoder.muon.state_dict() if opt_encoder.muon is not None else None
+            d["opt_encoder_adamw"] = opt_encoder.adamw.state_dict() if opt_encoder.adamw is not None else None
+        else:
+            d["opt_encoder_muon"] = None
+            d["opt_encoder_adamw"] = opt_encoder.state_dict()
     if opt_grpo is not None:
-        d["opt_grpo_muon"] = opt_grpo.muon.state_dict() if opt_grpo.muon is not None else None
-        d["opt_grpo_adamw"] = opt_grpo.adamw.state_dict() if opt_grpo.adamw is not None else None
+        if isinstance(opt_grpo, PartitionedMuonAdamW):
+            d["opt_grpo_muon"] = opt_grpo.muon.state_dict() if opt_grpo.muon is not None else None
+            d["opt_grpo_adamw"] = opt_grpo.adamw.state_dict() if opt_grpo.adamw is not None else None
+        else:
+            d["opt_grpo_muon"] = None
+            d["opt_grpo_adamw"] = opt_grpo.state_dict()
     return d
+
+
+def _restore_encoder_from_blob(encoder: nn.Module, blob: dict[str, Any], use_encoder_lora: bool) -> None:
+    """Restore live encoder weights from a Stage 3 checkpoint (supports both LoRA-wrapped and plain encoders)."""
+    if use_encoder_lora:
+        lora_sd = blob.get("encoder_lora_state_dict")
+        assert isinstance(lora_sd, dict) and lora_sd, (
+            "Checkpoint missing encoder_lora_state_dict while --encoder-lora is active!"
+        )
+        loaded = load_encoder_lora_state_dict(encoder, lora_sd)
+        assert loaded == len(lora_sd), f"Partial Encoder LoRA restore: loaded {loaded}/{len(lora_sd)}"
+    else:
+        encoder.load_state_dict(blob["encoder_state_dict"], strict=True)
+
+
+@torch.no_grad()
+def _linear_cka(x: torch.Tensor, y: torch.Tensor) -> float:
+    """Compute exact linear CKA between two [N, D] feature matrices."""
+    xf = x.detach().float()
+    yf = y.detach().float()
+    xf = xf - xf.mean(dim=0, keepdim=True)
+    yf = yf - yf.mean(dim=0, keepdim=True)
+    xy = (xf.T @ yf).pow(2).sum()
+    xx = (xf.T @ xf).pow(2).sum()
+    yy = (yf.T @ yf).pow(2).sum()
+    denom = torch.sqrt((xx * yy).clamp(min=1e-12))
+    return float((xy / denom).clamp(0.0, 1.0).item())
 
 
 @torch.no_grad()
@@ -1552,19 +1681,18 @@ def apply_l2_sp_grad_once(
 ) -> float:
     """Compute exact L2-SP loss & accumulate gradients ONCE per optimizer step via fused `_foreach_*` ops.
 
-    Mathematically identical to calling `(l2_sp_weight * mean_i(mean((p_i - p0_i)^2)) / grad_accum).backward()`
-    across every micro-batch, avoiding redundant autograd graphs and per-micro-batch kernel storms.
+    Applies `2 * l2_sp_weight * (p - p0)` (corresponding to `l2_sp_weight * sum((p - p0)^2)`) so
+    parameter anchoring is properly scaled rather than vanishing by `1 / (n_tensors * numel)`.
     """
     if l2_sp_weight <= 0.0:
         return 0.0
     pairs = [
         (p, p0)
         for p, p0 in zip(encoder.parameters(), enc_ref.parameters())
-        if p.requires_grad
+        if p.requires_grad and p.shape == p0.shape
     ]
     if not pairs:
         return 0.0
-    n_tensors = float(len(pairs))
     p_list = [p.detach() for p, _ in pairs]
     p0_list = [p0.detach().to(dtype=p.dtype) for p, p0 in pairs]
     diffs = torch._foreach_sub(p_list, p0_list)
@@ -1572,19 +1700,17 @@ def apply_l2_sp_grad_once(
     numels_t = torch.tensor([float(p.numel()) for p, _ in pairs], device=p_list[0].device, dtype=torch.float32)
     l2_sp_val = float((torch.stack([nrm.float() for nrm in norms]).pow(2) / numels_t).mean().item())
 
+    scale = 2.0 * float(l2_sp_weight)
     grads_existing: list[torch.Tensor] = []
     diffs_existing: list[torch.Tensor] = []
-    scales_existing: list[float] = []
     for (p, _), diff in zip(pairs, diffs):
-        scale = (2.0 * float(l2_sp_weight)) / (n_tensors * float(p.numel()))
         if p.grad is None:
             p.grad = diff.mul(scale)
         else:
             grads_existing.append(p.grad)
             diffs_existing.append(diff)
-            scales_existing.append(scale)
     if grads_existing:
-        scaled_diffs = torch._foreach_mul(diffs_existing, scales_existing)
+        scaled_diffs = torch._foreach_mul(diffs_existing, scale)
         torch._foreach_add_(grads_existing, scaled_diffs)
     return l2_sp_val
 
@@ -1618,19 +1744,25 @@ def main() -> None:
     parser.add_argument("--data-dir", default="/content/stage3_data")
     parser.add_argument("--encoder-ckpt", default="auto", help="'auto' (v4.3 L Drive -> Qwen3-ASR-1.7B) or explicit path.")
     parser.add_argument("--freeze-encoder", action="store_true", help="Disable joint fine-tuning of CausalAuTEncoder.")
+    parser.add_argument("--encoder-lora", action="store_true", help="Freeze 100%% of pretrained encoder weights and attach tiered LoRA (L6-11 QKVO r=8, L12-23 QKVO+FC r=16) trained with pure AdamW")
+    parser.add_argument("--encoder-lora-lr", type=float, default=1e-4, help="Pure AdamW learning rate for --encoder-lora")
+    parser.add_argument("--encoder-lora-wd", type=float, default=0.01, help="Pure AdamW weight decay for --encoder-lora")
     parser.add_argument("--encoder-warmup-freeze-steps", type=int, default=300)
-    parser.add_argument("--encoder-lr-mult", type=float, default=0.08, help="Conservative LR mult for pretrained Qwen3-ASR audio tower (~4.8e-5 Muon / 2.4e-5 AdamW)")
-    parser.add_argument("--attn-lora-rank", type=int, default=0, help="Optional ASR-only Decoder Attention LoRA rank (0=off, 16/32=Arm B; strictly bypassed in IME mode)")
+    parser.add_argument("--encoder-lr-mult", type=float, default=0.08, help="Conservative LR mult for legacy full-FT of pretrained Qwen3-ASR audio tower")
+    parser.add_argument("--speech-text-ffn-dim", type=int, default=0, help="Teacher-only high-capacity ASR text-position SwiGLU FFN hidden dim (0=off for mobile; 1024 for Stage 3 v4 Teacher; strictly bypassed in IME & audio frames)")
+    parser.add_argument("--attn-lora-rank", type=int, default=0, help="Optional ASR-only Decoder Attention LoRA rank (0=off, 16/32/64; strictly bypassed in IME mode)")
     parser.add_argument("--attn-lora-alpha", type=float, default=0.0, help="Attn LoRA alpha (defaults to 2*rank when 0)")
     parser.add_argument("--ffn-lora-rank", type=int, default=0, help="Optional ASR-only text-position shared_ffn LoRA rank (0=off, 16=Diag-6B; strictly bypassed in IME & audio frames)")
     parser.add_argument("--ffn-lora-alpha", type=float, default=0.0, help="FFN LoRA alpha (defaults to 2*rank when 0)")
     parser.add_argument("--encoder-window-mode", choices=("causal", "dynamic"), default="causal", help="'causal' (left_window=96) or 'dynamic' (native Qwen3-ASR chunked-bidir W in {26,52,104}, eval W=104, Step-0 CKA=1.0)")
-    parser.add_argument("--spec-augment", action="store_true", help="Apply length-capped Mel SpecAugment on speech batches (skipped on silence negatives)")
+    parser.add_argument("--spec-augment", action="store_true", help="Apply length-capped Mel SpecAugment on speech batches (skipped on silence negatives & clean anchor)")
     parser.add_argument("--exclude-sources", type=str, default="", help="Comma-separated case-insensitive source substrings to exclude (e.g. 'common_voice_22_0:zh-hk')")
-    parser.add_argument("--csw-boost", type=float, default=1.0, help="Sampling multiplier for real CSW sources (e.g. 2.5 for Stage 3 v3)")
+    parser.add_argument("--exclude-anneal-sources", type=str, default="", help="Comma-separated case-insensitive source substrings excluded during real_only clean annealing & GRPO")
+    parser.add_argument("--csw-boost", type=float, default=1.0, help="Sampling multiplier for real CSW sources (e.g. 2.5 for Stage 3 v3/v4)")
+    parser.add_argument("--clean-anchor-weight", type=float, default=0.0, help="Clean-feature representation anchor MSE weight on L17/L23 (clean_mel NO SpecAugment, W=104) vs frozen enc_ref(clean, W=104)")
     parser.add_argument("--denoise-weight", type=float, default=0.0, help="Offline-to-streaming clean-feature denoising distillation weight on upper semantic layers (L11/17/23) vs frozen enc_ref(clean, W=104)")
-    parser.add_argument("--l2-sp-weight", type=float, default=0.0, help="Mild L2-SP weight anchoring unfrozen encoder weights to pretrained enc_ref (e.g. 1e-5)")
-    parser.add_argument("--aug-strength", type=float, default=0.70, help="Base speech augmentation probability (0.70 = 30% clean speech from step 1)")
+    parser.add_argument("--l2-sp-weight", type=float, default=0.0, help="Mild L2-SP weight anchoring unfrozen encoder weights to pretrained enc_ref (legacy full-FT mode)")
+    parser.add_argument("--aug-strength", type=float, default=0.70, help="Base speech augmentation probability (0.70 = 30%% clean speech from step 1)")
     parser.add_argument("--sft-steps", type=int, default=16000)
     parser.add_argument("--grpo-steps", type=int, default=500)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -1644,17 +1776,20 @@ def main() -> None:
     parser.add_argument("--hotword-pos-prob", type=float, default=0.18)
     parser.add_argument("--hotword-neg-prob", type=float, default=0.17)
     parser.add_argument("--clean-anneal-frac", type=float, default=0.15)
-    parser.add_argument("--max-audio-sec", type=float, default=28.0)
-    parser.add_argument("--long-concat-prob", type=float, default=0.20, help="Probability of concatenating 2..4 same-lang clips up to max_audio_sec (fixes 20-30s long-audio alignment)")
-    parser.add_argument("--grpo-lr-scale", type=float, default=0.15)
+    parser.add_argument("--max-audio-sec", type=float, default=26.0)
+    parser.add_argument("--long-concat-prob", type=float, default=0.20, help="Probability of concatenating 2..6 same-lang clips up to max_audio_sec (fixes 20-30s long-audio alignment)")
+    parser.add_argument("--grpo-lr", type=float, default=1.5e-5, help="Pure AdamW learning rate for Phase 3B GRPO (NO Muon)")
+    parser.add_argument("--grpo-lr-scale", type=float, default=0.15, help="Legacy unused fallback retained for CLI compatibility")
     parser.add_argument("--grpo-num-groups", type=int, default=6)
     parser.add_argument("--grpo-temp", type=float, default=0.65)
     parser.add_argument("--grpo-kill-step", type=int, default=200, help="Abort GRPO and roll back to SFT best if guard score has not improved by this step (0=disable)")
-    parser.add_argument("--grpo-batch-items", type=int, default=4, help="Informative utterances accumulated per GRPO optimizer step")
-    parser.add_argument("--grpo-max-new-tokens", type=int, default=48)
-    parser.add_argument("--beta-kl", type=float, default=0.04)
+    parser.add_argument("--grpo-batch-items", type=int, default=8, help="Informative utterances accumulated per GRPO optimizer step")
+    parser.add_argument("--grpo-max-new-tokens", type=int, default=96)
+    parser.add_argument("--grpo-max-audio-sec", type=float, default=15.0, help="Skip utterances longer than this in GRPO rollouts to avoid truncation bias")
+    parser.add_argument("--grpo-sft-anchor-weight", type=float, default=0.15, help="Teacher-forced GT CE anchor weight on non-silence utterances during GRPO")
+    parser.add_argument("--beta-kl", "--grpo-beta-kl", dest="beta_kl", type=float, default=0.08)
     parser.add_argument("--sft-eval-every", type=int, default=500)
-    parser.add_argument("--grpo-eval-every", type=int, default=100)
+    parser.add_argument("--grpo-eval-every", type=int, default=50)
     parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--early-stop-patience", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
@@ -1690,8 +1825,10 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and not args.smoke) else torch.float32
 
     if args.smoke:
-        args.sft_steps = 4
-        args.grpo_steps = 3
+        if args.sft_steps > 20:
+            args.sft_steps = 4
+        if args.grpo_steps > 10:
+            args.grpo_steps = 3
         args.batch_size = 2
         args.grad_accum = 1
         args.warmup_steps = 2
@@ -1787,13 +1924,14 @@ def main() -> None:
         )
     model.train()
 
-    # Attach speech_adapter + pack_speech (+ optional ASR-only Attention/FFN LoRA) and 100% FREEZE all text weights!
-    # Keep trainable master weights strictly FP32 (with BF16 autocast) so AdamW/Norm/fusion never underflow!
+    # Attach speech_adapter + pack_speech (+ optional Teacher-only speech_text_ffn & ASR-only Attention/FFN LoRA)
+    # and 100% FREEZE all text weights! Keep trainable master weights strictly FP32 (with BF16 autocast).
     model.enable_speech_adapter(
         attn_lora_rank=args.attn_lora_rank,
         attn_lora_alpha=args.attn_lora_alpha,
         ffn_lora_rank=args.ffn_lora_rank,
         ffn_lora_alpha=args.ffn_lora_alpha,
+        speech_text_ffn_dim=args.speech_text_ffn_dim,
     )
     model.to(device=device, dtype=torch.float32)
     ensure_fp32_critical_params(model)
@@ -1805,6 +1943,7 @@ def main() -> None:
             assert (
                 ("speech_adapter" in name)
                 or ("speech_ffn" in name)
+                or ("speech_text_ffn" in name)
                 or ("speech_lora" in name)
                 or ("speech_ffn_lora" in name)
             ), (
@@ -1813,38 +1952,99 @@ def main() -> None:
 
     _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "before_stage3A")
 
-    # Set up encoder joint fine-tuning (starts frozen during short adapter warmup, then unfreezes at encoder_lr_mult)
+    # Set up encoder adaptation: either tiered Encoder LoRA (pure AdamW, 100% frozen base) or legacy full-FT
     joint_enc = not args.freeze_encoder
+    use_encoder_lora = bool(joint_enc and args.encoder_lora)
     enc_ref: nn.Module | None = None
-    if joint_enc and (args.denoise_weight > 0.0 or args.l2_sp_weight > 0.0):
-        # Snapshot clean pretrained audio tower in amp_dtype (~0.6 GB BF16) for offline-to-streaming denoising distillation & L2-SP.
+    if joint_enc and (
+        args.denoise_weight > 0.0
+        or args.clean_anchor_weight > 0.0
+        or args.l2_sp_weight > 0.0
+        or (args.smoke and use_encoder_lora)
+    ):
+        # Snapshot clean pretrained audio tower BEFORE attaching Encoder LoRA (~0.6 GB BF16)
         enc_ref = copy.deepcopy(encoder).to(device=device, dtype=amp_dtype).eval()
         for p in enc_ref.parameters():
             p.requires_grad = False
         print(
-            f"[stage3] Snapshotted frozen pretrained enc_ref for denoising distillation "
-            f"(denoise_w={args.denoise_weight}, l2_sp_w={args.l2_sp_weight})",
+            f"[stage3] Snapshotted frozen pretrained enc_ref "
+            f"(clean_anchor_w={args.clean_anchor_weight}, denoise_w={args.denoise_weight}, l2_sp_w={args.l2_sp_weight})",
             flush=True,
         )
-    set_encoder_trainable(encoder, trainable=joint_enc)
+
+    if use_encoder_lora:
+        attached_enc = attach_encoder_lora(encoder, mid_rank=8, mid_alpha=8.0, top_rank=16, top_alpha=16.0)
+        set_encoder_lora_trainable(encoder, trainable=True)
+        enc_lora_params = [p for p in encoder.parameters() if p.requires_grad]
+        enc_lora_numel = sum(p.numel() for p in enc_lora_params)
+        for name, p in encoder.named_parameters():
+            if p.requires_grad:
+                assert (".lora_a." in name) or (".lora_b." in name), f"Non-LoRA encoder param unfrozen: {name}"
+        print(
+            f"[stage3] Attached tiered Encoder LoRA to {len(attached_enc)} projections "
+            f"({enc_lora_numel / 1e6:.2f}M trainable params; 100% base encoder frozen; pure AdamW lr={args.encoder_lora_lr})",
+            flush=True,
+        )
+    else:
+        set_encoder_trainable(encoder, trainable=joint_enc)
+
     opt_adapter = PartitionedMuonAdamW(model, muon_lr=args.muon_lr, adamw_lr=args.adamw_lr, weight_decay=args.weight_decay)
     assert not any(
         "speech_lora" in n or "speech_ffn_lora" in n or "asr_ctrl_embeds" in n for n in opt_adapter.muon_names
     ), (
         "LoRA / ASR control embeddings must route strictly to AdamW, never Muon!"
     )
-    opt_encoder = (
-        PartitionedMuonAdamW(
+    if args.speech_text_ffn_dim > 0:
+        assert any(".speech_text_ffn." in n for n in opt_adapter.muon_names), (
+            "Teacher speech_text_ffn 2D weights must route to Muon during Phase 3A SFT!"
+        )
+        st_numel = sum(p.numel() for n, p in model.named_parameters() if ".speech_text_ffn." in n)
+        print(
+            f"[stage3] Attached Teacher-only speech_text_ffn (dim={args.speech_text_ffn_dim}, {st_numel / 1e6:.2f}M params, zero-init w_down)",
+            flush=True,
+        )
+
+    opt_encoder: PartitionedMuonAdamW | torch.optim.Optimizer | None
+    if use_encoder_lora:
+        opt_encoder = torch.optim.AdamW(
+            [p for p in encoder.parameters() if p.requires_grad],
+            lr=args.encoder_lora_lr,
+            betas=(0.9, 0.99),
+            weight_decay=args.encoder_lora_wd,
+        )
+    elif joint_enc:
+        opt_encoder = PartitionedMuonAdamW(
             encoder,
             muon_lr=args.muon_lr * args.encoder_lr_mult,
             adamw_lr=args.adamw_lr * args.encoder_lr_mult,
             weight_decay=args.weight_decay,
         )
-        if joint_enc
-        else None
-    )
+    else:
+        opt_encoder = None
+
     if joint_enc and args.encoder_warmup_freeze_steps > 0:
-        set_encoder_trainable(encoder, trainable=False)
+        if use_encoder_lora:
+            set_encoder_lora_trainable(encoder, trainable=False)
+        else:
+            set_encoder_trainable(encoder, trainable=False)
+
+    # Smoke Step-0 identity check: zero-init Encoder LoRA + dynamic window must preserve CKA == 1.0000 vs enc_ref!
+    if args.smoke and use_encoder_lora and enc_ref is not None:
+        encoder.eval()
+        probe_mel = torch.randn(2, 128, 120, device=device, dtype=amp_dtype)
+        probe_vl = torch.tensor([15, 15], dtype=torch.long, device=device)
+        with torch.no_grad():
+            t_cur = extract_encoder_taps(
+                encoder, probe_mel, probe_vl, model.cfg.audio_fusion_layers,
+                causal=(args.encoder_window_mode == "causal"), window_tokens=104,
+            )
+            t_ref = extract_encoder_taps(
+                enc_ref, probe_mel, probe_vl, model.cfg.audio_fusion_layers,
+                causal=(args.encoder_window_mode == "causal"), window_tokens=104,
+            )
+            step0_cka = _linear_cka(t_cur[-1].reshape(-1, t_cur[-1].size(-1)), t_ref[-1].reshape(-1, t_ref[-1].size(-1)))
+        assert step0_cka >= 0.9999, f"Step-0 Encoder LoRA CKA must be 1.0000, got {step0_cka:.6f}"
+        print(f"[stage3-smoke] Step-0 Encoder LoRA clean CKA={step0_cka:.6f} (exact identity verified!)", flush=True)
 
     # Optional resume for Stage 3A / 3B
     sft_start_step = 0
@@ -1878,7 +2078,7 @@ def main() -> None:
         if grpo_res is not None:
             blob = torch.load(grpo_res, map_location="cpu", weights_only=False)
             model.load_state_dict(blob["model_state_dict"], strict=True)
-            encoder.load_state_dict(blob["encoder_state_dict"], strict=True)
+            _restore_encoder_from_blob(encoder, blob, use_encoder_lora)
             sft_start_step = args.sft_steps
             grpo_start_step = int(blob.get("step", 0))
             grpo_tracker.load_state_dict(blob.get("overfit_tracker", {}))
@@ -1887,21 +2087,27 @@ def main() -> None:
         elif sft_res is not None:
             blob = torch.load(sft_res, map_location="cpu", weights_only=False)
             model.load_state_dict(blob["model_state_dict"], strict=True)
-            encoder.load_state_dict(blob["encoder_state_dict"], strict=True)
+            _restore_encoder_from_blob(encoder, blob, use_encoder_lora)
             sft_start_step = int(blob.get("step", 0))
             sft_tracker.load_state_dict(blob.get("overfit_tracker", {}))
             enc_unfrozen = bool(blob.get("enc_unfrozen", joint_enc and sft_start_step > args.encoder_warmup_freeze_steps))
             if enc_unfrozen and joint_enc:
-                set_encoder_trainable(encoder, trainable=True)
+                if use_encoder_lora:
+                    set_encoder_lora_trainable(encoder, trainable=True)
+                else:
+                    set_encoder_trainable(encoder, trainable=True)
             if opt_adapter.muon is not None and blob.get("opt_adapter_muon") is not None:
                 opt_adapter.muon.load_state_dict(blob["opt_adapter_muon"])
             if opt_adapter.adamw is not None and blob.get("opt_adapter_adamw") is not None:
                 opt_adapter.adamw.load_state_dict(blob["opt_adapter_adamw"])
             if opt_encoder is not None:
-                if opt_encoder.muon is not None and blob.get("opt_encoder_muon") is not None:
-                    opt_encoder.muon.load_state_dict(blob["opt_encoder_muon"])
-                if opt_encoder.adamw is not None and blob.get("opt_encoder_adamw") is not None:
-                    opt_encoder.adamw.load_state_dict(blob["opt_encoder_adamw"])
+                if isinstance(opt_encoder, PartitionedMuonAdamW):
+                    if opt_encoder.muon is not None and blob.get("opt_encoder_muon") is not None:
+                        opt_encoder.muon.load_state_dict(blob["opt_encoder_muon"])
+                    if opt_encoder.adamw is not None and blob.get("opt_encoder_adamw") is not None:
+                        opt_encoder.adamw.load_state_dict(blob["opt_encoder_adamw"])
+                elif blob.get("opt_encoder_adamw") is not None:
+                    opt_encoder.load_state_dict(blob["opt_encoder_adamw"])
             print(f"[stage3] Resumed Phase 3A SFT from {sft_res} at step={sft_start_step} (enc_unfrozen={enc_unfrozen})", flush=True)
         ensure_fp32_critical_params(model)
         model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
@@ -1914,6 +2120,7 @@ def main() -> None:
     aug_strength_ref = [float(args.aug_strength)]
     real_only_ref = [False]
 
+    need_clean_wav = (args.denoise_weight > 0.0) or (args.clean_anchor_weight > 0.0)
     corpus: ShardedSpeechCorpus | None = None
     if args.smoke:
         smoke_np_rng = np.random.default_rng(20261214)
@@ -1935,13 +2142,13 @@ def main() -> None:
                     if idx % 4 == 0:
                         w = augmenter.generate_silence_negative(smoke_np_rng)[: int(0.9 * sr)]
                         rec_s: dict[str, Any] = {"wav": w, "text": "", "ids": [], "lang": "cmn", "is_silence": True, "ctx": "Redis"}
-                        if args.denoise_weight > 0.0:
+                        if need_clean_wav:
                             rec_s["clean_wav"] = np.zeros_like(w)
                         batch.append(rec_s)
                     else:
                         txt, lang, ctx = samples[idx % len(samples)]
                         raw_w = (0.14 * np.sin(2 * math.pi * (240 + 40 * (idx % 3)) * t1)).astype(np.float32)
-                        if args.denoise_weight > 0.0:
+                        if need_clean_wav:
                             cw, w = augmenter.augment_speech_paired(raw_w, smoke_np_rng, aug_strength=aug_strength_ref[0], max_sec=2.0)
                             batch.append({"wav": w, "clean_wav": cw, "text": txt, "ids": tok.encode(txt), "lang": lang, "is_silence": False, "ctx": ctx})
                         else:
@@ -1952,10 +2159,14 @@ def main() -> None:
         batch_stream = _smoke_batch_stream()
     else:
         excl = [s.strip() for s in str(args.exclude_sources or "").split(",") if s.strip()]
-        corpus = ShardedSpeechCorpus(data_dir, isolator, exclude_sources=excl, csw_boost=args.csw_boost)
-        if excl:
+        excl_anneal = [s.strip() for s in str(args.exclude_anneal_sources or "").split(",") if s.strip()]
+        corpus = ShardedSpeechCorpus(
+            data_dir, isolator, exclude_sources=excl, exclude_anneal_sources=excl_anneal, csw_boost=args.csw_boost
+        )
+        if excl or excl_anneal:
             print(
-                f"[stage3] Excluded sources={excl} (dropped_excluded={corpus.stats.get('dropped_excluded', 0)})",
+                f"[stage3] Excluded sources={excl} (dropped_excluded={corpus.stats.get('dropped_excluded', 0)}) | "
+                f"exclude_anneal_sources={excl_anneal}",
                 flush=True,
             )
         assert corpus.stats["train_total"] > 0, f"No training audio found under {data_dir}!"
@@ -1973,7 +2184,7 @@ def main() -> None:
             aug_strength_ref=aug_strength_ref,
             real_only_ref=real_only_ref,
             step_offset=sft_start_step,
-            return_clean_wav=(args.denoise_weight > 0.0),
+            return_clean_wav=need_clean_wav,
         )
 
     # =========================================================================
@@ -1985,15 +2196,23 @@ def main() -> None:
     last_sft_metrics: dict[str, Any] = {}
 
     for step in range(sft_start_step + 1, args.sft_steps + 1):
-        # Unfreeze CausalAuTEncoder after short adapter warmup
+        # Unfreeze CausalAuTEncoder (LoRA-only or legacy full-FT) after short adapter warmup
         if joint_enc and (not enc_unfrozen) and step > args.encoder_warmup_freeze_steps:
-            set_encoder_trainable(encoder, trainable=True)
+            if use_encoder_lora:
+                set_encoder_lora_trainable(encoder, trainable=True)
+                print(
+                    f"[stage3A:sft] Step {step}: UNFROZE Encoder LoRA (pure AdamW lr={args.encoder_lora_lr}, "
+                    f"mini_warmup={enc_unfreeze_warmup} steps; base weights 100% frozen)!",
+                    flush=True,
+                )
+            else:
+                set_encoder_trainable(encoder, trainable=True)
+                print(
+                    f"[stage3A:sft] Step {step}: UNFROZE CausalAuTEncoder for joint fine-tuning "
+                    f"(lr_mult={args.encoder_lr_mult}x, mini_warmup={enc_unfreeze_warmup} steps)!",
+                    flush=True,
+                )
             enc_unfrozen = True
-            print(
-                f"[stage3A:sft] Step {step}: UNFROZE CausalAuTEncoder for joint fine-tuning "
-                f"(lr_mult={args.encoder_lr_mult}x, mini_warmup={enc_unfreeze_warmup} steps)!",
-                flush=True,
-            )
 
         # Final 15% clean-speech annealing (aug_strength -> 0.15; 100% REAL human speech only; silence_prob stays >= 10%!)
         base_aug = float(args.aug_strength)
@@ -2009,9 +2228,14 @@ def main() -> None:
         opt_adapter.set_lr_scale(lr_scale, args.muon_lr, args.adamw_lr)
         if opt_encoder is not None and enc_unfrozen:
             enc_ramp = min(1.0, max(1e-3, (step - args.encoder_warmup_freeze_steps) / float(enc_unfreeze_warmup)))
-            opt_encoder.set_lr_scale(
-                lr_scale * enc_ramp, args.muon_lr * args.encoder_lr_mult, args.adamw_lr * args.encoder_lr_mult
-            )
+            if isinstance(opt_encoder, PartitionedMuonAdamW):
+                opt_encoder.set_lr_scale(
+                    lr_scale * enc_ramp, args.muon_lr * args.encoder_lr_mult, args.adamw_lr * args.encoder_lr_mult
+                )
+            else:
+                enc_cur_lr = args.encoder_lora_lr * lr_scale * enc_ramp
+                for pg in opt_encoder.param_groups:
+                    pg["lr"] = enc_cur_lr
 
         opt_adapter.zero_grad()
         if opt_encoder is not None:
@@ -2020,6 +2244,7 @@ def main() -> None:
         ce_acc_t = torch.zeros((), device=device, dtype=torch.float32)
         ctc_acc_t = torch.zeros((), device=device, dtype=torch.float32)
         denoise_acc_t = torch.zeros((), device=device, dtype=torch.float32)
+        clean_anc_acc_t = torch.zeros((), device=device, dtype=torch.float32)
         sil_cnt = 0.0
         for _ in range(args.grad_accum):
             batch = next(batch_stream)
@@ -2054,9 +2279,12 @@ def main() -> None:
                             encoder, mel_p, v_lens, model.cfg.audio_fusion_layers, causal=enc_causal, window_tokens=w_tok
                         )
 
-                # Offline-to-streaming clean-feature denoising distillation (upper semantic layers L11/17/23, ~is_silence ONLY!)
+                # Dual Anchor Loss (~is_silence ONLY!):
+                # 1. Clean Anchor (L17/L23): encoder(clean_mel NO SpecAug, W=104) vs enc_ref(clean_mel, W=104)
+                # 2. Denoise Anchor (L11/L17/L23): encoder(noisy_mel + SpecAug, dynamic W) vs enc_ref(clean_mel, W=104)
                 denoise_loss = torch.zeros((), device=device, dtype=torch.float32)
-                if enc_unfrozen and enc_ref is not None and args.denoise_weight > 0.0:
+                clean_anchor_loss = torch.zeros((), device=device, dtype=torch.float32)
+                if enc_unfrozen and enc_ref is not None and (args.denoise_weight > 0.0 or args.clean_anchor_weight > 0.0):
                     speech_idx = [i for i, sf in enumerate(sil_flags) if (not sf) and ("clean_wav" in batch[i])]
                     if speech_idx:
                         clean_wavs = [batch[i]["clean_wav"] for i in speech_idx]
@@ -2066,27 +2294,53 @@ def main() -> None:
                                 enc_ref, clean_mel, clean_vlens, model.cfg.audio_fusion_layers, causal=False, window_tokens=104
                             )
                         n_taps = len(taps)
-                        tap_weights = (0.0, 0.15, 0.30, 0.55) if n_taps == 4 else tuple(1.0 / n_taps for _ in range(n_taps))
-                        win_scale = 1.0 if w_tok >= 104 else (0.75 if w_tok >= 52 else 0.50)
-                        s_idx_t = torch.tensor(speech_idx, dtype=torch.long, device=device)
-                        d_acc = torch.zeros((), device=device, dtype=torch.float32)
-                        for ti, tw in enumerate(tap_weights):
-                            if tw <= 0.0:
-                                continue
-                            hs = taps[ti].index_select(0, s_idx_t)  # [B_s, T_s, D]
-                            ht = ref_taps[ti].detach()  # [B_s, T_t, D]
-                            t_min = min(hs.size(1), ht.size(1))
-                            hs_f = hs[:, :t_min, :].float()
-                            ht_f = ht[:, :t_min, :].float()
-                            vl = torch.minimum(v_lens.index_select(0, s_idx_t), clean_vlens).clamp(max=t_min)
-                            fmask = (torch.arange(t_min, device=device)[None, :] < vl[:, None]).float()
-                            denom = fmask.sum().clamp(min=1.0)
-                            cos_dist = 1.0 - F.cosine_similarity(hs_f, ht_f, dim=-1)
-                            hs_n = hs_f * torch.rsqrt(hs_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-                            ht_n = ht_f * torch.rsqrt(ht_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-                            l1_dist = F.smooth_l1_loss(hs_n, ht_n, reduction="none").mean(dim=-1)
-                            d_acc = d_acc + tw * (((cos_dist + 0.25 * l1_dist) * fmask).sum() / denom)
-                        denoise_loss = win_scale * d_acc
+                        if args.clean_anchor_weight > 0.0:
+                            # Subsample up to 2 clean speech items per micro-batch (~5% FLOP overhead)
+                            c_cnt = min(2, len(speech_idx))
+                            clean_taps = extract_encoder_taps(
+                                encoder,
+                                clean_mel[:c_cnt],
+                                clean_vlens[:c_cnt],
+                                model.cfg.audio_fusion_layers,
+                                causal=enc_causal,
+                                window_tokens=104,
+                            )
+                            # Anchor upper semantic layers L17 & L23 (last 2 fusion taps)
+                            ca_indices = [n_taps - 2, n_taps - 1] if n_taps >= 2 else [0]
+                            ca_weights = (0.40, 0.60) if len(ca_indices) == 2 else (1.0,)
+                            ca_acc = torch.zeros((), device=device, dtype=torch.float32)
+                            vl_c = clean_vlens[:c_cnt]
+                            for ti, cw in zip(ca_indices, ca_weights):
+                                hc = clean_taps[ti].float()
+                                hr = ref_taps[ti][:c_cnt].detach().float()
+                                t_min = min(hc.size(1), hr.size(1))
+                                hc = hc[:, :t_min, :]
+                                hr = hr[:, :t_min, :]
+                                fmask_c = (torch.arange(t_min, device=device)[None, :] < vl_c.clamp(max=t_min)[:, None]).float()
+                                denom_c = fmask_c.sum().clamp(min=1.0)
+                                rel_mse = (hc - hr).pow(2).mean(dim=-1) / hr.pow(2).mean(dim=-1).clamp(min=1e-4)
+                                ca_acc = ca_acc + cw * ((rel_mse * fmask_c).sum() / denom_c)
+                            clean_anchor_loss = ca_acc
+
+                        if args.denoise_weight > 0.0:
+                            tap_weights = (0.0, 0.20, 0.35, 0.45) if n_taps == 4 else tuple(1.0 / n_taps for _ in range(n_taps))
+                            win_scale = 1.0 if w_tok >= 104 else (0.75 if w_tok >= 52 else 0.50)
+                            s_idx_t = torch.tensor(speech_idx, dtype=torch.long, device=device)
+                            d_acc = torch.zeros((), device=device, dtype=torch.float32)
+                            for ti, tw in enumerate(tap_weights):
+                                if tw <= 0.0:
+                                    continue
+                                hs = taps[ti].index_select(0, s_idx_t)  # [B_s, T_s, D]
+                                ht = ref_taps[ti].detach()  # [B_s, T_t, D]
+                                t_min = min(hs.size(1), ht.size(1))
+                                hs_f = hs[:, :t_min, :].float()
+                                ht_f = ht[:, :t_min, :].float()
+                                vl = torch.minimum(v_lens.index_select(0, s_idx_t), clean_vlens).clamp(max=t_min)
+                                fmask = (torch.arange(t_min, device=device)[None, :] < vl[:, None]).float()
+                                denom = fmask.sum().clamp(min=1.0)
+                                rel_mse = (hs_f - ht_f).pow(2).mean(dim=-1) / ht_f.pow(2).mean(dim=-1).clamp(min=1e-4)
+                                d_acc = d_acc + tw * ((rel_mse * fmask).sum() / denom)
+                            denoise_loss = win_scale * d_acc
 
                 audio_embeds, ctc_logits = model.speech_adapter(taps, model.embed_tokens.weight, compute_aux_ctc=True)
                 full_emb, amask, eids, rmask, ce_tgt = assemble_multimodal_sft_batch(
@@ -2136,15 +2390,19 @@ def main() -> None:
                         ctc_loss = sum(ctc_parts) / float(len(ctc_parts))
 
                 loss_micro = (
-                    ce + args.ctc_weight * ctc_loss + args.denoise_weight * denoise_loss
+                    ce
+                    + args.ctc_weight * ctc_loss
+                    + args.denoise_weight * denoise_loss
+                    + args.clean_anchor_weight * clean_anchor_loss
                 ) / float(args.grad_accum)
             loss_micro.backward()
             ce_acc_t.add_(ce.detach().float())
             ctc_acc_t.add_(ctc_loss.detach().float())
             denoise_acc_t.add_(denoise_loss.detach().float())
+            clean_anc_acc_t.add_(clean_anchor_loss.detach().float())
 
-        # Compute L2-SP ONCE per optimizer step (outside grad_accum, exact same gradient!)
-        if enc_unfrozen and enc_ref is not None and args.l2_sp_weight > 0.0:
+        # Compute L2-SP ONCE per optimizer step (legacy full-FT mode only; skipped under Encoder LoRA)
+        if enc_unfrozen and (not use_encoder_lora) and enc_ref is not None and args.l2_sp_weight > 0.0:
             apply_l2_sp_grad_once(encoder, enc_ref, args.l2_sp_weight)
 
         trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -2159,12 +2417,14 @@ def main() -> None:
         ce_acc = float(ce_acc_t.item()) * inv_ga
         ctc_acc = float(ctc_acc_t.item()) * inv_ga
         denoise_acc = float(denoise_acc_t.item()) * inv_ga
+        clean_anc_acc = float(clean_anc_acc_t.item()) * inv_ga
 
         train_ema = sft_tracker.update_train_loss(ce_acc)
         last_sft_metrics = {
             "ce": round(ce_acc, 4),
             "ctc": round(ctc_acc, 4),
             "denoise": round(denoise_acc, 4),
+            "clean_anchor": round(clean_anc_acc, 4),
             "train_ce_ema": round(train_ema, 4),
             "enc_unfrozen": float(enc_unfrozen),
             "aug_strength": round(aug_strength_ref[0], 3),
@@ -2173,8 +2433,8 @@ def main() -> None:
         if args.smoke or step % 50 == 0 or step == args.sft_steps:
             print(
                 f"[stage3A:sft] step={step}/{args.sft_steps} ce={ce_acc:.4f} (ema={train_ema:.4f}) "
-                f"ctc={ctc_acc:.4f} denoise={denoise_acc:.4f} enc_ft={int(enc_unfrozen)} aug={aug_strength_ref[0]:.2f} "
-                f"({time.time()-t0:.1f}s)",
+                f"ctc={ctc_acc:.4f} denoise={denoise_acc:.4f} clean_anc={clean_anc_acc:.4f} "
+                f"enc_ft={int(enc_unfrozen)} aug={aug_strength_ref[0]:.2f} ({time.time()-t0:.1f}s)",
                 flush=True,
             )
 
@@ -2232,7 +2492,7 @@ def main() -> None:
     if best_sft_path is not None and grpo_start_step == 0:
         best_sft = torch.load(best_sft_path, map_location="cpu", weights_only=False)
         model.load_state_dict(best_sft["model_state_dict"], strict=True)
-        encoder.load_state_dict(best_sft["encoder_state_dict"], strict=True)
+        _restore_encoder_from_blob(encoder, best_sft, use_encoder_lora)
         ensure_fp32_critical_params(model)
         model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
         print(
@@ -2244,12 +2504,24 @@ def main() -> None:
     print(f"[stage3A] Verified 0.000000% typing drift after Phase 3A SFT (drift={drift_after_3a:.6f})", flush=True)
 
     # =========================================================================
-    # PHASE 3B: Verifiable-MER Dr. GRPO + GSPO + DAPO + Frozen-Ref Schulman k3 KL
+    # PHASE 3B: Stabilized Verifiable-MER Dr. GRPO + SFT Anchor + Pure AdamW (NO Muon)
     # =========================================================================
     last_grpo_metrics: dict[str, Any] = dict(last_sft_metrics)
     if args.grpo_steps > 0:
-        set_encoder_trainable(encoder, trainable=False)
+        if use_encoder_lora:
+            set_encoder_lora_trainable(encoder, trainable=False)
+        else:
+            set_encoder_trainable(encoder, trainable=False)
         encoder.eval()
+
+        # Freeze BOTH speech_ffn AND speech_text_ffn during GRPO so RL only refines speech_adapter + LoRAs!
+        model.freeze_base_and_packs(trainable_packs=(), train_speech=True, freeze_speech_ffns=True)
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                assert (".speech_ffn." not in name) and (".speech_text_ffn." not in name), (
+                    f"speech_ffn / speech_text_ffn must stay frozen in Phase 3B GRPO: {name}"
+                )
+
         if grpo_start_step > 0 and best_sft_path is not None:
             # When resuming Phase 3B, anchor KL to the ORIGINAL Phase 3A SFT best checkpoint (not drifted GRPO weights!)
             cur_grpo_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -2258,22 +2530,26 @@ def main() -> None:
             ref_speech = FrozenSpeechReference(model)
             model.load_state_dict(cur_grpo_sd, strict=True)
             ensure_fp32_critical_params(model)
-            model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
+            model.freeze_base_and_packs(trainable_packs=(), train_speech=True, freeze_speech_ffns=True)
             del cur_grpo_sd, best_sft_ref
             print(f"[stage3B:grpo] Anchored FrozenSpeechReference to original {best_sft_path.name} on resume!", flush=True)
         else:
             ref_speech = FrozenSpeechReference(model)
-        opt_grpo = PartitionedMuonAdamW(
-            model,
-            muon_lr=args.muon_lr * args.grpo_lr_scale,
-            adamw_lr=args.adamw_lr * args.grpo_lr_scale,
+
+        grpo_trainable = [p for p in model.parameters() if p.requires_grad]
+        opt_grpo = torch.optim.AdamW(
+            grpo_trainable,
+            lr=args.grpo_lr,
+            betas=(0.9, 0.99),
             weight_decay=args.weight_decay,
         )
-        if resumed_grpo_blob is not None:
-            if opt_grpo.muon is not None and resumed_grpo_blob.get("opt_grpo_muon") is not None:
-                opt_grpo.muon.load_state_dict(resumed_grpo_blob["opt_grpo_muon"])
-            if opt_grpo.adamw is not None and resumed_grpo_blob.get("opt_grpo_adamw") is not None:
-                opt_grpo.adamw.load_state_dict(resumed_grpo_blob["opt_grpo_adamw"])
+        print(
+            f"[stage3B:grpo] Pure AdamW optimizer (NO Muon, lr={args.grpo_lr}, beta_kl={args.beta_kl}, "
+            f"sft_anchor_w={args.grpo_sft_anchor_weight}, trainable={sum(p.numel() for p in grpo_trainable) / 1e6:.2f}M)",
+            flush=True,
+        )
+        if resumed_grpo_blob is not None and resumed_grpo_blob.get("opt_grpo_adamw") is not None:
+            opt_grpo.load_state_dict(resumed_grpo_blob["opt_grpo_adamw"])
 
         aug_strength_ref[0] = 0.50  # Moderate realistic noise + >=10% silence negatives during GRPO
         real_only_ref[0] = True  # Always 100% real human speech in GRPO (even on --resume)
@@ -2283,10 +2559,13 @@ def main() -> None:
             + 5.0 * float(last_sft_metrics.get("val_yue_leak_pct", 0.0))
         )
         grpo_improved_over_sft = False
+        grpo_saw_sft_anchor = False
         grpo_item_iter = iter_flattened_speech_items(batch_stream)
         for step in range(grpo_start_step + 1, args.grpo_steps + 1):
             lr_scale = cosine_warmup_lr_scale(step, args.grpo_steps, warmup_steps=max(1, args.grpo_steps // 20), min_scale=0.1)
-            opt_grpo.set_lr_scale(lr_scale, args.muon_lr * args.grpo_lr_scale, args.adamw_lr * args.grpo_lr_scale)
+            grpo_cur_lr = args.grpo_lr * lr_scale
+            for pg in opt_grpo.param_groups:
+                pg["lr"] = grpo_cur_lr
             opt_grpo.zero_grad()
 
             forced_sil = None
@@ -2316,10 +2595,17 @@ def main() -> None:
                 temperature=args.grpo_temp,
                 encoder_causal=(args.encoder_window_mode == "causal"),
                 forced_first_item=forced_sil,
+                sft_anchor_weight=args.grpo_sft_anchor_weight,
+                min_length_denom=12.0,
+                max_audio_sec_grpo=args.grpo_max_audio_sec,
             )
+            assert math.isfinite(float(step_stats["kl_pen"])), f"Non-finite GRPO kl_pen: {step_stats}"
+            assert math.isfinite(float(step_stats["sft_anchor"])), f"Non-finite GRPO sft_anchor: {step_stats}"
+            if float(step_stats["sft_anchor"]) > 0.0:
+                grpo_saw_sft_anchor = True
             if args.smoke and step == 1:
                 assert float(step_stats["kl_pen"]) < 1e-4, f"Step-1 initial k3 KL vs frozen ref must be ~0, got {step_stats['kl_pen']}"
-            torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+            torch.nn.utils.clip_grad_norm_(grpo_trainable, 1.0)
             opt_grpo.step()
 
             last_grpo_metrics = dict(step_stats)
@@ -2328,7 +2614,7 @@ def main() -> None:
                     f"[stage3B:grpo] step={step}/{args.grpo_steps} grp={step_stats['active_groups']}/{args.grpo_batch_items} "
                     f"(skip0={step_stats['skipped_zero_var']}, sil={step_stats['sil']}) "
                     f"mean_R={step_stats['mean_reward']:.3f} std_R={step_stats['reward_std']:.3f} "
-                    f"kl_k3={step_stats['kl_pen']:.5f}",
+                    f"kl_k3={step_stats['kl_pen']:.5f} sft_anc={step_stats['sft_anchor']:.4f}",
                     flush=True,
                 )
 
@@ -2375,7 +2661,7 @@ def main() -> None:
                     if best_sft_path is not None:
                         best_sft = torch.load(best_sft_path, map_location="cpu", weights_only=False)
                         model.load_state_dict(best_sft["model_state_dict"], strict=True)
-                        encoder.load_state_dict(best_sft["encoder_state_dict"], strict=True)
+                        _restore_encoder_from_blob(encoder, best_sft, use_encoder_lora)
                     break
                 if st["should_stop"]:
                     print(f"[stage3B] Early-stopping GRPO at step={step} -> rolling back to stage3_grpo_best.pt.", flush=True)
@@ -2393,6 +2679,9 @@ def main() -> None:
                     async_save=True,
                 )
 
+        if args.smoke and args.grpo_sft_anchor_weight > 0.0:
+            assert grpo_saw_sft_anchor, "GRPO SFT anchor must fire on non-silence utterances during smoke!"
+
         # Flush pending async saves before reloading best GRPO checkpoint!
         flush_async_saves()
         # Restore best GRPO checkpoint ONLY if GRPO actually improved over SFT (or smoke mode)!
@@ -2403,12 +2692,17 @@ def main() -> None:
             if best_g_path is not None:
                 best_g = torch.load(best_g_path, map_location="cpu", weights_only=False)
                 model.load_state_dict(best_g["model_state_dict"], strict=True)
-                encoder.load_state_dict(best_g["encoder_state_dict"], strict=True)
+                _restore_encoder_from_blob(encoder, best_g, use_encoder_lora)
     else:
         print("[stage3B] Skipping Phase 3B GRPO (--grpo-steps=0); using best SFT checkpoint.", flush=True)
 
     drift_after_3b = _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "after_stage3B")
 
+    live_enc_base_before = (
+        encoder.layers[-1].q_proj.base.weight.detach().clone()
+        if (args.smoke and use_encoder_lora)
+        else None
+    )
     flush_async_saves()
     final_step = args.grpo_steps if args.grpo_steps > 0 else args.sft_steps
     final_tracker = grpo_tracker if args.grpo_steps > 0 else sft_tracker
@@ -2430,9 +2724,40 @@ def main() -> None:
         if args.grpo_steps > 0:
             assert (out_dir / "stage3_grpo_best.pt").is_file()
         assert (out_dir / "stage3_final.pt").is_file()
+        if use_encoder_lora and live_enc_base_before is not None:
+            # Verify lossless detached merge: live base weights untouched AND merged plain encoder matches live LoRA!
+            live_enc_base_after = encoder.layers[-1].q_proj.base.weight.detach()
+            assert torch.equal(live_enc_base_before, live_enc_base_after), (
+                "export_merged_encoder_state_dict mutated live EncoderLoRALinear.base.weight!"
+            )
+            fin_blob = torch.load(out_dir / "stage3_final.pt", map_location="cpu", weights_only=False)
+            plain_enc, _ = load_causal_aut_encoder(
+                "L", device=device, dtype=torch.float32, smoke=True, smoke_dim=64, smoke_layers=4
+            )
+            plain_enc.load_state_dict(fin_blob["encoder_state_dict"], strict=True)
+            encoder.eval()
+            plain_enc.eval()
+            probe_mel = torch.randn(2, 128, 120, device=device, dtype=torch.float32)
+            probe_vl = torch.tensor([15, 15], dtype=torch.long, device=device)
+            with torch.no_grad():
+                t_live = extract_encoder_taps(
+                    encoder, probe_mel, probe_vl, model.cfg.audio_fusion_layers,
+                    causal=(args.encoder_window_mode == "causal"), window_tokens=104,
+                )
+                t_plain = extract_encoder_taps(
+                    plain_enc, probe_mel, probe_vl, model.cfg.audio_fusion_layers,
+                    causal=(args.encoder_window_mode == "causal"), window_tokens=104,
+                )
+            merge_diff = max(float((a - b).abs().max().item()) for a, b in zip(t_live, t_plain))
+            assert merge_diff < 1e-5, f"Merged encoder drift too large: {merge_diff}"
+            print(
+                f"[stage3-smoke] Lossless Encoder LoRA merge verified! max_abs_diff={merge_diff:.2e} (live base untouched)",
+                flush=True,
+            )
         print(
-            f"[stage3-smoke] PASS! Real CausalAuTEncoder joint-FT + physical aug + 25Hz Aux-CTC + "
-            f"Frozen-Ref KL GRPO (beta_kl={args.beta_kl}) + ASR hygiene + held-out val + "
+            f"[stage3-smoke] PASS! Real CausalAuTEncoder (lora={use_encoder_lora}) + "
+            f"speech_text_ffn_dim={args.speech_text_ffn_dim} + Dual Anchor + 25Hz Aux-CTC + "
+            f"Stabilized Pure-AdamW GRPO (beta_kl={args.beta_kl}, sft_anchor={args.grpo_sft_anchor_weight}) + "
             f"typing_drift={drift_after_3b:.6f} verified!"
         )
     else:
