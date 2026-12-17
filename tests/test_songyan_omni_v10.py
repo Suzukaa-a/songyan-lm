@@ -459,6 +459,86 @@ def test_zero_nc_blacklist_and_asr_hygiene() -> None:
     print("[PASS] Zero-NC blacklist (incl. WenetSpeech-Formal & AISHELL-4) + Cantonese-safe MER + audio hygiene")
 
 
+def test_stage3_v4_specaug_gating_and_soft_source_cap() -> None:
+    import io
+    import json
+    import random
+    import tarfile
+    import tempfile
+    import wave
+    import numpy as np
+    from songyan_omni.eval_isolator import EvalIsolator
+    from songyan_omni.train_utils import ShardedSpeechCorpus, apply_mel_spec_augment
+
+    # 1. SpecAugment prob=0.0 (clean annealing) & skip_mask (clean/silence draws) MUST be 100% lossless
+    mel = torch.ones((2, 128, 160), dtype=torch.float32)
+    vlens = torch.tensor([20, 20], dtype=torch.long)
+    out_p0 = apply_mel_spec_augment(mel, vlens, prob=0.0)
+    assert torch.equal(out_p0, mel), "prob=0.0 must never mask mel"
+    random.seed(1234)
+    out_skip = apply_mel_spec_augment(mel, vlens, skip_mask=[True, False], prob=1.0)
+    assert torch.equal(out_skip[0], mel[0]), "skip_mask=True (clean draw) must remain bit-exact unmasked"
+    assert float(out_skip[1].sum()) < float(mel[1].sum()), "non-skipped noisy draw must receive SpecAugment"
+
+    # 2. ShardedSpeechCorpus: capped real sources decay to 0.25x floor (NEVER 0.0!) and unmute to 1.0x in annealing;
+    #    capped synthetic sources hard-mute to 0.0!
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        real_dir = td_p / "real_shards"
+        real_dir.mkdir()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes((np.sin(np.linspace(0, 100, 16000)) * 5000).astype(np.int16).tobytes())
+        wav_bytes = buf.getvalue()
+        tar_p = real_dir / "s0.tar"
+        with tarfile.open(tar_p, "w") as tf:
+            for nm in ("a.wav", "b.wav", "c.wav"):
+                info = tarfile.TarInfo(nm)
+                info.size = len(wav_bytes)
+                tf.addfile(info, io.BytesIO(wav_bytes))
+        (real_dir / "s0.jsonl").write_text(
+            json.dumps({"tar": "s0.tar", "member": "a.wav", "text": "今天成都天气特别巴适我们去吃火锅", "lang": "cmn", "source": "sichuan_dialect_small", "dur": 1.0}) + "\n"
+            + json.dumps({"tar": "s0.tar", "member": "b.wav", "text": "明天上午九点半开会讨论项目进度", "lang": "cmn", "source": "clean_cmn_other", "dur": 1.0}) + "\n"
+        )
+        # Synthetic source with 1 clip
+        synth_tar = td_p / "synth0.tar"
+        with tarfile.open(synth_tar, "w") as tf:
+            info = tarfile.TarInfo("c.wav")
+            info.size = len(wav_bytes)
+            tf.addfile(info, io.BytesIO(wav_bytes))
+        (td_p / "synth_verified_clean.jsonl").write_text(
+            json.dumps({"tar": str(synth_tar), "member": "c.wav", "text": "人工合成语音测试样例文本内容", "lang": "cmn", "source": "tts_synth_test", "dur": 1.0, "asr_mer": 0.0}) + "\n"
+        )
+
+        iso = EvalIsolator.load(ROOT / "artifacts" / "v10" / "eval_isolator_v10.json")
+        corp = ShardedSpeechCorpus(td_p, iso, small_source_max_epochs=2, synth_max_epochs=2)
+        k_dial = [k for k in corp._source_keys if "sichuan" in k][0]
+        k_other = [k for k in corp._source_keys if "clean_cmn_other" in k][0]
+        k_synth = [k for k in corp._source_keys if "tts_synth_test" in k][0]
+
+        # Simulate hitting max_draws on dialect (real) + synth
+        corp.source_meta[k_dial]["seen"] = corp.source_meta[k_dial]["max_draws"]
+        corp.source_meta[k_synth]["seen"] = corp.source_meta[k_synth]["max_draws"]
+        corp._compute_source_weights()
+
+        idx_d = corp._source_keys.index(k_dial)
+        idx_o = corp._source_keys.index(k_other)
+        idx_s = corp._source_keys.index(k_synth)
+        assert corp._source_weights[idx_s] == 0.0, "Capped synthetic source must hard-mute to 0.0"
+        assert corp._source_weights[idx_d] > 0.0, "Capped real dialect source must NEVER go extinct (0.0)!"
+        ratio_sft = corp._source_weights[idx_d] / corp._source_weights[idx_o]
+        assert abs(ratio_sft - 0.25) < 1e-6, f"Expected 0.25x soft floor decay, got {ratio_sft}"
+        # In clean annealing (real_only=True), dialect is unmuted back to 1.0x!
+        ratio_anneal = corp._anneal_source_weights[idx_d] / corp._anneal_source_weights[idx_o]
+        assert abs(ratio_anneal - 1.0) < 1e-6, f"Expected 1.0x unmuted weight in clean annealing, got {ratio_anneal}"
+        assert corp._anneal_source_weights[idx_s] == 0.0
+        corp.close()
+    print("[PASS] Stage 3 v4 SpecAugment clean/anneal gating + real-source 0.25x soft floor (1.0x anneal unmute)")
+
+
 if __name__ == "__main__":
     tok_p = ROOT / "artifacts" / "v10" / "tokenizer_v10.json"
     if tok_p.is_file():
@@ -466,6 +546,7 @@ if __name__ == "__main__":
         assert tok.vocab_size == VOCAB_SIZE
         print(f"[PASS] Loaded locked tokenizer_v10.json (V={tok.vocab_size})")
     test_zero_nc_blacklist_and_asr_hygiene()
+    test_stage3_v4_specaug_gating_and_soft_source_cap()
     test_sinkhorn_mhc_doubly_stochastic_and_single_kv()
     test_engram_zero_init_and_phonetic_isolation()
     test_boundary_conv1d_audio_reset()

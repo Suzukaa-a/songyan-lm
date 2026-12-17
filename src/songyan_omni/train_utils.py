@@ -1495,68 +1495,87 @@ class ShardedSpeechCorpus:
 
     def _compute_source_weights(self) -> None:
         self._source_keys = sorted(self.train_by_source.keys())
+
+        def _normalize_weights(raw_w: list[float]) -> list[float]:
+            tot = sum(raw_w)
+            if tot <= 0.0:
+                raw_w = [
+                    float(len(self.train_by_source[k])) if len(self.train_by_source[k]) >= 5000 else 0.0
+                    for k in self._source_keys
+                ]
+                tot = sum(raw_w)
+                if tot <= 0.0:
+                    raw_w = [float(len(self.train_by_source[k])) for k in self._source_keys]
+                    tot = sum(raw_w)
+
+            probs = [w / max(tot, 1e-12) for w in raw_w]
+            # Hard cap CanCLID/zoengjyutgaai <= 3.5% total sampling probability!
+            for i, k in enumerate(self._source_keys):
+                if self.source_meta[k]["is_zoeng"] and probs[i] > self.zoengjyutgaai_max_share:
+                    excess = probs[i] - self.zoengjyutgaai_max_share
+                    probs[i] = self.zoengjyutgaai_max_share
+                    other_sum = sum(
+                        probs[j]
+                        for j in range(len(probs))
+                        if j != i and not self.source_meta[self._source_keys[j]]["is_zoeng"]
+                    )
+                    if other_sum > 0:
+                        for j in range(len(probs)):
+                            if j != i and not self.source_meta[self._source_keys[j]]["is_zoeng"]:
+                                probs[j] += excess * (probs[j] / other_sum)
+            # Hard cap total synthetic sampling probability <= synth_max_share (15%) so >=85% is ALWAYS real human speech!
+            synth_sum = sum(probs[i] for i, k in enumerate(self._source_keys) if self.source_meta[k]["is_synth"])
+            real_sum = sum(probs[i] for i, k in enumerate(self._source_keys) if not self.source_meta[k]["is_synth"])
+            if synth_sum > self.synth_max_share and real_sum > 0.0:
+                s_scale = self.synth_max_share / synth_sum
+                r_scale = (1.0 - self.synth_max_share) / real_sum
+                for i, k in enumerate(self._source_keys):
+                    probs[i] *= s_scale if self.source_meta[k]["is_synth"] else r_scale
+            # Cap combined studio read-speech AISHELL-1 + AISHELL-3 share <= 20% so wild speech / CSW / dialects dominate.
+            aishell_idx = [i for i, k in enumerate(self._source_keys) if ("aishell1" in k or "aishell3" in k)]
+            aishell_sum = sum(probs[i] for i in aishell_idx)
+            aishell_cap = 0.20
+            if aishell_idx and aishell_sum > aishell_cap:
+                other_idx = [
+                    i
+                    for i in range(len(probs))
+                    if i not in aishell_idx and not self.source_meta[self._source_keys[i]]["is_synth"]
+                ]
+                other_sum = sum(probs[i] for i in other_idx)
+                if other_sum > 0.0:
+                    excess = aishell_sum - aishell_cap
+                    a_scale = aishell_cap / aishell_sum
+                    for i in aishell_idx:
+                        probs[i] *= a_scale
+                    for i in other_idx:
+                        probs[i] += excess * (probs[i] / other_sum)
+            return probs
+
         raw_w: list[float] = []
+        raw_w_anneal: list[float] = []
         for k in self._source_keys:
             n = len(self.train_by_source[k])
             meta = self.source_meta[k]
-            if meta["seen"] >= meta["max_draws"]:
-                raw_w.append(0.0)
-                continue
             # Sub-linear smoothing (n ** 0.60) prevents giant corpora from drowning out yue/CSW/regional
             # while preventing tiny corpora from getting excessive weight!
-            w = float(n) ** 0.60
+            base_w = float(n) ** 0.60
             if meta["is_synth"]:
-                w *= 0.85
+                base_w *= 0.85
             elif self.csw_boost > 1.0 and ("csw" in k):
-                w *= self.csw_boost
-            raw_w.append(w)
+                base_w *= self.csw_boost
 
-        tot = sum(raw_w)
-        if tot <= 0.0:
-            # All sources hit their cap (very long run): gently reopen large sources only
-            raw_w = [
-                float(len(self.train_by_source[k])) if len(self.train_by_source[k]) >= 5000 else 0.0
-                for k in self._source_keys
-            ]
-            tot = sum(raw_w)
-            if tot <= 0.0:
-                raw_w = [float(len(self.train_by_source[k])) for k in self._source_keys]
-                tot = sum(raw_w)
+            # Normal SFT weights: synthetic sources hard-mute past max_draws; real sources decay to a
+            # 0.25x soft floor (never 0.0) so small dialect/CSW splits never go extinct mid-run!
+            if meta["seen"] >= meta["max_draws"]:
+                raw_w.append(0.0 if meta["is_synth"] else (base_w * 0.25))
+            else:
+                raw_w.append(base_w)
 
-        probs = [w / max(tot, 1e-12) for w in raw_w]
-        # Hard cap CanCLID/zoengjyutgaai <= 3.5% total sampling probability!
-        for i, k in enumerate(self._source_keys):
-            if self.source_meta[k]["is_zoeng"] and probs[i] > self.zoengjyutgaai_max_share:
-                excess = probs[i] - self.zoengjyutgaai_max_share
-                probs[i] = self.zoengjyutgaai_max_share
-                other_sum = sum(probs[j] for j in range(len(probs)) if j != i and not self.source_meta[self._source_keys[j]]["is_zoeng"])
-                if other_sum > 0:
-                    for j in range(len(probs)):
-                        if j != i and not self.source_meta[self._source_keys[j]]["is_zoeng"]:
-                            probs[j] += excess * (probs[j] / other_sum)
-        # Hard cap total synthetic sampling probability <= synth_max_share (15%) so >=85% is ALWAYS real human speech!
-        synth_sum = sum(probs[i] for i, k in enumerate(self._source_keys) if self.source_meta[k]["is_synth"])
-        real_sum = sum(probs[i] for i, k in enumerate(self._source_keys) if not self.source_meta[k]["is_synth"])
-        if synth_sum > self.synth_max_share and real_sum > 0.0:
-            s_scale = self.synth_max_share / synth_sum
-            r_scale = (1.0 - self.synth_max_share) / real_sum
-            for i, k in enumerate(self._source_keys):
-                probs[i] *= s_scale if self.source_meta[k]["is_synth"] else r_scale
-        # Cap combined studio read-speech AISHELL-1 + AISHELL-3 share <= 20% so wild speech / CSW / dialects dominate.
-        aishell_idx = [i for i, k in enumerate(self._source_keys) if ("aishell1" in k or "aishell3" in k)]
-        aishell_sum = sum(probs[i] for i in aishell_idx)
-        aishell_cap = 0.20
-        if aishell_idx and aishell_sum > aishell_cap:
-            other_idx = [i for i in range(len(probs)) if i not in aishell_idx and not self.source_meta[self._source_keys[i]]["is_synth"]]
-            other_sum = sum(probs[i] for i in other_idx)
-            if other_sum > 0.0:
-                excess = aishell_sum - aishell_cap
-                a_scale = aishell_cap / aishell_sum
-                for i in aishell_idx:
-                    probs[i] *= a_scale
-                for i in other_idx:
-                    probs[i] += excess * (probs[i] / other_sum)
-        self._source_weights = probs
+            # Clean annealing / GRPO weights: allowed real sources are unmuted at 1.0x (synthetic excluded).
+            raw_w_anneal.append(base_w if self._allowed_in_real_only(k) else 0.0)
+
+        self._source_weights = _normalize_weights(raw_w)
+        self._anneal_source_weights = _normalize_weights(raw_w_anneal) if sum(raw_w_anneal) > 0.0 else list(self._source_weights)
 
     def shard_for_worker(self, wid: int, num_workers: int, *, step_offset: int = 0) -> None:
         """Partition every source pool disjointly for forked worker `wid` and reshuffle independently.
@@ -1589,14 +1608,15 @@ class ShardedSpeechCorpus:
         """Pick a target language for a language-homogeneous micro-batch matching exact source weights."""
         if not self._source_keys:
             return "cmn"
+        active_w = self._anneal_source_weights if real_only else self._source_weights
         cand_idxs = [
             i
             for i, k_s in enumerate(self._source_keys)
-            if self._source_weights[i] > 0.0 and ((not real_only) or self._allowed_in_real_only(k_s))
+            if active_w[i] > 0.0 and ((not real_only) or self._allowed_in_real_only(k_s))
         ]
         if not cand_idxs:
             cand_idxs = list(range(len(self._source_keys)))
-        w = [self._source_weights[i] for i in cand_idxs]
+        w = [active_w[i] for i in cand_idxs]
         pick = self.rng.choices(cand_idxs, weights=w, k=1)[0]
         return str(self.source_meta[self._source_keys[pick]]["lang"])
 
@@ -1609,10 +1629,11 @@ class ShardedSpeechCorpus:
         if not self._source_keys:
             return None
         for _ in range(16):
+            active_w = self._anneal_source_weights if real_only else self._source_weights
             cand_idxs = [
                 i
                 for i, k_s in enumerate(self._source_keys)
-                if self._source_weights[i] > 0.0
+                if active_w[i] > 0.0
                 and ((not real_only) or self._allowed_in_real_only(k_s))
                 and (target_lang is None or self.source_meta[k_s]["lang"] == target_lang)
             ]
@@ -1620,15 +1641,15 @@ class ShardedSpeechCorpus:
                 cand_idxs = [
                     i
                     for i, k_s in enumerate(self._source_keys)
-                    if self._source_weights[i] > 0.0
+                    if active_w[i] > 0.0
                     and ((not real_only) or self._allowed_in_real_only(k_s))
                 ]
             if cand_idxs:
                 r_keys = [self._source_keys[i] for i in cand_idxs]
-                r_w = [self._source_weights[i] for i in cand_idxs]
+                r_w = [active_w[i] for i in cand_idxs]
                 k = self.rng.choices(r_keys, weights=r_w, k=1)[0]
             else:
-                k = self.rng.choices(self._source_keys, weights=self._source_weights, k=1)[0]
+                k = self.rng.choices(self._source_keys, weights=active_w, k=1)[0]
             pool = self.train_by_source[k]
             meta = self.source_meta[k]
             idx = meta["cursor"] % len(pool)
@@ -1637,8 +1658,9 @@ class ShardedSpeechCorpus:
             if meta["cursor"] % len(pool) == 0:
                 self.rng.shuffle(pool)
             if meta["seen"] == meta["max_draws"]:
+                action = "muting to prevent overfit" if meta["is_synth"] else "decaying to 0.25x floor (unmuted in clean annealing)"
                 print(
-                    f"[stage3-cap] Source '{k}' hit repeat cap ({meta['seen']:,} draws over {len(pool):,} clips) -> muting to prevent overfit.",
+                    f"[stage3-cap] Source '{k}' hit repeat cap ({meta['seen']:,} draws over {len(pool):,} clips) -> {action}.",
                     flush=True,
                 )
                 self._compute_source_weights()
@@ -1902,14 +1924,19 @@ def apply_mel_spec_augment(
     time_mask_frac: float = 0.10,
     skip_mask: Sequence[bool] | None = None,
     valid_lens_cpu: Sequence[int] | None = None,
+    prob: float = 1.0,
 ) -> torch.Tensor:
-    """Length-capped Mel SpecAugment on `[B, n_mels, T_mel]` (zero-masked, skipped on non-speech negatives)."""
+    """Length-capped Mel SpecAugment on `[B, n_mels, T_mel]` (zero-masked, skipped on non-speech/clean draws)."""
+    if prob <= 0.0:
+        return mel_padded
     out = mel_padded.clone()
     B, n_mels, T_mel = out.shape
     lens_cpu = valid_lens_cpu if valid_lens_cpu is not None else valid_audio_lens.tolist()
     f_hi = min(freq_mask_max, n_mels)
     for b in range(B):
         if skip_mask is not None and bool(skip_mask[b]):
+            continue
+        if prob < 1.0 and random.random() >= prob:
             continue
         t_valid = min(T_mel, max(1, int(lens_cpu[b]) * 8))
         for _ in range(num_freq_masks):

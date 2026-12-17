@@ -1471,9 +1471,16 @@ def start_speech_batch_prefetcher(
             clean_wav, wav = augmenter.augment_speech_paired(
                 raw_wav, np_rng, aug_strength=aug_s, max_sec=max_audio_sec
             )
+            is_clean_draw = bool(len(wav) == len(clean_wav) and np.array_equal(wav, clean_wav))
         else:
             clean_wav = None
             wav = augmenter.augment_speech(raw_wav, np_rng, aug_strength=aug_s, max_sec=max_audio_sec)
+            max_n = int(max_audio_sec * augmenter.sr)
+            exp_len = min(len(raw_wav), max_n)
+            is_clean_draw = bool(
+                len(wav) == exp_len
+                and np.allclose(wav[: min(64, exp_len)], np.clip(raw_wav[: min(64, exp_len)], -1.0, 1.0), atol=1e-7)
+            )
         ids = tok.encode(text_out)
         if not ids:
             return None
@@ -1489,6 +1496,7 @@ def start_speech_batch_prefetcher(
             "ids": ids,
             "lang": lang_out,
             "is_silence": False,
+            "is_clean_draw": is_clean_draw,
             "ctx": ctx,
         }
         if clean_wav is not None:
@@ -1784,7 +1792,7 @@ def main() -> None:
     parser.add_argument("--grpo-temp", type=float, default=0.65)
     parser.add_argument("--grpo-kill-step", type=int, default=200, help="Abort GRPO and roll back to SFT best if guard score has not improved by this step (0=disable)")
     parser.add_argument("--grpo-batch-items", type=int, default=8, help="Informative utterances accumulated per GRPO optimizer step")
-    parser.add_argument("--grpo-max-new-tokens", type=int, default=96)
+    parser.add_argument("--grpo-max-new-tokens", type=int, default=128)
     parser.add_argument("--grpo-max-audio-sec", type=float, default=15.0, help="Skip utterances longer than this in GRPO rollouts to avoid truncation bias")
     parser.add_argument("--grpo-sft-anchor-weight", type=float, default=0.15, help="Teacher-forced GT CE anchor weight on non-silence utterances during GRPO")
     parser.add_argument("--beta-kl", "--grpo-beta-kl", dest="beta_kl", type=float, default=0.08)
@@ -2150,10 +2158,12 @@ def main() -> None:
                         raw_w = (0.14 * np.sin(2 * math.pi * (240 + 40 * (idx % 3)) * t1)).astype(np.float32)
                         if need_clean_wav:
                             cw, w = augmenter.augment_speech_paired(raw_w, smoke_np_rng, aug_strength=aug_strength_ref[0], max_sec=2.0)
-                            batch.append({"wav": w, "clean_wav": cw, "text": txt, "ids": tok.encode(txt), "lang": lang, "is_silence": False, "ctx": ctx})
+                            is_clean_d = bool(len(w) == len(cw) and np.array_equal(w, cw))
+                            batch.append({"wav": w, "clean_wav": cw, "text": txt, "ids": tok.encode(txt), "lang": lang, "is_silence": False, "is_clean_draw": is_clean_d, "ctx": ctx})
                         else:
                             w = augmenter.augment_speech(raw_w, smoke_np_rng, aug_strength=aug_strength_ref[0], max_sec=2.0)
-                            batch.append({"wav": w, "text": txt, "ids": tok.encode(txt), "lang": lang, "is_silence": False, "ctx": ctx})
+                            is_clean_d = bool(len(w) == len(raw_w) and np.allclose(w[:64], raw_w[:64], atol=1e-7))
+                            batch.append({"wav": w, "text": txt, "ids": tok.encode(txt), "lang": lang, "is_silence": False, "is_clean_draw": is_clean_d, "ctx": ctx})
                 yield batch
 
         batch_stream = _smoke_batch_stream()
@@ -2257,8 +2267,16 @@ def main() -> None:
 
             v_lens_cpu = mel_ext.compute_post_cnn_lens_cpu(wavs)
             mel_p, v_lens = mel_ext.batch_wavs_to_mels(wavs, dtype=amp_dtype)
-            if args.spec_augment:
-                mel_p = apply_mel_spec_augment(mel_p, v_lens, skip_mask=sil_flags, valid_lens_cpu=v_lens_cpu)
+            # Gate SpecAugment by aug_strength, skip clean draws (wav == clean_wav), and disable 100% during clean annealing!
+            if args.spec_augment and (step <= anneal_start):
+                spec_skip = [bool(b["is_silence"]) or bool(b.get("is_clean_draw", False)) for b in batch]
+                mel_p = apply_mel_spec_augment(
+                    mel_p,
+                    v_lens,
+                    skip_mask=spec_skip,
+                    valid_lens_cpu=v_lens_cpu,
+                    prob=float(aug_strength_ref[0]),
+                )
             enc_causal = args.encoder_window_mode == "causal"
             if enc_causal:
                 w_tok = 104
