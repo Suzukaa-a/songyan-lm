@@ -154,36 +154,36 @@ std::vector<uint8_t> BuildMinimalValidSygr() {
 void TestSylmStatuses(const std::filesystem::path& dir) {
   sylm_load_status_t st = SYLM_LOAD_OK;
 
-  // 1. Null / empty path -> NOT_CONFIGURED
+  // 1. Null / empty path -> UNREADABLE
   CHECK(sylm_model_load_mmap_ex(nullptr, &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_NOT_CONFIGURED);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
   CHECK(sylm_model_load_mmap_ex("", &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_NOT_CONFIGURED);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
 
-  // 2. Missing file -> FILE_NOT_FOUND
+  // 2. Missing file -> UNREADABLE
   const auto missing = dir / "does_not_exist.sylm";
   CHECK(sylm_model_load_mmap_ex(missing.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_FILE_NOT_FOUND);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
 
-  // 3. Directory path -> IO_OR_MMAP_FAILED
+  // 3. Directory path -> UNREADABLE
   CHECK(sylm_model_load_mmap_ex(dir.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_IO_OR_MMAP_FAILED);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
 
-  // 4. Truncated header (< 128 bytes) -> INVALID_HEADER_OR_CORRUPT
+  // 4. Truncated header (< 128 bytes) -> CORRUPT_OR_INCOMPATIBLE
   const auto short_file = dir / "short.sylm";
   WriteBytes(short_file, std::vector<uint8_t>(32, 0));
   CHECK(sylm_model_load_mmap_ex(short_file.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
-  // 5. Corrupt magic -> INVALID_HEADER_OR_CORRUPT
+  // 5. Corrupt magic -> CORRUPT_OR_INCOMPATIBLE
   auto bad_magic_bytes = BuildMinimalValidSylm();
   bad_magic_bytes[0] = 'X';
   const auto bad_magic = dir / "bad_magic.sylm";
   WriteBytes(bad_magic, bad_magic_bytes);
   CHECK(sylm_model_load_mmap_ex(bad_magic.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
-  // 6. Unsupported version -> UNSUPPORTED_VERSION
+  // 6. Unsupported version -> CORRUPT_OR_INCOMPATIBLE
   auto bad_ver_bytes = BuildMinimalValidSylm();
   SylmHeader h{};
   std::memcpy(&h, bad_ver_bytes.data(), sizeof(h));
@@ -192,15 +192,15 @@ void TestSylmStatuses(const std::filesystem::path& dir) {
   const auto bad_ver = dir / "bad_version.sylm";
   WriteBytes(bad_ver, bad_ver_bytes);
   CHECK(sylm_model_load_mmap_ex(bad_ver.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_UNSUPPORTED_VERSION);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
-  // 7. Truncated weight table -> INVALID_HEADER_OR_CORRUPT
+  // 7. Truncated weight table -> CORRUPT_OR_INCOMPATIBLE
   auto trunc_bytes = BuildMinimalValidSylm();
   trunc_bytes.resize(trunc_bytes.size() - 64);
   const auto trunc_file = dir / "truncated.sylm";
   WriteBytes(trunc_file, trunc_bytes);
   CHECK(sylm_model_load_mmap_ex(trunc_file.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
   // 8. Valid minimal model + session creation -> OK
   const auto valid_bytes = BuildMinimalValidSylm();
@@ -215,44 +215,44 @@ void TestSylmStatuses(const std::filesystem::path& dir) {
   sylm_session_free(s);
   sylm_model_free(m);
 
-  // 9. Session creation failure on null model -> INVALID_HEADER_OR_CORRUPT
+  // 9. Session creation failure on null model -> CORRUPT_OR_INCOMPATIBLE
   CHECK(sylm_session_create_ex(nullptr, &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 }
 
 void TestSygrStatuses(const std::filesystem::path& dir) {
   sylm_load_status_t st = SYLM_LOAD_OK;
 
-  // 1. Null / empty path -> NOT_CONFIGURED
+  // 1. Null / empty path -> UNREADABLE
   CHECK(sygr_model_load_mmap_ex(nullptr, &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_NOT_CONFIGURED);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
   CHECK(sygr_model_load_mmap_ex("", &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_NOT_CONFIGURED);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
 
-  // 2. Missing file -> FILE_NOT_FOUND
+  // 2. Missing file -> UNREADABLE
   const auto missing = dir / "does_not_exist.sygr";
   CHECK(sygr_model_load_mmap_ex(missing.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_FILE_NOT_FOUND);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
 
-  // 3. Directory path -> IO_OR_MMAP_FAILED
+  // 3. Directory path -> UNREADABLE
   CHECK(sygr_model_load_mmap_ex(dir.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_IO_OR_MMAP_FAILED);
+  CHECK_EQ(st, SYLM_LOAD_UNREADABLE);
 
-  // 4. Truncated header -> INVALID_HEADER_OR_CORRUPT
+  // 4. Truncated header -> CORRUPT_OR_INCOMPATIBLE
   const auto short_file = dir / "short.sygr";
   WriteBytes(short_file, std::vector<uint8_t>(16, 0));
   CHECK(sygr_model_load_mmap_ex(short_file.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
-  // 5. Corrupt magic -> INVALID_HEADER_OR_CORRUPT
+  // 5. Corrupt magic -> CORRUPT_OR_INCOMPATIBLE
   auto bad_magic_bytes = BuildMinimalValidSygr();
   bad_magic_bytes[0] = 'Z';
   const auto bad_magic = dir / "bad_magic.sygr";
   WriteBytes(bad_magic, bad_magic_bytes);
   CHECK(sygr_model_load_mmap_ex(bad_magic.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
-  // 6. Unsupported version -> UNSUPPORTED_VERSION
+  // 6. Unsupported version -> CORRUPT_OR_INCOMPATIBLE
   auto bad_ver_bytes = BuildMinimalValidSygr();
   SygrHeader h{};
   std::memcpy(&h, bad_ver_bytes.data(), sizeof(h));
@@ -261,9 +261,9 @@ void TestSygrStatuses(const std::filesystem::path& dir) {
   const auto bad_ver = dir / "bad_version.sygr";
   WriteBytes(bad_ver, bad_ver_bytes);
   CHECK(sygr_model_load_mmap_ex(bad_ver.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_UNSUPPORTED_VERSION);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
-  // 7. Truncated table (non-zero count pointing past EOF) -> INVALID_HEADER_OR_CORRUPT
+  // 7. Truncated table (non-zero count pointing past EOF) -> CORRUPT_OR_INCOMPATIBLE
   auto trunc_bytes = BuildMinimalValidSygr();
   std::memcpy(&h, trunc_bytes.data(), sizeof(h));
   h.counts[0] = 10;
@@ -272,7 +272,7 @@ void TestSygrStatuses(const std::filesystem::path& dir) {
   const auto trunc_file = dir / "trunc_table.sygr";
   WriteBytes(trunc_file, trunc_bytes);
   CHECK(sygr_model_load_mmap_ex(trunc_file.string().c_str(), &st) == nullptr);
-  CHECK_EQ(st, SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  CHECK_EQ(st, SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
   // 8. Valid minimal grammar -> OK
   const auto valid_bytes = BuildMinimalValidSygr();

@@ -2564,88 +2564,12 @@ struct sylm_session {
   }
 };
 
-extern "C" {
-
-SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
-  return sylm_model_load_mmap_ex(path, nullptr);
-}
-
-SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_status_t* out_status) {
+static sylm_model_t* sylm_model_from_mmap_ptr(
+    void* ptr, size_t fsize, sylm_load_status_t* out_status) {
   auto fail = [&](sylm_load_status_t st) -> sylm_model_t* {
     if (out_status) *out_status = st;
     return nullptr;
   };
-  if (!path || path[0] == '\0') return fail(SYLM_LOAD_NOT_CONFIGURED);
-  void* ptr = nullptr;
-  size_t fsize = 0;
-#if defined(_WIN32)
-  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
-  if (wlen <= 0) return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  std::vector<wchar_t> wpath(static_cast<size_t>(wlen));
-  MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wlen);
-  HANDLE hfile = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (hfile == INVALID_HANDLE_VALUE) {
-    DWORD err = GetLastError();
-    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-      return fail(SYLM_LOAD_FILE_NOT_FOUND);
-    }
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-  LARGE_INTEGER li{};
-  if (!GetFileSizeEx(hfile, &li)) {
-    CloseHandle(hfile);
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-  if (li.QuadPart < 0 || static_cast<size_t>(li.QuadPart) < kHeaderSize) {
-    CloseHandle(hfile);
-    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
-  }
-  fsize = static_cast<size_t>(li.QuadPart);
-  HANDLE hmap = CreateFileMappingW(hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-  CloseHandle(hfile);
-  if (!hmap) {
-    DWORD err = GetLastError();
-    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
-      return fail(SYLM_LOAD_OUT_OF_MEMORY);
-    }
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-  ptr = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
-  CloseHandle(hmap);
-  if (!ptr) {
-    DWORD err = GetLastError();
-    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
-      return fail(SYLM_LOAD_OUT_OF_MEMORY);
-    }
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-#else
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) {
-    if (errno == ENOENT || errno == ENOTDIR) return fail(SYLM_LOAD_FILE_NOT_FOUND);
-    if (errno == ENOMEM) return fail(SYLM_LOAD_OUT_OF_MEMORY);
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-  struct stat st{};
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-    close(fd);
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-  if (st.st_size < 0 || static_cast<size_t>(st.st_size) < kHeaderSize) {
-    close(fd);
-    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
-  }
-  fsize = static_cast<size_t>(st.st_size);
-  ptr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-  int mmap_errno = errno;
-  close(fd);
-  if (ptr == MAP_FAILED) {
-    if (mmap_errno == ENOMEM) return fail(SYLM_LOAD_OUT_OF_MEMORY);
-    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
-  }
-#endif
-
   std::unique_ptr<sylm_model> model;
   try {
     model = std::make_unique<sylm_model>();
@@ -2662,15 +2586,16 @@ SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_statu
 
   std::memcpy(&model->hdr, ptr, sizeof(Header));
   const auto& h = model->hdr;
-  if (std::memcmp(h.magic, "SYLM", 4) != 0) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
-  if (h.version != 1 && h.version != 2) return fail(SYLM_LOAD_UNSUPPORTED_VERSION);
+  if (std::memcmp(h.magic, "SYLM", 4) != 0 || (h.version != 1 && h.version != 2)) {
+    return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
+  }
   if (h.vocab_size < kBaseVocabStart || h.d_model == 0 || h.d_ff == 0 || h.n_layers == 0 ||
       h.n_heads == 0 || h.n_kv_heads == 0 || h.max_seq_len == 0 || (h.d_model % h.n_heads) != 0 ||
       (h.n_heads % h.n_kv_heads) != 0) {
-    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+    return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
   }
   if (h.tok_offset > fsize || h.tok_size > fsize - h.tok_offset || h.weights_offset > fsize) {
-    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+    return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
   }
 
   model->head_dim = h.d_model / h.n_heads;
@@ -2686,7 +2611,7 @@ SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_statu
   const uint8_t* base = static_cast<const uint8_t*>(ptr);
   const uint8_t* tok_ptr = base + h.tok_offset;
   size_t len_table_bytes = static_cast<size_t>(h.vocab_size) * sizeof(uint16_t);
-  if (len_table_bytes > h.tok_size) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  if (len_table_bytes > h.tok_size) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
   try {
     std::vector<uint16_t> lens(h.vocab_size);
@@ -2694,7 +2619,7 @@ SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_statu
     size_t cur = len_table_bytes;
     model->id_to_bytes.resize(h.vocab_size);
     for (uint32_t i = 0; i < h.vocab_size; ++i) {
-      if (cur + lens[i] > h.tok_size) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+      if (cur + lens[i] > h.tok_size) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       std::string tok(reinterpret_cast<const char*>(tok_ptr + cur), lens[i]);
       cur += lens[i];
       if (i >= kBaseVocabStart && !tok.empty()) {
@@ -2763,53 +2688,53 @@ SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_statu
     };
 
     if (!take_q8(h.vocab_size, h.d_model, model->tok_emb)) {
-      return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+      return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
     }
     model->layers.resize(h.n_layers);
     for (uint32_t l = 0; l < h.n_layers; ++l) {
       auto& lw = model->layers[l];
       lw.attn_norm = take_fp32(h.d_model);
-      if (!lw.attn_norm) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+      if (!lw.attn_norm) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       if (model->use_conv1d) {
         lw.local_conv = take_fp32(static_cast<size_t>(h.d_model) * conv_k);
-        if (!lw.local_conv) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        if (!lw.local_conv) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (!take_linear(h.d_model, h.d_model, lw.wq)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (!take_linear(model->kv_dim, h.d_model, lw.wk)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (!take_linear(model->kv_dim, h.d_model, lw.wv)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (!take_linear(h.d_model, h.d_model, lw.wo)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (model->use_qk_norm) {
         lw.q_norm = take_fp32(model->head_dim);
         lw.k_norm = take_fp32(model->head_dim);
-        if (!lw.q_norm || !lw.k_norm) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        if (!lw.q_norm || !lw.k_norm) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (model->use_value_residual && l > 0) {
         const float* alpha_p = take_fp32(1);
-        if (!alpha_p) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        if (!alpha_p) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
         lw.v_res_alpha = *alpha_p;
       }
       lw.ffn_norm = take_fp32(h.d_model);
-      if (!lw.ffn_norm) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+      if (!lw.ffn_norm) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       if (!take_linear(h.d_ff, h.d_model, lw.w_gate)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (!take_linear(h.d_ff, h.d_model, lw.w_up)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
       if (!take_linear(h.d_model, h.d_ff, lw.w_down)) {
-        return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+        return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
       }
     }
     model->final_norm = take_fp32(h.d_model);
-    if (!model->final_norm) return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+    if (!model->final_norm) return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
 
     uint32_t half = model->head_dim / 2;
     model->rope_cos.resize(static_cast<size_t>(h.max_seq_len) * half);
@@ -2830,6 +2755,84 @@ SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_statu
   return model.release();
 }
 
+extern "C" {
+
+SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
+  return sylm_model_load_mmap_ex(path, nullptr);
+}
+
+SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_status_t* out_status) {
+  auto fail = [&](sylm_load_status_t st) -> sylm_model_t* {
+    if (out_status) *out_status = st;
+    return nullptr;
+  };
+  if (!path || path[0] == '\0') return fail(SYLM_LOAD_UNREADABLE);
+  void* ptr = nullptr;
+  size_t fsize = 0;
+#if defined(_WIN32)
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+  if (wlen <= 0) return fail(SYLM_LOAD_UNREADABLE);
+  std::vector<wchar_t> wpath(static_cast<size_t>(wlen));
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wlen);
+  HANDLE hfile = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hfile == INVALID_HANDLE_VALUE) return fail(SYLM_LOAD_UNREADABLE);
+  LARGE_INTEGER li{};
+  if (!GetFileSizeEx(hfile, &li)) {
+    CloseHandle(hfile);
+    return fail(SYLM_LOAD_UNREADABLE);
+  }
+  if (li.QuadPart < 0 || static_cast<size_t>(li.QuadPart) < kHeaderSize) {
+    CloseHandle(hfile);
+    return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
+  }
+  fsize = static_cast<size_t>(li.QuadPart);
+  HANDLE hmap = CreateFileMappingW(hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  CloseHandle(hfile);
+  if (!hmap) {
+    DWORD err = GetLastError();
+    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
+      return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    }
+    return fail(SYLM_LOAD_UNREADABLE);
+  }
+  ptr = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+  CloseHandle(hmap);
+  if (!ptr) {
+    DWORD err = GetLastError();
+    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
+      return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    }
+    return fail(SYLM_LOAD_UNREADABLE);
+  }
+#else
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    if (errno == ENOMEM) return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    return fail(SYLM_LOAD_UNREADABLE);
+  }
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return fail(SYLM_LOAD_UNREADABLE);
+  }
+  if (st.st_size < 0 || static_cast<size_t>(st.st_size) < kHeaderSize) {
+    close(fd);
+    return fail(SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE);
+  }
+  fsize = static_cast<size_t>(st.st_size);
+  ptr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+  int mmap_errno = errno;
+  close(fd);
+  if (ptr == MAP_FAILED) {
+    if (mmap_errno == ENOMEM) return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    return fail(SYLM_LOAD_UNREADABLE);
+  }
+#endif
+
+  return sylm_model_from_mmap_ptr(ptr, fsize, out_status);
+}
+
 SYLM_API void sylm_model_free(sylm_model_t* model) { delete model; }
 
 SYLM_API sylm_session_t* sylm_session_create(const sylm_model_t* model) {
@@ -2840,7 +2843,7 @@ SYLM_API sylm_session_t* sylm_session_create_ex(
     const sylm_model_t* model,
     sylm_load_status_t* out_status) {
   if (!model) {
-    if (out_status) *out_status = SYLM_LOAD_INVALID_HEADER_OR_CORRUPT;
+    if (out_status) *out_status = SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE;
     return nullptr;
   }
   try {
