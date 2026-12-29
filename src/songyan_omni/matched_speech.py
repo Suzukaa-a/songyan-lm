@@ -97,4 +97,3 @@ def comparison(graph, logits, sizes, texts):
         usable = valid.view(-1, 2)
         accuracy = (right & usable).sum(0).float()/usable.sum(0).clamp_min(1)
     return loss, torch.cat([accuracy, valid.float().mean().reshape(1)])
-

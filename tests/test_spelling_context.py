@@ -81,4 +81,3 @@ def test_oral_mandarin_uses_context_even_if_the_conversation_expert_is_active():
     assert eligible(utterance,[1.,0.,0.,0.])
     assert not eligible(utterance,[.05,0.,.01,.94])
     assert not eligible("手机",[0.,1.,0.,0.])
-

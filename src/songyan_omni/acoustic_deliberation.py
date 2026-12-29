@@ -280,4 +280,3 @@ def apply_edits(ids, delta, tokens, threshold):
                 break
             out.append(tokens[i][k])
     return out
-

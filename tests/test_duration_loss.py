@@ -139,4 +139,3 @@ def test_joint_update_round_trip_preserves_token_history(tmp_path):
     torch.save(dict(step=1, spec=spec, updates={k: v.detach() for k, v in params.items()}), path)
     restored = adapted((original, None, []), path)[0]
     torch.testing.assert_close(scores(restored), scores(model))
-

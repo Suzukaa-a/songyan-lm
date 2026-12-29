@@ -117,4 +117,3 @@ if __name__ == "__main__":
         args.shared = path
         measure(args, cases)
         torch.cuda.empty_cache()
-

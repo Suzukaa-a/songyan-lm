@@ -164,4 +164,3 @@ def test_rare_speech_pieces_reach_the_keyboard_without_a_second_text_vocabulary(
     for code in (5,6,7,8,9,10,11,12,13,14):
         result.extend(variants[2*kept.index(code)+int(not result)])
     assert tok.decode(result) == "Westminster International 2023  Résumé"
-

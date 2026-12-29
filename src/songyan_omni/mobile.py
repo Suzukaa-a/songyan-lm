@@ -201,4 +201,3 @@ class MobileModel(nn.Module):
         width = max(map(len, prompts))
         x = torch.tensor([[0] * (width - len(p)) + p for p in prompts], device=self.embed.weight.device)
         return self.generate(self.embed(x), x.ne(0), speech=True, max_new=max_new, memory=memory)
-

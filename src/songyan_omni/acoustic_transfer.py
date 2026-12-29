@@ -77,4 +77,3 @@ class AcousticTransfer(nn.Module):
         weight = weight / weight.sum().clamp_min(1.)
         error, cosine = self.costs(students[row, step], phase, features)
         return (error * weight).sum(), (cosine.detach() * weight).sum()
-

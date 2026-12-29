@@ -255,4 +255,3 @@ if __name__ == "__main__":
     p.add_argument("--books", type=Path)
     p.add_argument("--batch", type=int, default=12)
     run(p.parse_args())
-

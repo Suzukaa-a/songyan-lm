@@ -108,4 +108,3 @@ class EnglishTransfer:
     def close(self):
         self.handle.remove()
         self.states = None
-

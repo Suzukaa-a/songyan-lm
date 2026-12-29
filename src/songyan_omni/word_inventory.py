@@ -38,4 +38,3 @@ def write_words(writer, root):
     writer.raw(struct.pack(f"<{len(offsets)}I", *offsets))
     writer.raw(data)
     print("Spelling counts", len(offsets)-1, "bytes", len(data)+4*len(offsets), flush=True)
-

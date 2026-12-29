@@ -186,4 +186,3 @@ if __name__ == "__main__":
     args = p.parse_args()
     args.shares = dict(zip(("cmn","csw","en","regional_cmn","yue"), args.shares, strict=True))
     run(args)
-

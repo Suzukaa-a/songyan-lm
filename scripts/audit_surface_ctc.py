@@ -77,4 +77,3 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=24)
     parser.add_argument("--count", type=int, default=384)
     run(parser.parse_args())
-

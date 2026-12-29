@@ -105,4 +105,3 @@ class ProjectedEncoder(nn.Module):
                 norm=target.float().square().mean(-1)
                 losses.append((error*mask[:,0]).sum()/(norm*mask[:,0]).sum().clamp_min(1.e-6))
         return self.out(x),mask,(torch.stack(losses) if losses else None)
-

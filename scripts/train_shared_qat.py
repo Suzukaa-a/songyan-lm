@@ -660,4 +660,3 @@ if __name__ == "__main__":
             args.validate_every == 0 or all((args.data, args.dev, args.fleurs, args.golden))):
         p.error("Supply the validation directories or use --validate-every 0 for separate scoring")
     run(args)
-

@@ -126,4 +126,3 @@ class ReducedDecoder(nn.Module):
         z = F.linear(self.final(h),tables[1],self.bias)
         zero = h.new_zeros(())
         return z,new_cache,(torch.stack(priors).mean() if priors else zero),(torch.stack(losses).mean() if losses else zero)
-

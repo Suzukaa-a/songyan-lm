@@ -118,4 +118,3 @@ def tap_loss(model, keys, aligned, text, alignment_weight):
     targets = ends[:, 1:].masked_fill(text.eq(0), -100)
     location = F.cross_entropy(cursor[:, :-1].flatten(0, 1), targets.flatten())
     return ce + alignment_weight*location, ce.detach(), location.detach()
-

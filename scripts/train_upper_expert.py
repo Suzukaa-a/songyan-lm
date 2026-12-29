@@ -181,4 +181,3 @@ if __name__ == "__main__":
     args.shares = (dict(cmn=10., csw=66., en=13., yue=6., regional_cmn=5.) if args.mode == "mixed"
                    else dict(cmn=7., csw=12., en=72., yue=5., regional_cmn=4.))
     train(args)
-

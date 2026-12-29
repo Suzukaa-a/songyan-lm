@@ -127,4 +127,3 @@ def objective(logits, lengths, targets, sizes, blank):
     per_unit = loss / sizes.to(loss.device)
     weights = (1.5 / per_unit.detach().clamp_min(1.5))
     return (weights * per_unit).mean()
-

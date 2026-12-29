@@ -59,4 +59,3 @@ if __name__ == "__main__":
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--per-split", type=int, default=0)
     recognize(p.parse_args())
-

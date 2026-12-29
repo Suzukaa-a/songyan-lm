@@ -124,4 +124,3 @@ int main(int argc,char** argv) {
   pack(f,rule,minimum);
   return std::fclose(f)==0 ? 0 : 1;
 }
-

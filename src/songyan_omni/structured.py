@@ -149,4 +149,3 @@ class TaskSensitivity:
     def close(self):
         for handle in self.handles:
             handle.remove()
-

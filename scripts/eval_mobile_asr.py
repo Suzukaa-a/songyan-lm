@@ -145,4 +145,3 @@ if __name__ == "__main__":
     if args.margin and args.beam == 1:
         parser.error("Pruning needs more than one path")
     run(args)
-

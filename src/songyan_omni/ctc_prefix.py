@@ -68,4 +68,3 @@ class FramePrefix:
         choice = F.pad(ids+1,(1,0)).gather(1,index)
         self.advance(native[choice+2])
         return choice
-

@@ -87,4 +87,3 @@ if __name__ == "__main__":
     source.add_argument("--speech", type=Path)
     ap.add_argument("--batch", type=int, default=24)
     evaluate(ap.parse_args())
-

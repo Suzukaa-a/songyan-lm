@@ -84,4 +84,3 @@ class ContextualPreference(nn.Module):
         final = (relative*self.text_gain - self.strength.clamp(.25,2.)*gaps
                  + self.prior[status] - self.prior[2])
         return final.masked_fill(~present, -1.e4)
-

@@ -152,4 +152,3 @@ class VocabularyCurriculum(PieceRecovery):
         self.stage += 1
         print("Retained", self.size, "rows at step", step, flush=True)
         return True
-

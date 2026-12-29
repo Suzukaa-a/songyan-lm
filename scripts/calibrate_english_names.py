@@ -329,4 +329,3 @@ if __name__=="__main__":
     if bool(args.golden) != bool(args.predictions):
         p.error("Specify both --golden and --predictions for final scoring")
     fit(args)
-

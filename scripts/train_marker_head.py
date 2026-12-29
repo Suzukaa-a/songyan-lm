@@ -234,4 +234,3 @@ if __name__ == "__main__":
     p.add_argument("--weight", type=float, default=0., help="Positive weight for reference-aligned training")
     p.add_argument("--preflight", action="store_true")
     run(p.parse_args())
-

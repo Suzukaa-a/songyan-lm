@@ -525,4 +525,3 @@ def test_late_speech_attention_matches_the_folded_int8_export(tmp_path):
     restored = torch.nn.functional.linear(row8(x), torch.from_numpy(codes*scales[:,None]),
                                            warm["tp_encoders.0.self_attn.linear_out.bias"])
     torch.testing.assert_close(trained, restored)
-

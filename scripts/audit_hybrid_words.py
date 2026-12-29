@@ -111,4 +111,3 @@ if __name__=="__main__":
     p.add_argument("--fleurs",type=Path)
     p.add_argument("--batch",type=int,default=24)
     evaluate(p.parse_args())
-

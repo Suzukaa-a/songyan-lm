@@ -133,4 +133,3 @@ class LanguageGate(torch.nn.Module):
             mass = logits.softmax(-1) - 1./3
             adjustment = (mass.unsqueeze(-1) * y[..., 3:].unflatten(-1, (3, -1))).sum(-2)
             return adjustment, logits
-

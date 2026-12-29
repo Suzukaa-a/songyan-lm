@@ -38,4 +38,3 @@ def test_mixed_words_can_cross_a_pause_without_receiving_two_edits():
     start,n,paths,edits = spans[0]
     assert (start,n,paths)==(5,5,[[7],[6]])
     assert edits==[1/3,0.]
-

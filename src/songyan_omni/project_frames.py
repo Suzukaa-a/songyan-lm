@@ -172,4 +172,3 @@ def project_tower(student,guide,batches,ridge=.008):
     z=augment(native@student.basis[-1])
     fit_out=fit(z.T@z,z.T@native,ridge)
     assign(student.out,(fit_out[:-1].T,fit_out[-1]))
-

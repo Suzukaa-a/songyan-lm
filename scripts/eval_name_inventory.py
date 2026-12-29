@@ -155,4 +155,3 @@ if __name__ == "__main__":
     if args.golden and (not args.model or not args.policy):
         parser.error("Specify a saved blind decode and one fixed policy for evaluation")
     evaluate(args)
-

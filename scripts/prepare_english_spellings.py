@@ -136,4 +136,3 @@ if __name__ == "__main__":
         names(args.tables, args.out)
     else:
         drafts(args)
-

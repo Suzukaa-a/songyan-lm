@@ -105,4 +105,3 @@ if __name__=="__main__":
     p.add_argument("--batch",type=int,default=12)
     p.add_argument("--preflight",action="store_true")
     run(p.parse_args())
-

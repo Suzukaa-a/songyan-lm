@@ -182,4 +182,3 @@ def restore_scales(net, reader, state, *, decoder=False):
             scale = learned_scales(scales, state["scales."+scale_key(name)])
             weight = group_codes(packed) * scale.float().unsqueeze(-1)
             layer.weight.copy_(weight.flatten(1))
-

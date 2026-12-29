@@ -228,4 +228,3 @@ if __name__ == "__main__":
     p.add_argument("--ridge", type=float, default=.035)
     p.add_argument("--seed", type=int, default=84137)
     run(p.parse_args())
-

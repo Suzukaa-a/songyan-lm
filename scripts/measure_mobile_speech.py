@@ -110,4 +110,3 @@ if __name__ == "__main__":
     measure(args.build, resources, args.recordings, args.tier)
     if args.compare_build:
         compare(args.compare_build, args.build, resources, args.recordings, args.tier)
-

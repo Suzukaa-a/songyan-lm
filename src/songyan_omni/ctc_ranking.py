@@ -297,4 +297,3 @@ class KeyRankingBatch:
         if prefix_weight:
             loss = loss + prefix_weight*prefix_pruning_loss(logps, positions, ids.size(1), selected)
         return loss
-

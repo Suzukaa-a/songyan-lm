@@ -232,4 +232,3 @@ def test_homophone_contrast_keeps_aliases_and_ignores_blank_and_english(device):
     assert (grad[:, 1:3] < 0).all() and (grad[:, 3] > 0).all()
     assert not grad[:, [0, 4, 5, 6]].any()
     assert not logits.grad[1].any() and not logits.grad[0, [1, 3]].any()
-

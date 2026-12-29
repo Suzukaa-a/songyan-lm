@@ -246,4 +246,3 @@ if __name__=="__main__":
             task.add_argument("--root",type=Path,required=True)
             task.add_argument("--conditions",nargs="+",required=True)
     run(p.parse_args())
-

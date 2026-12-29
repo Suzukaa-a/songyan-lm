@@ -98,4 +98,3 @@ if __name__ == "__main__":
     p.add_argument("--batch", type=int, default=18)
     p.add_argument("--per-split", type=int, default=0)
     evaluate(p.parse_args())
-

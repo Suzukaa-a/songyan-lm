@@ -196,4 +196,3 @@ if __name__ == "__main__":
     if not (args.reference or args.inspect or (args.native and args.model)):
         parser.error("Specify a native model pair or an official reference")
     validate(args)
-

@@ -129,4 +129,3 @@ if __name__ == "__main__":
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
     prepare(parser.parse_args())
-

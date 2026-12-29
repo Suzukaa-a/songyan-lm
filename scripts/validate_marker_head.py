@@ -96,4 +96,3 @@ if __name__ == "__main__":
             bank = dev_bank(args, draft, routes, head.indices(draft.speech.pieces))
             validate(head, draft.speech, bank, 0, True)
             validate(head, draft.speech, bank, checkpoint["step"], True, radius=args.radius)
-

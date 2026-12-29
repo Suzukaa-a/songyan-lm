@@ -144,4 +144,3 @@ if __name__ == "__main__":
     parser.add_argument("--long-readings", action="store_true",
                         help="Set the speaking rate for a connected training passage of about 27 seconds")
     main(parser.parse_args())
-

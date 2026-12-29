@@ -159,4 +159,3 @@ class SpeechSequence:
         results = [self.s.tokenizer.decode(collapse_path(p[:n], self.s.destination)).strip()
                    for p, n in zip(path.tolist(), sizes, strict=True)]
         return results, rounds, (hidden, queries, sizes)
-

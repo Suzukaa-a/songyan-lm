@@ -158,4 +158,3 @@ def test_phrase_scores_are_independent_of_the_batch_and_duplicate_options():
     assert hits == hits2 and n == n2 == 2
     loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
-

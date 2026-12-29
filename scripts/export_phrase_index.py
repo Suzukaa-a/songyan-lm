@@ -75,4 +75,3 @@ if __name__=="__main__":
     if args.min_count < 0 or (args.min_count and not args.articles):
         p.error("Choose a positive frequency with --articles or zero for public names only")
     build(args)
-

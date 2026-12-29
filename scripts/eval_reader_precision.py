@@ -133,4 +133,3 @@ if __name__ == "__main__":
     if args.unquantized and (args.activations or args.checkpoint):
         parser.error("The BF16 reference uses the original projected weights without mobile adapters")
     run(args)
-

@@ -300,4 +300,3 @@ if __name__ == "__main__":
     config = p.parse_args()
     config.shares = dict(zip(("cmn","csw","en","regional_cmn","yue"), config.shares, strict=True))
     run(config)
-

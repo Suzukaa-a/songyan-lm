@@ -148,4 +148,3 @@ class HomophoneLoss:
         picked = tokens.gather(1, scores.argmax(1, keepdim=True)).flatten()
         n = active.sum()
         return cost.sum() / n.clamp_min(1), (active & picked.eq(target)).sum(), n
-

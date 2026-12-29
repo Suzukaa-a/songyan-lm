@@ -82,4 +82,3 @@ if __name__ == "__main__":
     for name in ("tables", "lexicon", "out"):
         p.add_argument("--"+name, required=True, type=Path)
     build(p.parse_args())
-

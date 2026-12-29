@@ -75,4 +75,3 @@ if __name__ == "__main__":
         # Avoid second-pass review for short clips in the split arm.
         return native_texts(opts, args.model.resolve(), cases, review=None)[1]
     report(paired(groups(args), recognize))
-

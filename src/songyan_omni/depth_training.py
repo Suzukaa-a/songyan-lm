@@ -165,4 +165,3 @@ def train_reading(encoder, updates, tokenizer, lexicons, *, depth=46):
         states.append(result[0][:, 4:])
 
     return states, block(encoder, depth).register_forward_hook(capture)
-

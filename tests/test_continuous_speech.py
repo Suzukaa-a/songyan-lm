@@ -471,4 +471,3 @@ def test_english_turns_use_spoken_words_and_keep_unsupported_acronyms_out():
     assert stratum("turns", row, [10,8,2,1,3,3,2,0,2.2,.43]) is None
     short = dict(row, text="这个 A P I 已经换了。")
     assert stratum("switch", short, [7,0,0,0,1,0,2,2,.1,1.]) == "word"
-

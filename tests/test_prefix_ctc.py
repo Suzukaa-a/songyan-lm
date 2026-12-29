@@ -114,4 +114,3 @@ def test_causal_prefix_does_not_revise_an_earlier_tie():
         return torch.tensor([0., value]).expand(*prefix.shape, -1)
     path, _ = greedy_path(frames, torch.tensor([2]), torch.arange(2), near_tie)
     assert path.tolist() == [[1, 0]]
-

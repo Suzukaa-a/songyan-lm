@@ -126,4 +126,3 @@ class _Surface(torch.autograd.Function):
 
 def marginal(scores, sizes, graphs):
     return _Surface.apply(scores.contiguous().float(), sizes, graphs)
-

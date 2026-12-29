@@ -64,4 +64,3 @@ class PhoneContext(nn.Module):
 def read_keyboard(path):
     value = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     return value["model"]["net.embed_tokens.weight"], value["spec"]["decoder"], value["step"]
-

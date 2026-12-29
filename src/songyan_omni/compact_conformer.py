@@ -96,4 +96,3 @@ def fold_updates(encoder, state):
         a = factors[f"updates.{index}.a"].to(device=w.device, dtype=torch.float32)
         b = factors[f"updates.{index}.b"].to(device=w.device, dtype=torch.float32)
         w.copy_(torch.addmm(w.float(), b, a))
-

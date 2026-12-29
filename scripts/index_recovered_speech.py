@@ -78,4 +78,3 @@ if __name__ == "__main__":
     if bool(opts.common_voice) != bool(opts.metadata):
         parser.error("Specify --metadata and --common-voice together for extra Common Voice recordings")
     prepare(opts)
-

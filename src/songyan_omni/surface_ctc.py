@@ -192,4 +192,3 @@ def sum_paths(scores, graph):
         alpha = torch.stack([alpha[p].logsumexp(0) for p in graph.predecessors])+row[:len(graph.labels)]
     total = alpha[graph.predecessors[graph.end]].logsumexp(0)
     return torch.where(total < -1.e25, total.new_tensor(float("inf")), -total)
-

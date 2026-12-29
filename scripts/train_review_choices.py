@@ -165,4 +165,3 @@ if __name__=="__main__":
     p.add_argument("--lr",type=float,default=.00012)
     p.add_argument("--temperature",type=float,default=1.6)
     run(p.parse_args())
-

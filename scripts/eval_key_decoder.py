@@ -110,4 +110,3 @@ if __name__ == "__main__":
         for i in range(0,len(rows),args.batch):
             for item in predict(net, chars, rows[i:i+args.batch], args.width):
                 print(json.dumps(item,ensure_ascii=False),file=f)
-

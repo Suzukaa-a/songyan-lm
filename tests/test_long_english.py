@@ -129,4 +129,3 @@ def test_acoustic_update_folds_before_bfloat_rounding():
         actual = merged(wave)
         expected = frozen(wave)
     torch.testing.assert_close(actual.float(), expected.float(), atol=.01, rtol=.015)
-

@@ -50,4 +50,3 @@ if __name__ == "__main__":
     rows = load_clips(options.golden, context=True)
     for directory in options.predictions:
         profile(rows, directory)
-

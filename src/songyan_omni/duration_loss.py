@@ -176,4 +176,3 @@ def lexical_margin(gold, rival, sizes):
     delta = gold-rival
     keep = (gold.detach()/sizes.to(gold.device)<.85) & (delta.detach().abs()<12.)
     return (F.softplus(1.+delta)*keep).sum()/keep.sum().clamp_min(1), keep
-

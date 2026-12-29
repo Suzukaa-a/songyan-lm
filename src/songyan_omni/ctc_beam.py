@@ -98,4 +98,3 @@ def path_likelihoods(logits, sizes, owners, paths):
     targets = torch.tensor([i for p in paths for i in position_targets(p)], dtype=torch.long, device=device)
     return -ctc_loss(probs.transpose(0, 1).contiguous(), targets, [sizes[i] for i in owners],
                      list(map(len, paths)), reduction="none")
-

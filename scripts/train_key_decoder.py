@@ -143,4 +143,3 @@ if __name__ == "__main__":
     parser.add_argument("--alignment", type=float, default=.15)
     parser.add_argument("--preflight", action="store_true")
     train(parser.parse_args())
-

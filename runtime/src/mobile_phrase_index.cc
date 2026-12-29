@@ -146,4 +146,3 @@ bool PhraseIndex::correct(std::string& text, uint32_t samples, const Pronunciati
   return changed;
 }
 }  // namespace songyan::mobile
-

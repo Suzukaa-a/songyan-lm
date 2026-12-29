@@ -41,4 +41,3 @@ def test_first_word_uses_only_the_live_audio_and_matches_training():
     torch.testing.assert_close(live(audio), initial)
     audio[0, :lengths[0]] = audio[1, :lengths[0]]
     assert not torch.allclose(live(audio)[0], initial[0])
-

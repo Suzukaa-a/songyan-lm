@@ -118,4 +118,3 @@ if __name__ == "__main__":
     cfg = p.parse_args()
     cfg.shares = dict(zip(("cmn", "csw", "en", "regional_cmn", "yue"), cfg.shares, strict=True))
     run(cfg)
-

@@ -159,4 +159,3 @@ def project(student,keyboard,guide,batches,ridge=.006):
     out=solve("end")@original[2:].T
     student.output_delta.copy_(out[:-1].T-shared[2:])
     student.bias.copy_(out[-1])
-

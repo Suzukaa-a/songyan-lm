@@ -84,4 +84,3 @@ def from_factors(key, original, target, saved):
         return original
     factors = saved["model"][f"factors.{index}"].to(original)
     return blend(original,target.to(original),factors)
-

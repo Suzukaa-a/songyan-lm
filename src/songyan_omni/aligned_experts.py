@@ -134,4 +134,3 @@ def upcycle(dense, samples, config):
     layer = AlignedExperts(samples.size(-1), **config).to(device=samples.device, dtype=samples.dtype)
     layer.initialize(dense, shared, groups, router)
     return layer, capture
-

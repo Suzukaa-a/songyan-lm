@@ -128,4 +128,3 @@ if __name__=="__main__":
     parser.add_argument("--english",type=int,default=68000)
     parser.add_argument("--mandarin",type=int,default=24000)
     main(parser.parse_args())
-

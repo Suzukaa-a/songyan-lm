@@ -278,4 +278,3 @@ class HanContrast:
 
         costs = F.softplus(total(self.competitors) - total(self.positive))
         return (confidence*costs).sum()/confidence.sum().clamp_min(1.)
-

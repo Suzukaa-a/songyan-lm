@@ -96,4 +96,3 @@ if __name__=="__main__":
         p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--compare",type=Path,nargs="*",default=[])
     audit(p.parse_args())
-

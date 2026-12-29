@@ -70,4 +70,3 @@ if __name__=="__main__":
         p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--decodes",type=Path,nargs="+",required=True)
     run(p.parse_args())
-

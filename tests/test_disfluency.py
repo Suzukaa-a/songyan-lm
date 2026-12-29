@@ -62,4 +62,3 @@ def test_sustained_sound_cannot_duplicate_an_existing_syllable():
     raw[0, [3, 7, 8, 9], 1] = torch.tensor([12., 6., 10., 7.])
     bank = separated(candidates(scores, ids), raw, ids, [11])
     assert choose(bank, raw, ids)[0, :11].tolist() == [0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0]
-

@@ -62,4 +62,3 @@ def language_loss(outputs, labels, local):
     each = F.binary_cross_entropy_with_logits(frames, z[:, None].clamp_min(0).expand_as(frames), reduction="none")
     dense = (each*active).sum(1)/active.sum(1).clamp_min(1)
     return F.binary_cross_entropy_with_logits(scores, y) + .3*dense.mean()
-

@@ -201,4 +201,3 @@ if __name__ == "__main__":
     if opts.beam_only and opts.beam == 1 and not opts.phonetic_cost:
         ap.error("Select at least two paths for beam-only decoding")
     evaluate(opts)
-

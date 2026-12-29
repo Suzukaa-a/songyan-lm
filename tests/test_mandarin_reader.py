@@ -398,4 +398,3 @@ def test_omission_compares_the_same_suffix_without_moving_audio_or_following_rec
     empty = torch.nn.functional.cross_entropy(scores[:1], end[1:])
     assert count == 1
     torch.testing.assert_close(risk, torch.sigmoid((intact-empty)/1.5))
-

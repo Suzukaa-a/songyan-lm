@@ -142,4 +142,3 @@ if __name__=="__main__":
     if args.golden and (not args.model or args.margin is None):
         p.error("Hold the selection criterion fixed for blind evaluation")
     run(args)
-

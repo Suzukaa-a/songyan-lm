@@ -47,4 +47,3 @@ class EncoderDepth:
         taps = tuple(self.keep.index(i) for i in model.net.cfg.audio_fusion_layers)
         model.net.cfg = replace(model.net.cfg, audio_fusion_layers=taps)
         model.spec["decoder"] = asdict(model.net.cfg)
-

@@ -308,4 +308,3 @@ class AedStudent(nn.Module):
                 break
         rows = torch.stack(generated,dim=1).tolist()
         return [self.keyboard.tok.decode(r).strip() for r in rows], [EOS_ID not in r for r in rows]
-

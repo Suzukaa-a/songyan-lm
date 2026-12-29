@@ -217,4 +217,3 @@ def per_utterance_kl(before, after, lengths):
     active = times[None] < torch.as_tensor(lengths, device=before.device)[:, None]
     tokens = ((1-p[..., 0].exp())*active).sum(-1).clamp_min(3.)
     return ((divergence*active).sum(-1)/tokens).clamp_min(0.)
-

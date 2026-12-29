@@ -1,0 +1,79 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-yaml
+        exclude: \.dict\.yaml$
+      - id: check-json
+
+  - repo: local
+    hooks:
+      - id: py-compile
+        name: Python syntax check (py_compile)
+        entry: python3 -m py_compile
+        language: system
+        files: ^(src|scripts|eval)/.*\.py$
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check
+        language: system
+        files: ^(src|scripts|eval)/.*\.py$
+      - id: cmake-and-cpp-hygiene
+        name: CMake and C++ hygiene check (runtime/)
+        entry: |
+          python3 -c '
+          import pathlib, sys
+          errs = []
+          for arg in sys.argv[1:]:
+              p = pathlib.Path(arg)
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  errs.append(f"{arg}: contains NUL byte")
+                  continue
+              try:
+                  txt = raw.decode("utf-8")
+              except UnicodeDecodeError as exc:
+                  errs.append(f"{arg}: invalid UTF-8 ({exc})")
+                  continue
+              if "\r" in txt:
+                  errs.append(f"{arg}: contains CRLF line endings")
+              if p.name == "CMakeLists.txt":
+                  depth = 0
+                  in_str = False
+                  esc = False
+                  for lineno, line in enumerate(txt.splitlines(), 1):
+                      for ch in line:
+                          if esc:
+                              esc = False
+                              continue
+                          if ch == "\\" and in_str:
+                              esc = True
+                              continue
+                          if ch == "\"":
+                              in_str = not in_str
+                              continue
+                          if not in_str:
+                              if ch == "#":
+                                  break
+                              if ch == "(":
+                                  depth += 1
+                              elif ch == ")":
+                                  depth -= 1
+                                  if depth < 0:
+                                      errs.append(f"{arg}:{lineno}: unmatched )")
+                                      depth = 0
+                  if in_str:
+                      errs.append(f"{arg}: unclosed double quote")
+                  if depth != 0:
+                      errs.append(f"{arg}: unbalanced parentheses (depth={depth})")
+                  if "cmake_minimum_required" not in txt or "project(" not in txt:
+                      errs.append(f"{arg}: missing cmake_minimum_required or project()")
+          if errs:
+              print("\n".join(errs), file=sys.stderr)
+              sys.exit(1)
+          '
+        language: system
+        files: ^runtime/(CMakeLists\.txt|(src|include|tests)/.*\.(cc|cpp|cxx|h|hpp))$

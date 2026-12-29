@@ -123,4 +123,3 @@ if __name__ == "__main__":
     p.add_argument("--lr", type=float, default=.002)
     p.set_defaults(additional=None, shares=dict(cmn=22., csw=35., en=24., regional_cmn=6., yue=13.))
     run(p.parse_args())
-

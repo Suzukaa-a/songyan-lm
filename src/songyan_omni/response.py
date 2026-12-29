@@ -59,4 +59,3 @@ def freeze_speech_rows(grad):
     grad[IME_HZ_ID+1:30].zero_()
     grad[BYTE_OFFSET:PHONETIC_START].zero_()
     grad[RESERVED_START:].zero_()
-

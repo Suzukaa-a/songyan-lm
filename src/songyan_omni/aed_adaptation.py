@@ -167,4 +167,3 @@ def load_speech_adapter(model, path, encoder, calibration):
     result.eval().requires_grad_(False)
     print("Restored speech adapter",state["step"],spec["last_layers"],spec["rank"],flush=True)
     return result
-

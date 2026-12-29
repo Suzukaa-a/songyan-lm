@@ -164,4 +164,3 @@ if __name__ == "__main__":
     parser.add_argument("--preflight", action="store_true")
     parser.set_defaults(min_seconds=0.)
     run(parser.parse_args())
-

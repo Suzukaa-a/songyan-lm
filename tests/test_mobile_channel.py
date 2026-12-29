@@ -281,4 +281,3 @@ def test_real_opus_keeps_unaligned_recordings_in_sync():
     x = np.pad(decoded, 160)
     lag = np.argmax([wave @ x[i:i+len(wave)] for i in range(321)])-160
     assert abs(lag) <= 8
-

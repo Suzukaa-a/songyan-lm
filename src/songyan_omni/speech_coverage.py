@@ -61,4 +61,3 @@ def replay_turns(stream, count, exposure):
     for items, seed in pending:
         call = (stream.root, items, seed, stream.noise)
         stream.future.append((items, stream.pool.apply_async(stream.unpack, (call,))))
-

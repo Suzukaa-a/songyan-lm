@@ -141,4 +141,3 @@ def calibrate_encoder(speech, root, bits):
         for layer, tensor in zip(layers, result, strict=True):
             layer.weight.copy_(tensor)
         print("Calibrated", len(layers), tuple(shape), flush=True)
-

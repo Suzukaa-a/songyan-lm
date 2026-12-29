@@ -86,4 +86,3 @@ if __name__ == "__main__":
     for key in ("pool","acoustic","base","router","expert","golden","fleurs"):
         p.add_argument("--"+key,required=True,type=Path)
     run(p.parse_args())
-

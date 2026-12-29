@@ -79,4 +79,3 @@ if __name__ == "__main__":
     for name in ("pool", "speech", "acoustic", "base", "router", "mixed", "english"):
         p.add_argument("--"+name, type=Path, required=name not in ("mixed", "english"))
     run(p.parse_args())
-

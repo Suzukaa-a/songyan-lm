@@ -20,4 +20,3 @@ def test_recheck_the_boundary_after_joining():
     right = "Maria visited Oxford alongside Thomas."
     assert not held.is_leaked(left)[0] and not held.is_leaked(right)[0]
     assert not list(windows(f"{left} {right}", held, low=9))
-

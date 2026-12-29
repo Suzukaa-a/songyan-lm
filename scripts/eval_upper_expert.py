@@ -133,4 +133,3 @@ if __name__ == "__main__":
     p.add_argument("--modes", nargs="+", choices=["normal", "general", "always-mixed", "always-english"],
                    default=["normal"])
     run(p.parse_args())
-

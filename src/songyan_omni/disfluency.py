@@ -101,4 +101,3 @@ def separated(cache, raw, ids, sizes, radius=4):
     _, at = F.max_pool1d(margin, 5, stride=1, padding=2, return_indices=True)
     live = live & (at == torch.arange(blank.size(1), device=blank.device))
     return scores, live, other, tokens
-
