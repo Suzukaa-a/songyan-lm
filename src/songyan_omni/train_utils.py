@@ -40,6 +40,7 @@ from songyan_omni.eval_isolator import (
     EvalIsolator,
     is_blacklisted_source,
     normalize_for_isolation,
+    uses_qwen_asr_transcript,
 )
 from songyan_omni.model import QuESTLinear, SongyanOmniV10
 from songyan_omni.tokenizer import VOCAB_SIZE
@@ -903,31 +904,38 @@ class AcousticAugmenter:
         kind = str(rng.choice(["pink", "rumble", "clicks", "hum"]))
         return _synth_noise(length, self.sr, kind, rng)
 
-    def generate_silence_negative(self, rng: np.random.Generator) -> np.ndarray:
-        """Generate realistic 0.8..5.5s silence / quiet room-tone (50%) or loud ambient nonspeech (50%, -24..-10 dBFS)."""
+    def generate_silence_negative(
+        self,
+        rng: np.random.Generator,
+        *,
+        loud_prob: float = 0.50,
+    ) -> np.ndarray:
+        """Generate realistic 0.8..5.5s silence / quiet room-tone or loud ambient nonspeech (-24..-10 dBFS).
+
+        When `loud_prob == 0.0` (e.g. Clean-First stage), emits only near-digital silence and quiet
+        room-tone (-65..-24 dBFS) so short utterances are not crushed into premature `<eos>`.
+        """
         dur = float(rng.uniform(0.8, 5.5))
         n = int(dur * self.sr)
-        mode = float(rng.random())
-        if mode < 0.20:
-            # Near-digital silence + tiny MEMS thermal floor (-65..-45 dBFS)
-            amp = 10.0 ** (float(rng.uniform(-65.0, -45.0)) / 20.0)
-            return (rng.standard_normal(n).astype(np.float32) * amp)
-        if mode < 0.50:
-            # Quiet room tone / light ambient noise (-45..-24 dBFS)
+        lp = max(0.0, min(1.0, float(loud_prob)))
+        if float(rng.random()) >= lp:
+            # Quiet branch: 40% digital thermal floor (-65..-45 dBFS), 60% quiet room tone (-45..-24 dBFS)
+            if float(rng.random()) < 0.40:
+                amp = 10.0 ** (float(rng.uniform(-65.0, -45.0)) / 20.0)
+                return rng.standard_normal(n).astype(np.float32) * amp
             seg = self._sample_noise_segment(n, rng)
             amp = 10.0 ** (float(rng.uniform(-45.0, -24.0)) / 20.0)
             return np.clip(seg * amp, -0.95, 0.95).astype(np.float32)
-        if mode < 0.80:
-            # Loud street / cafe / MUSAN babble & ambient non-speech (-24..-10 dBFS, covers stress regime!)
+        # Loud nonspeech branch: 60% street/cafe/babble, 20% clicks, 20% rumble
+        loud_mode = float(rng.random())
+        if loud_mode < 0.60:
             seg = self._sample_noise_segment(n, rng)
             amp = 10.0 ** (float(rng.uniform(-24.0, -10.0)) / 20.0)
             return np.clip(seg * amp, -0.95, 0.95).astype(np.float32)
-        if mode < 0.90:
-            # Keyboard taps / phone handling clicks (-26..-12 dBFS)
+        if loud_mode < 0.80:
             seg = _synth_noise(n, self.sr, "clicks", rng)
             amp = 10.0 ** (float(rng.uniform(-26.0, -12.0)) / 20.0)
             return np.clip(seg * amp, -0.95, 0.95).astype(np.float32)
-        # Loud low-frequency rumble / HVAC hum (-26..-12 dBFS)
         seg = _synth_noise(n, self.sr, "rumble", rng)
         amp = 10.0 ** (float(rng.uniform(-26.0, -12.0)) / 20.0)
         return np.clip(seg * amp, -0.95, 0.95).astype(np.float32)
@@ -953,10 +961,14 @@ class AcousticAugmenter:
         active = 0
         max_active = 3
 
-        # 1. Speed perturbation (pitch-preserving WSOLA; keep extreme >1.65x rare at 3%)
+        # 1. Speed perturbation (pitch-preserving WSOLA; keep short <1.2s clips intelligible & extreme >1.65x rare)
+        is_short_real = len(x) < int(1.2 * self.sr)
         r_spd = float(rng.random())
         if active < max_active and r_spd < 0.28:
-            if r_spd < 0.16:
+            if is_short_real:
+                # Mirror augment_speech_paired guard: never apply 1.65-2.05x speedup to <1.2s clips.
+                speed = float(rng.uniform(0.85, 1.25))
+            elif r_spd < 0.16:
                 speed = float(rng.uniform(1.10, 1.45))
             elif r_spd < 0.25:
                 speed = float(rng.uniform(0.75, 0.92))
@@ -1247,6 +1259,8 @@ class ShardedSpeechCorpus:
         exclude_sources: Sequence[str] = (),
         exclude_anneal_sources: Sequence[str] = (),
         csw_boost: float = 1.0,
+        en_boost: float = 1.0,
+        source_weight_mults: dict[str, float] | None = None,
         pool_min_clips: int = 200,
         small_anneal_decay: float = 0.05,
         seed: int = 20261214,
@@ -1256,6 +1270,12 @@ class ShardedSpeechCorpus:
         self.exclude_sources = tuple(s.strip().lower() for s in exclude_sources if s and s.strip())
         self.exclude_anneal_sources = tuple(s.strip().lower() for s in exclude_anneal_sources if s and s.strip())
         self.csw_boost = max(1.0, float(csw_boost))
+        self.en_boost = max(1.0, float(en_boost))
+        self.source_weight_mults = {
+            str(k).strip().lower(): max(0.0, float(v))
+            for k, v in (source_weight_mults or {}).items()
+            if str(k).strip()
+        }
         self.pool_min_clips = max(0, int(pool_min_clips))
         self.small_anneal_decay = max(0.0, float(small_anneal_decay))
         self.zoengjyutgaai_max_share = zoengjyutgaai_max_share
@@ -1295,7 +1315,7 @@ class ShardedSpeechCorpus:
                 self.stats["dropped_missing_tar"] += 1
                 return
             source = str(row.get("source") or row.get("dataset") or tar_path.stem).strip()
-            if is_blacklisted_source(source):
+            if is_blacklisted_source(source) or uses_qwen_asr_transcript(row):
                 self.stats["dropped_leaked"] += 1
                 return
             if self.exclude_sources:
@@ -1330,6 +1350,8 @@ class ShardedSpeechCorpus:
                         return
             aid = str(row.get("id", row.get("audio_id", "")))
             leaked, _ = isolator.is_leaked(txt, source_tag=source, audio_id=aid)
+            if row.get("original_id") in isolator.audio_ids:
+                leaked = True
             if leaked:
                 self.stats["dropped_leaked"] += 1
                 return
@@ -1350,6 +1372,7 @@ class ShardedSpeechCorpus:
             rec = {
                 "tar": str(tar_path),
                 "member": str(row["member"]),
+                "duration": float(row.get("duration") or row.get("dur") or 0),
                 "text": txt,
                 "lang": lang,
                 "source": source,
@@ -1362,7 +1385,7 @@ class ShardedSpeechCorpus:
                 self.stats["synth_indexed"] += 1
 
             # Collect hotword candidates for cross-utterance distractors
-            if len(self.hotword_bank) < 8000 and (h_int % 17 == 0):
+            if not is_val and len(self.hotword_bank) < 8000 and (h_int % 17 == 0):
                 self.hotword_bank.extend(extract_hotwords_from_text(txt, max_words=2))
 
             if is_val:
@@ -1617,6 +1640,13 @@ class ShardedSpeechCorpus:
                 base_w *= 0.85
             elif self.csw_boost > 1.0 and ("csw" in k):
                 base_w *= self.csw_boost
+            elif self.en_boost > 1.0 and meta["lang"] == "en":
+                base_w *= self.en_boost
+            if self.source_weight_mults:
+                k_low = k.lower()
+                for sub, mult in self.source_weight_mults.items():
+                    if sub in k_low:
+                        base_w *= mult
 
             # Enforce max_draws repeat cap in BOTH normal SFT and clean annealing:
             # synthetic hard-mutes at 0.0; capped real sources decay (0.25x SFT / small_anneal_decay in annealing).

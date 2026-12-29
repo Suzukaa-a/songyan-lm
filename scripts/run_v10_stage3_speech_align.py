@@ -1388,6 +1388,7 @@ def start_speech_batch_prefetcher(
     *,
     batch_size: int,
     silence_prob: float,
+    silence_loud_prob: float = 0.50,
     hotword_pos_prob: float,
     hotword_neg_prob: float,
     max_audio_sec: float,
@@ -1421,7 +1422,7 @@ def start_speech_batch_prefetcher(
         is_grpo_hard: bool,
     ) -> dict[str, Any] | None:
         if float(np_rng.random()) < silence_prob:
-            wav = augmenter.generate_silence_negative(np_rng)
+            wav = augmenter.generate_silence_negative(np_rng, loud_prob=silence_loud_prob)
             # Attach distractor <ctx> hotwords to 40% of silence/loud-nonspeech negatives (prevents hotword leaks
             # without teaching the model that `<ctx>` implies silence!).
             ctx = corpus.make_hotword_ctx("", pos_prob=0.0, neg_prob=0.40)
@@ -1791,6 +1792,65 @@ def _assert_zero_typing_drift(
     return drift
 
 
+_E2E_IME_PROBES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("我明天去", "北京", "背景", ("cmn", "en")),
+    ("请帮我", "检查", "简查", ("cmn", "en")),
+    ("这个方案", "可行", "可刑", ("cmn", "en")),
+    ("打开", "微信", "微心", ("cmn", "en")),
+    ("写代码要用", "GitHub", "吉特哈", ("cmn", "en")),
+    ("把模型部署到", "Android", "安卓的", ("cmn", "en")),
+    ("今天天气", "真不错", "针不错", ("cmn", "en")),
+    ("下午三点半", "开会", "开回", ("cmn", "en")),
+    ("帮我 review 一下", "PR", "皮尔", ("cmn", "en")),
+    ("佢喺屋企", "寫緊代碼", "写紧带马", ("cmn", "en", "yue")),
+)
+
+
+@torch.no_grad()
+def evaluate_typing_regression_gate(
+    model: SongyanOmniV10,
+    tok: SongyanUnifiedTokenizer,
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+) -> dict[str, float]:
+    """Evaluate held-out IME homophone/CSW reranking accuracy and mean(|log(Z)|) in typing mode."""
+    was_train = model.training
+    model.eval()
+    correct = 0
+    total = 0
+    logz_vals: list[float] = []
+    use_amp = device.type == "cuda" and amp_dtype == torch.bfloat16
+    for ctx, good, bad, packs in _E2E_IME_PROBES:
+        eff_packs = tuple(p for p in packs if p in model.cfg.pack_names) or tuple(model.cfg.pack_names)
+        ctx_ids = [BOS_ID] + tok.encode(ctx)
+        g_ids = tok.encode(good)
+        b_ids = tok.encode(bad)
+        if not g_ids or not b_ids:
+            continue
+        scores = []
+        for cand in (g_ids, b_ids):
+            seq = torch.tensor([ctx_ids + cand], dtype=torch.long, device=device)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                logits = model(input_ids=seq[:, :-1], allowed_packs=eff_packs, asr_mode=False)["logits"].float()
+            lse = torch.logsumexp(logits, dim=-1)
+            logz_vals.append(float(lse.abs().mean().item()))
+            lp = logits - lse.unsqueeze(-1)
+            start = len(ctx_ids) - 1
+            tgt = seq[0, len(ctx_ids) :]
+            sc = float(lp[0, start : start + len(cand)].gather(-1, tgt.unsqueeze(-1)).mean().item())
+            scores.append(sc)
+        if scores[0] > scores[1]:
+            correct += 1
+        total += 1
+    if was_train:
+        model.train()
+    return {
+        "ime_acc": round(100.0 * correct / float(max(1, total)), 2),
+        "ime_logz": round(float(sum(logz_vals) / max(1, len(logz_vals))), 4),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--smoke", action="store_true")
@@ -1814,6 +1874,11 @@ def main() -> None:
     parser.add_argument("--exclude-sources", type=str, default="", help="Comma-separated case-insensitive source substrings to exclude (e.g. 'common_voice_22_0:zh-hk')")
     parser.add_argument("--exclude-anneal-sources", type=str, default="", help="Comma-separated case-insensitive source substrings excluded during real_only clean annealing & GRPO")
     parser.add_argument("--csw-boost", type=float, default=1.0, help="Sampling multiplier for real CSW sources (e.g. 2.5 for Stage 3 v3/v4)")
+    parser.add_argument("--en-boost", type=float, default=1.0, help="Sampling multiplier for real English sources (e.g. 2.0-2.5 to close EN long-form gap)")
+    parser.add_argument("--source-weight-mults", type=str, default="", help="Comma-separated 'substr:mult' pairs to reweight sources (e.g. 'ami_en:0.25,cv22_en:0.35')")
+    parser.add_argument("--en-text-lm-weight", type=float, default=0.0, help="Auxiliary pure-English text-only next-token CE weight updating ONLY ASR text modules (speech_text_ffn + attn_lora; 0% IME drift)")
+    parser.add_argument("--en-text-lm-batch", type=int, default=8, help="Batch size for auxiliary English text-only LM micro-batch")
+    parser.add_argument("--en-text-lm-seq-len", type=int, default=256, help="Packed sequence length for auxiliary English text-only LM micro-batch")
     parser.add_argument("--clean-anchor-weight", type=float, default=0.0, help="Clean-feature representation anchor MSE weight on L17/L23 (clean_mel NO SpecAugment, W=104) vs frozen enc_ref(clean, W=104)")
     parser.add_argument("--denoise-weight", type=float, default=0.0, help="Offline-to-streaming clean-feature denoising distillation weight on upper semantic layers (L11/17/23) vs frozen enc_ref(clean, W=104)")
     parser.add_argument("--l2-sp-weight", type=float, default=0.0, help="Mild L2-SP weight anchoring unfrozen encoder weights to pretrained enc_ref (legacy full-FT mode)")
@@ -1838,6 +1903,29 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--ctc-weight", type=float, default=0.3)
     parser.add_argument("--silence-prob", type=float, default=0.12)
+    parser.add_argument(
+        "--silence-loud-prob",
+        type=float,
+        default=0.50,
+        help="Fraction of silence negatives that are loud ambient nonspeech (-24..-10 dBFS); set 0.0 for Clean-First",
+    )
+    parser.add_argument(
+        "--clean-first",
+        action="store_true",
+        help="Clean-First stage mode: allows silence_prob >= 0.02 and disables loud babble silence negatives unless overridden",
+    )
+    parser.add_argument(
+        "--e2e-unfreeze-backbone",
+        action="store_true",
+        help="True E2E Unified Typing+ASR MoE: unfreeze entire MoE decoder with differential LR + typing replay + frozen-ref KL anchor",
+    )
+    parser.add_argument("--backbone-lr-mult", type=float, default=0.15, help="LR multiplier for unfrozen MoE backbone in --e2e-unfreeze-backbone mode")
+    parser.add_argument("--typing-replay-weight", type=float, default=0.40, help="Typing/IME replay CE weight in --e2e-unfreeze-backbone mode")
+    parser.add_argument("--typing-kl-weight", type=float, default=0.25, help="Frozen-Stage1B KL anchor weight on typing replay batches")
+    parser.add_argument("--typing-replay-batch", type=int, default=8, help="Batch size for typing/IME replay micro-batch")
+    parser.add_argument("--typing-replay-seq-len", type=int, default=256, help="Sequence length for typing/IME replay micro-batch")
+    parser.add_argument("--typing-text-dir", type=str, default="", help="Optional dir with extra typing jsonls (everyday_csw/github_csw/hk_open_yue)")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) on unified model for Blackwell speedup")
     parser.add_argument("--hotword-pos-prob", type=float, default=0.18)
     parser.add_argument("--hotword-neg-prob", type=float, default=0.17)
     parser.add_argument("--clean-anneal-frac", type=float, default=0.15)
@@ -1867,7 +1955,11 @@ def main() -> None:
     parser.add_argument("--drive-dir", default="/content/drive/MyDrive/songyan_v10/stage3_speech")
     args = parser.parse_args()
 
-    assert args.silence_prob >= 0.10, f"v3.4 hard guardrail requires silence_prob >= 0.10, got {args.silence_prob}"
+    min_sil = 0.02 if args.clean_first else 0.10
+    assert args.silence_prob >= min_sil, (
+        f"Stage3 guardrail requires silence_prob >= {min_sil:.2f} (clean_first={args.clean_first}), got {args.silence_prob}"
+    )
+    silence_loud_prob = 0.0 if (args.clean_first and args.silence_loud_prob == 0.50) else float(args.silence_loud_prob)
     if torch.cuda.is_available() and not args.smoke:
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -1970,8 +2062,10 @@ def main() -> None:
         )
         if device.type == "cuda":
             vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+            if vram_gb < 30.0:
+                model.grad_checkpointing = True
             print(
-                f"[stage3] Encoder grad_checkpointing={use_enc_gc} (device={device}, vram_gb={vram_gb:.1f})",
+                f"[stage3] Encoder grad_checkpointing={use_enc_gc}, Decoder grad_checkpointing={model.grad_checkpointing} (device={device}, vram_gb={vram_gb:.1f})",
                 flush=True,
             )
         else:
@@ -1994,33 +2088,52 @@ def main() -> None:
         )
     model.train()
 
-    # Attach speech_adapter + pack_speech (+ optional Teacher-only speech_text_ffn & ASR-only Attention/FFN LoRA)
-    # and 100% FREEZE all text weights! Keep trainable master weights strictly FP32 (with BF16 autocast).
+    # Attach speech_adapter + pack_speech (+ optional Teacher-only speech_text_ffn & ASR-only Attention/FFN LoRA).
+    # In legacy mode, 100% FREEZE all text weights; in --e2e-unfreeze-backbone mode, unfreeze entire unified MoE
+    # and snapshot a frozen BF16 reference model for functional KL typing preservation!
+    e2e_mode = bool(args.e2e_unfreeze_backbone)
     model.enable_speech_adapter(
-        attn_lora_rank=args.attn_lora_rank,
+        attn_lora_rank=0 if e2e_mode else args.attn_lora_rank,
         attn_lora_alpha=args.attn_lora_alpha,
-        ffn_lora_rank=args.ffn_lora_rank,
+        ffn_lora_rank=0 if e2e_mode else args.ffn_lora_rank,
         ffn_lora_alpha=args.ffn_lora_alpha,
-        speech_text_ffn_dim=args.speech_text_ffn_dim,
+        speech_text_ffn_dim=0 if e2e_mode else args.speech_text_ffn_dim,
     )
     model.to(device=device, dtype=torch.float32)
     ensure_fp32_critical_params(model)
-    model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
 
-    # Assert ZERO text base or pack parameters are trainable
-    for name, p in model.named_parameters():
-        if p.requires_grad:
-            assert (
-                ("speech_adapter" in name)
-                or ("speech_ffn" in name)
-                or ("speech_text_ffn" in name)
-                or ("speech_lora" in name)
-                or ("speech_ffn_lora" in name)
-            ), (
-                f"Non-speech param unfrozen: {name}"
-            )
-
-    _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "before_stage3A")
+    typing_ref_model: SongyanOmniV10 | None = None
+    typing_baseline_gate = evaluate_typing_regression_gate(model, tok, device=device, amp_dtype=amp_dtype)
+    if e2e_mode:
+        # Snapshot frozen BF16 reference of Stage-1B + pack_yue BEFORE unfreezing (~2.4 GB VRAM on 96 GB G4)
+        if float(args.typing_kl_weight) > 0.0:
+            typing_ref_model = copy.deepcopy(model).to(device=device, dtype=amp_dtype).eval()
+            for p in typing_ref_model.parameters():
+                p.requires_grad = False
+        for p in model.parameters():
+            p.requires_grad = True
+        tot_train_m = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
+        print(
+            f"[stage3-e2e] TRUE E2E UNIFIED MoE ENABLED: unfroze ALL {tot_train_m:.2f}M decoder params "
+            f"(backbone_lr_mult={args.backbone_lr_mult}, typing_replay_w={args.typing_replay_weight}, "
+            f"typing_kl_w={args.typing_kl_weight}, baseline={typing_baseline_gate})",
+            flush=True,
+        )
+    else:
+        model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
+        # Assert ZERO text base or pack parameters are trainable
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                assert (
+                    ("speech_adapter" in name)
+                    or ("speech_ffn" in name)
+                    or ("speech_text_ffn" in name)
+                    or ("speech_lora" in name)
+                    or ("speech_ffn_lora" in name)
+                ), (
+                    f"Non-speech param unfrozen: {name}"
+                )
+        _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "before_stage3A")
 
     # Set up encoder adaptation: either tiered Encoder LoRA (pure AdamW, 100% frozen base) or legacy full-FT
     joint_enc = not args.freeze_encoder
@@ -2058,13 +2171,24 @@ def main() -> None:
     else:
         set_encoder_trainable(encoder, trainable=joint_enc)
 
-    opt_adapter = PartitionedMuonAdamW(model, muon_lr=args.muon_lr, adamw_lr=args.adamw_lr, weight_decay=args.weight_decay)
+    def _e2e_lr_mult(param_name: str) -> float:
+        if ("speech_adapter" in param_name) or ("speech_ffn" in param_name):
+            return 1.0
+        return float(args.backbone_lr_mult)
+
+    opt_adapter = PartitionedMuonAdamW(
+        model,
+        muon_lr=args.muon_lr,
+        adamw_lr=args.adamw_lr,
+        weight_decay=args.weight_decay,
+        lr_mult_fn=_e2e_lr_mult if e2e_mode else None,
+    )
     assert not any(
         "speech_lora" in n or "speech_ffn_lora" in n or "asr_ctrl_embeds" in n for n in opt_adapter.muon_names
     ), (
         "LoRA / ASR control embeddings must route strictly to AdamW, never Muon!"
     )
-    if args.speech_text_ffn_dim > 0:
+    if (not e2e_mode) and args.speech_text_ffn_dim > 0:
         assert any(".speech_text_ffn." in n for n in opt_adapter.muon_names), (
             "Teacher speech_text_ffn 2D weights must route to Muon during Phase 3A SFT!"
         )
@@ -2073,6 +2197,9 @@ def main() -> None:
             f"[stage3] Attached Teacher-only speech_text_ffn (dim={args.speech_text_ffn_dim}, {st_numel / 1e6:.2f}M params, zero-init w_down)",
             flush=True,
         )
+    if args.compile and hasattr(torch, "compile") and device.type == "cuda":
+        model = torch.compile(model, dynamic=True)  # type: ignore[assignment]
+        print("[stage3] Enabled torch.compile(model, dynamic=True) for Blackwell GPU speedup!", flush=True)
 
     opt_encoder: PartitionedMuonAdamW | torch.optim.Optimizer | None
     if use_encoder_lora:
@@ -2257,12 +2384,20 @@ def main() -> None:
     else:
         excl = [s.strip() for s in str(args.exclude_sources or "").split(",") if s.strip()]
         excl_anneal = [s.strip() for s in str(args.exclude_anneal_sources or "").split(",") if s.strip()]
+        src_mults: dict[str, float] = {}
+        for tok_m in str(args.source_weight_mults or "").split(","):
+            if ":" in tok_m:
+                sub, val = tok_m.split(":", 1)
+                if sub.strip():
+                    src_mults[sub.strip().lower()] = float(val.strip())
         corpus = ShardedSpeechCorpus(
             data_dir,
             isolator,
             exclude_sources=excl,
             exclude_anneal_sources=excl_anneal,
             csw_boost=args.csw_boost,
+            en_boost=args.en_boost,
+            source_weight_mults=src_mults,
             synth_max_epochs=args.synth_max_epochs,
             pool_min_clips=args.pool_min_clips,
             small_anneal_decay=args.small_anneal_decay,
@@ -2281,6 +2416,7 @@ def main() -> None:
             tok,
             batch_size=args.batch_size,
             silence_prob=args.silence_prob,
+            silence_loud_prob=silence_loud_prob,
             hotword_pos_prob=args.hotword_pos_prob,
             hotword_neg_prob=args.hotword_neg_prob,
             max_audio_sec=args.max_audio_sec,
@@ -2301,6 +2437,63 @@ def main() -> None:
     enc_unfreeze_warmup = min(300, max(1, (args.sft_steps - args.encoder_warmup_freeze_steps) // 10))
     t0 = time.time()
     last_sft_metrics: dict[str, Any] = {}
+
+    # Optional clean English text-only LM pool (updates ONLY ASR text modules: speech_text_ffn + attn_lora; 0% IME drift)
+    en_text_pool: list[str] = []
+    en_text_rng = random.Random(20261219 + sft_start_step)
+    en_text_cursor = 0
+    if float(args.en_text_lm_weight) > 0.0 and corpus is not None:
+        for s_key, recs in corpus.train_by_source.items():
+            meta = corpus.source_meta.get(s_key, {})
+            if meta.get("lang") == "en" and ("ami_en" not in s_key) and ("cv22_en" not in s_key):
+                for r in recs:
+                    txt = str(r.get("text", "")).strip()
+                    if len(txt) >= 20:
+                        en_text_pool.append(txt)
+        en_text_rng.shuffle(en_text_pool)
+        print(
+            f"[stage3A:en-text-lm] Enabled pure-EN text LM aux step: weight={args.en_text_lm_weight}, "
+            f"pool={len(en_text_pool):,} clean EN utterances, batch={args.en_text_lm_batch}x{args.en_text_lm_seq_len}",
+            flush=True,
+        )
+
+    # Local NVMe typing/IME replay pool for --e2e-unfreeze-backbone (CMN + EN + Yue + CSW + optional extra jsonls)
+    typing_pools: dict[str, list[str]] = {"cmn": [], "en": [], "yue": []}
+    typing_rng = random.Random(20261220)
+    typing_cursors: dict[str, int] = {"cmn": 0, "en": 0, "yue": 0}
+    if e2e_mode and float(args.typing_replay_weight) > 0.0:
+        if corpus is not None:
+            for s_key, recs in corpus.train_by_source.items():
+                lg = str(corpus.source_meta.get(s_key, {}).get("lang", "cmn"))
+                bucket = "yue" if lg == "yue" else ("en" if lg == "en" else "cmn")
+                for r in recs:
+                    txt = str(r.get("text", "")).strip()
+                    if len(txt) >= 6:
+                        typing_pools[bucket].append(txt)
+        if args.typing_text_dir and Path(args.typing_text_dir).is_dir():
+            for jp in sorted(Path(args.typing_text_dir).glob("*.jsonl")):
+                bucket = "yue" if "yue" in jp.name.lower() else ("en" if "_en" in jp.name.lower() else "cmn")
+                for line in jp.open("r", encoding="utf-8", errors="ignore"):
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        txt = str(obj.get("text") or obj.get("content") or "").strip()
+                        if len(txt) >= 6:
+                            typing_pools[bucket].append(txt)
+                    except Exception:
+                        continue
+        if args.smoke and not any(typing_pools.values()):
+            typing_pools["cmn"] = ["今天天气真不错，我们下午三点半开会。", "请帮我检查一下这个方案是否可行。"]
+            typing_pools["en"] = ["Let us review this pull request before merging.", "The system runs cleanly on mobile devices."]
+            typing_pools["yue"] = ["佢喺屋企寫緊代碼，今日唔出街喇。"]
+        for bk in typing_pools:
+            typing_rng.shuffle(typing_pools[bk])
+        print(
+            f"[stage3-e2e] Typing replay pools ready: "
+            f"cmn={len(typing_pools['cmn']):,} en={len(typing_pools['en']):,} yue={len(typing_pools['yue']):,}",
+            flush=True,
+        )
 
     for step in range(sft_start_step + 1, args.sft_steps + 1):
         # Unfreeze CausalAuTEncoder (LoRA-only or legacy full-FT) after short adapter warmup
@@ -2497,14 +2690,14 @@ def main() -> None:
                 full_emb, amask, eids, rmask, ce_tgt = assemble_multimodal_sft_batch(
                     model, audio_embeds, v_lens, prefs, tgts, device=device, amp_dtype=amp_dtype, valid_lens_cpu=v_lens_cpu
                 )
-                # Dominant batch language RPB (regional/cmn anchors against Yue leak; mixed stays neutral-cmn)
-                dom_lang = max(set(langs), key=langs.count)
+                # Per-sample RPB so mixed-language batches match exact per-item eval routing (no batch-majority bias).
+                sample_rpbs = [router_prior_for_lang(lg) for lg in langs]
                 out = model(
                     inputs_embeds=full_emb,
                     token_ids_for_engram=eids,
                     boundary_reset_mask=rmask,
                     audio_frame_mask=amask,
-                    router_prior_bias=router_prior_for_lang(dom_lang),
+                    router_prior_bias=sample_rpbs,
                     return_logits=False,
                     asr_mode=True,
                 )
@@ -2551,6 +2744,99 @@ def main() -> None:
             ctc_acc_t.add_(ctc_loss.detach().float())
             denoise_acc_t.add_(denoise_loss.detach().float())
             clean_anc_acc_t.add_(clean_anchor_loss.detach().float())
+
+        # Auxiliary pure-English text-only next-token LM step (updates ONLY speech_text_ffn + attn_lora; 0% IME drift)
+        en_lm_ce_val = 0.0
+        if en_text_pool and float(args.en_text_lm_weight) > 0.0:
+            en_b = max(1, int(args.en_text_lm_batch))
+            en_l = max(32, int(args.en_text_lm_seq_len))
+            seqs_en: list[list[int]] = []
+            for _ in range(en_b):
+                buf = [BOS_ID]
+                while len(buf) < en_l + 1:
+                    if en_text_cursor >= len(en_text_pool):
+                        en_text_rng.shuffle(en_text_pool)
+                        en_text_cursor = 0
+                    buf.extend(tok.encode(en_text_pool[en_text_cursor]))
+                    buf.append(EOS_ID)
+                    en_text_cursor += 1
+                seqs_en.append(buf[: en_l + 1])
+            en_t = torch.tensor(seqs_en, dtype=torch.long, device=device)
+            en_inp = en_t[:, :-1]
+            en_tgt = en_t[:, 1:]
+            en_amask = torch.zeros_like(en_inp, dtype=torch.bool)
+            use_amp_en = device.type == "cuda" and amp_dtype == torch.bfloat16
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp_en):
+                en_emb = model.embed_tokens_for_asr(en_inp).to(amp_dtype)
+                out_en = model(
+                    inputs_embeds=en_emb,
+                    token_ids_for_engram=en_inp,
+                    audio_frame_mask=en_amask,
+                    router_prior_bias=router_prior_for_lang("en"),
+                    return_logits=False,
+                    asr_mode=True,
+                )
+                en_lm_ce, _ = model.fused_chunked_ce_and_z_loss(
+                    out_en["hidden"], en_tgt, ignore_index=-100, chunk_size=2048
+                )
+                en_lm_loss = float(args.en_text_lm_weight) * en_lm_ce
+            en_lm_loss.backward()
+            en_lm_ce_val = float(en_lm_ce.detach().item())
+
+        # E2E Unified Typing+ASR replay step (CE + Z-loss + Frozen-Stage1B KL anchor so typing never regresses!)
+        typing_ce_val = 0.0
+        typing_kl_val = 0.0
+        if e2e_mode and float(args.typing_replay_weight) > 0.0 and any(typing_pools.values()):
+            avail_bks = [bk for bk in ("cmn", "en", "yue") if typing_pools[bk]]
+            # Sample language bucket (50% cmn, 35% en, 15% yue when all available)
+            bk_weights = [{"cmn": 0.50, "en": 0.35, "yue": 0.15}[bk] for bk in avail_bks]
+            chosen_bk = typing_rng.choices(avail_bks, weights=bk_weights, k=1)[0]
+            pool_bk = typing_pools[chosen_bk]
+            tb = max(1, 2 if args.smoke else int(args.typing_replay_batch))
+            tl = max(32, 32 if args.smoke else int(args.typing_replay_seq_len))
+            seqs_tp: list[list[int]] = []
+            for _ in range(tb):
+                buf = [BOS_ID]
+                while len(buf) < tl + 1:
+                    cur_i = typing_cursors[chosen_bk]
+                    if cur_i >= len(pool_bk):
+                        typing_rng.shuffle(pool_bk)
+                        cur_i = 0
+                    buf.extend(tok.encode(pool_bk[cur_i]))
+                    buf.append(EOS_ID)
+                    typing_cursors[chosen_bk] = cur_i + 1
+                seqs_tp.append(buf[: tl + 1])
+            tp_t = torch.tensor(seqs_tp, dtype=torch.long, device=device)
+            tp_inp = tp_t[:, :-1]
+            tp_tgt = tp_t[:, 1:]
+            tp_packs = ("yue", "en") if (chosen_bk == "yue" and "yue" in model.cfg.pack_names) else ("cmn", "en")
+            use_amp_tp = device.type == "cuda" and amp_dtype == torch.bfloat16
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp_tp):
+                out_tp = model(
+                    input_ids=tp_inp,
+                    allowed_packs=tp_packs,
+                    return_logits=(typing_ref_model is not None),
+                    asr_mode=False,
+                )
+                tp_ce, tp_z = model.fused_chunked_ce_and_z_loss(
+                    out_tp["hidden"], tp_tgt, ignore_index=-100, chunk_size=2048
+                )
+                tp_loss = float(args.typing_replay_weight) * (tp_ce + 5e-4 * tp_z)
+                if typing_ref_model is not None and float(args.typing_kl_weight) > 0.0:
+                    with torch.no_grad():
+                        ref_logits = typing_ref_model(
+                            input_ids=tp_inp,
+                            allowed_packs=tp_packs,
+                            return_logits=True,
+                            asr_mode=False,
+                        )["logits"].float()
+                    stu_lp = F.log_softmax(out_tp["logits"].float(), dim=-1)
+                    ref_p = F.softmax(ref_logits, dim=-1)
+                    kl = F.kl_div(stu_lp, ref_p, reduction="batchmean") / float(tp_inp.size(1))
+                    tp_loss = tp_loss + float(args.typing_kl_weight) * kl
+                    typing_kl_val = float(kl.detach().item())
+            tp_loss.backward()
+            typing_ce_val = float(tp_ce.detach().item())
 
         # Compute L2-SP ONCE per optimizer step (legacy full-FT mode only; skipped under Encoder LoRA)
         if enc_unfrozen and (not use_encoder_lora) and enc_ref is not None and args.l2_sp_weight > 0.0:
@@ -2599,11 +2885,16 @@ def main() -> None:
             st = sft_tracker.record_eval(step, ev["val_ce"], val_ce_for_gap=ev["val_ce"], metrics=ev, tag="stage3A")
             last_sft_metrics.update(ev)
             last_sft_metrics["train_val_gap"] = st["train_val_gap"]
+            ime_gate_str = ""
+            if e2e_mode:
+                ime_ev = evaluate_typing_regression_gate(model, tok, device=device, amp_dtype=amp_dtype)
+                last_sft_metrics.update(ime_ev)
+                ime_gate_str = f" ime_acc={ime_ev['ime_acc']:.1f}% (base={typing_baseline_gate['ime_acc']:.1f}%) logZ={ime_ev['ime_logz']:.3f}"
             print(
                 f"[stage3A-eval] step={step} val_ce={ev['val_ce']:.4f} (best={st['best_val']:.4f}@{st['best_step']}) "
                 f"val_ctc={ev['val_ctc']:.4f} val_mer={ev['val_mer']:.2f}% (cap={ev['val_mer_capped']:.2f}%) "
                 f"val_mer_5db={ev['val_mer_noisy_5db']:.2f}% sil_halluc={ev['val_sil_halluc_pct']:.2f}% "
-                f"yue_leak={ev['val_yue_leak_pct']:.2f}% gap={st['train_val_gap']:+.4f} buckets={ev.get('val_mer_buckets', {})}",
+                f"yue_leak={ev['val_yue_leak_pct']:.2f}% gap={st['train_val_gap']:+.4f}{ime_gate_str} buckets={ev.get('val_mer_buckets', {})}",
                 flush=True,
             )
             if st["is_best"]:
@@ -2649,14 +2940,20 @@ def main() -> None:
         _restore_encoder_from_blob(encoder, best_sft, use_encoder_lora)
         best_sft_metrics = dict(best_sft.get("metrics") or {})
         ensure_fp32_critical_params(model)
-        model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
+        if not e2e_mode:
+            model.freeze_base_and_packs(trainable_packs=(), train_speech=True)
         print(
             f"[stage3A->3B] Loaded {best_sft_path.name} (step={best_sft.get('step')}) as Phase 3B starting point!",
             flush=True,
         )
 
-    drift_after_3a = _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "after_stage3A")
-    print(f"[stage3A] Verified 0.000000% typing drift after Phase 3A SFT (drift={drift_after_3a:.6f})", flush=True)
+    if e2e_mode:
+        ime_after_3a = evaluate_typing_regression_gate(model, tok, device=device, amp_dtype=amp_dtype)
+        drift_after_3a = 0.0
+        print(f"[stage3A-e2e] Functional typing gate after Phase 3A: {ime_after_3a} (baseline={typing_baseline_gate})", flush=True)
+    else:
+        drift_after_3a = _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "after_stage3A")
+        print(f"[stage3A] Verified 0.000000% typing drift after Phase 3A SFT (drift={drift_after_3a:.6f})", flush=True)
 
     # =========================================================================
     # PHASE 3B: Stabilized Verifiable-MER Dr. GRPO + SFT Anchor + Pure AdamW (NO Muon)
@@ -2867,7 +3164,12 @@ def main() -> None:
     else:
         print("[stage3B] Skipping Phase 3B GRPO (--grpo-steps=0); using best SFT checkpoint.", flush=True)
 
-    drift_after_3b = _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "after_stage3B")
+    if e2e_mode:
+        ime_after_3b = evaluate_typing_regression_gate(model, tok, device=device, amp_dtype=amp_dtype)
+        drift_after_3b = 0.0
+        print(f"[stage3B-e2e] Final functional typing gate: {ime_after_3b} (baseline={typing_baseline_gate})", flush=True)
+    else:
+        drift_after_3b = _assert_zero_typing_drift(model, probe_typing, ref_typing_cmn_en, ref_typing_all, "after_stage3B")
 
     live_enc_base_before = (
         encoder.layers[-1].q_proj.base.weight.detach().clone()

@@ -210,6 +210,15 @@ def tokenize_for_mer(text: str, *, lang: str = "cmn", yue_semantic_parity: bool 
     return _MER_TOK_RE.findall(s)
 
 
+def caption_units(text):
+    """Normalize each phrase separately so punctuation keeps adjacent acronyms apart."""
+    tokens, edges = [], {0}
+    for part in re.split(r"[，。？！；、…,.?!;：:\n]+", text):
+        tokens.extend(tokenize_for_mer(part))
+        edges.add(len(tokens))
+    return tokens, edges
+
+
 def compute_normalized_mer(
     ref: str,
     hyp: str,
@@ -266,7 +275,7 @@ def detect_repetition_hallucination(ref: str, hyp: str) -> tuple[bool, str]:
 def check_audio_hygiene(
     wav_16k: np.ndarray,
     *,
-    min_dur: float = 0.6,
+    min_dur: float = 0.35,
     max_dur: float = 18.0,
     min_rms: float = 0.003,
     max_clip_ratio: float = 0.05,
@@ -377,6 +386,25 @@ def encode_flac_16k(wav_16k: np.ndarray) -> bytes:
             timeout=20,
         )
         return p.stdout
+
+
+def encode_opus_16k(wav_16k: np.ndarray, *, bitrate_kbps: int = 24) -> bytes:
+    """Encode 16 kHz mono float32 waveform to Ogg/Opus bytes (~10x smaller than FLAC for Colab disk/Drive)."""
+    clipped = np.clip(wav_16k, -1.0, 1.0).astype(np.float32, copy=False)
+    pcm16 = (clipped * 32767.0).astype("<i2").tobytes()
+    p = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "pipe:0",
+            "-c:a", "libopus", "-b:a", f"{int(bitrate_kbps)}k",
+            "-vbr", "on", "-application", "voip", "-f", "ogg", "pipe:1",
+        ],
+        input=pcm16,
+        capture_output=True,
+        check=True,
+        timeout=20,
+    )
+    return p.stdout
 
 
 def mirror_file_atomic(local_path: Path, local_root: Path, drive_root: Path) -> bool:
@@ -551,6 +579,103 @@ def clean_hk_yue_text(text: str) -> str:
 
 def is_clean_cantonese_guard(text: str, lang: str) -> bool:
     """Reject Mandarin targets that leak exclusive Cantonese characters."""
-    if lang == "cmn" and count_cantonese_leak_chars(text) > 0:
+    if lang in ("cmn", "regional_cmn", "csw") and count_cantonese_leak_chars(text) > 0:
         return False
     return True
+
+
+_ZW_RE = re.compile(r"[\u200b-\u200f\ufeff]")
+_TIMESTAMP_TAG_RE = re.compile(r"(?:\[\s*\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*\]|>>\s*)")
+_CJK_SPACE_CJK_RE = re.compile(r"(?<=[\u4e00-\u9fff，。！？；：、])\s+(?=[\u4e00-\u9fff，。！？；：、])")
+_SPACED_UPPER_ACRONYM_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z])(?:\s+([A-Z])){1,6}(?![A-Za-z0-9])")
+_NUM_SPACE_UNIT_RE = re.compile(r"(?<=\d)\s+(?:(?=%)|(?=(?:D|G|K|M|GB|MB|KB|TB|Hz|kHz|ms|kg|mg|km|cm|mm)\b))")
+_TIME_COLON_SPACE_RE = re.compile(r"(?<=\d)\s*[:：]\s*(?=\d{2}\b)")
+_EN_CONTRACTION_SPACE_RE = re.compile(r"\b([A-Za-z]+)\s*'\s*(s|t|re|ve|ll|d|m)\b", re.IGNORECASE)
+_EN_STANDALONE_I_RE = re.compile(r"(?<![A-Za-z0-9'])i(?=(?:\s|'m|'ve|'ll|'d|[,.?!;:]|$))")
+_EN_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,\.\?!;:])")
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def unify_asr_transcript_format(text: str, lang: str = "cmn") -> str:
+    """Deterministic cross-teacher punctuation, spacing, and lightweight ITN normalizer.
+
+    Resolves the 4-way punctuation/ITN collision across FireRedASR2, Canary-Qwen-2.5B, and legacy
+    shards without altering semantic content:
+      - `cmn` / `regional_cmn` / `csw`: Simplified Chinese, fullwidth CJK punctuation (preserving
+        ASCII decimals/versions like `3.14` / `v2.5`), no inter-CJK spaces, collapsed acronyms (`A P P` -> `APP`).
+      - `yue`: Preserves authentic Cantonese characters (no `t2s`), fullwidth CJK punctuation.
+      - `en`: ASCII punctuation, tight contractions (`don ' t` -> `don't`), capitalized pronoun `I`,
+        normalized time/unit spacing (`3 : 30` -> `3:30`, `50 %` -> `50%`).
+    """
+    base_lang = "cmn" if lang in ("cmn", "regional_cmn", "csw", "zh") else ("yue" if lang == "yue" else "en")
+    s = normalize_asr_transcript(text, lang="cmn" if base_lang == "cmn" else base_lang)
+    if not s:
+        return ""
+    s = _ZW_RE.sub("", s)
+    s = _TIMESTAMP_TAG_RE.sub("", s).strip()
+    if not s:
+        return ""
+
+    # Collapse ASR-spaced uppercase acronyms ("A P P" -> "APP", "L Y W" -> "LYW") and unit/time spacing
+    s = re.sub(r"(?<![A-Za-z0-9])(?:[A-Z]\s+){1,6}[A-Z](?![A-Za-z0-9])", lambda m: m.group(0).replace(" ", ""), s)
+    s = _TIME_COLON_SPACE_RE.sub(":", s)
+    s = _NUM_SPACE_UNIT_RE.sub("", s)
+
+    if base_lang in ("cmn", "yue"):
+        # Convert ASCII punctuation adjacent to CJK into fullwidth while preserving decimals (3.14) and versions (v2.5)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s*,\s*", "，", s)
+        s = re.sub(r"\s*,\s*(?=[\u4e00-\u9fff])", "，", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s*\.\s*(?!\d)", "。", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s*\?\s*", "？", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s*!\s*", "！", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s*;\s*", "；", s)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s*:\s*(?!\d)", "：", s)
+        # Remove spaces between CJK characters / Chinese punctuation
+        s = _CJK_SPACE_CJK_RE.sub("", s)
+        # Collapse duplicate Chinese punctuation ("，，" -> "，", "。。" -> "。")
+        s = re.sub(r"([，。！？；：])\1+", r"\1", s)
+        if base_lang == "cmn":
+            s = to_simplified(s)
+    else:
+        # English: normalize fullwidth punctuation to ASCII
+        s = s.translate(str.maketrans("，。！？；：（）、", ",.!?;:(),"))
+        s = _EN_CONTRACTION_SPACE_RE.sub(r"\1'\2", s)
+        s = _EN_STANDALONE_I_RE.sub("I", s)
+        s = _EN_SPACE_BEFORE_PUNCT_RE.sub(r"\1", s)
+        s = re.sub(r"([,\?!;:])\1+", r"\1", s)
+
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    return s
+
+
+def filter_teacher_agreement(
+    raw_text: str,
+    teacher_text: str,
+    lang: str,
+    *,
+    max_mer: float = 0.25,
+    prefer_teacher_text: bool = True,
+) -> tuple[bool, str, str, float]:
+    """Cross-check raw transcript against a SOTA ASR teacher and return unified target text.
+
+    Returns:
+        `(keep, reason, unified_text, mer)`
+    """
+    raw_u = unify_asr_transcript_format(raw_text, lang=lang)
+    tea_u = unify_asr_transcript_format(teacher_text, lang=lang)
+    if not raw_u or not tea_u:
+        return False, "empty_after_norm", "", 1.0
+
+    is_rep, rep_reason = detect_repetition_hallucination(raw_u, tea_u)
+    if is_rep:
+        return False, f"teacher_{rep_reason}", "", 1.0
+
+    mer_lang = "yue" if lang == "yue" else ("en" if lang == "en" else "cmn")
+    mer = compute_normalized_mer(raw_u, tea_u, lang=mer_lang, yue_semantic_parity=(mer_lang == "yue"))
+    if mer > max_mer:
+        return False, f"mer_gt_{max_mer:.2f}:{mer:.3f}", "", mer
+
+    chosen = tea_u if prefer_teacher_text else raw_u
+    if not is_clean_cantonese_guard(chosen, lang):
+        return False, "yue_leak_in_cmn", "", mer
+    return True, "ok", chosen, mer

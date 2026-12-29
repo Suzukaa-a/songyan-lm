@@ -20,11 +20,12 @@ Core architectural invariants (locked v3.1):
 from __future__ import annotations
 
 import math
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from .config import SongyanOmniConfig
 from .tokenizer import AUDIO_END_ID, AUDIO_START_ID, BOS_ID, BYTE_OFFSET, CTC_BLANK_ID, PHONETIC_START
@@ -889,7 +890,7 @@ class TwoTierFP32Router(nn.Module):
         self,
         h: torch.Tensor,
         allowed_packs: Optional[Sequence[str]] = None,
-        prior_bias: Optional[dict[str, float]] = None,
+        prior_bias: Optional[dict[str, float] | Sequence[dict[str, float]]] = None,
     ) -> tuple[list[str], torch.Tensor, torch.Tensor]:
         """Compute FP32 router logits and probabilities over active packs.
 
@@ -912,12 +913,24 @@ class TwoTierFP32Router(nn.Module):
         logits = torch.matmul(h.float(), w_fp32) / self.temperature + b_fp32  # [B, T, P]
 
         if prior_bias:
-            bias_vec = torch.tensor(
-                [float(prior_bias.get(n, 0.0)) for n in active_names],
-                device=logits.device,
-                dtype=torch.float32,
-            )
-            logits = logits + bias_vec
+            if isinstance(prior_bias, dict):
+                bias_vec = torch.tensor(
+                    [float(prior_bias.get(n, 0.0)) for n in active_names],
+                    device=logits.device,
+                    dtype=torch.float32,
+                )
+                logits = logits + bias_vec
+            else:
+                # Per-sample router prior bias [B, 1, P] so mixed-language batches match per-item eval routing.
+                assert len(prior_bias) == logits.size(0), (
+                    f"Per-sample prior_bias length {len(prior_bias)} != batch size {logits.size(0)}"
+                )
+                bias_mat = torch.tensor(
+                    [[float(pb.get(n, 0.0)) for n in active_names] for pb in prior_bias],
+                    device=logits.device,
+                    dtype=torch.float32,
+                ).unsqueeze(1)
+                logits = logits + bias_mat
 
         probs = F.softmax(logits, dim=-1)
         return active_names, probs, logits
@@ -1044,7 +1057,7 @@ class SongyanOmniBlock(nn.Module):
         boundary_reset_mask: Optional[torch.Tensor] = None,
         audio_frame_mask: Optional[torch.Tensor] = None,
         allowed_packs: Optional[Sequence[str]] = None,
-        router_prior_bias: Optional[dict[str, float]] = None,
+        router_prior_bias: Optional[dict[str, float] | Sequence[dict[str, float]]] = None,
         kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         conv_state: Optional[torch.Tensor] = None,
         v0: Optional[torch.Tensor] = None,
@@ -1398,6 +1411,7 @@ class SongyanOmniV10(nn.Module):
         self.register_buffer("rope_sin", sin, persistent=False)
 
         self.speech_adapter: Optional[StreamingMultiLayerAudioAdapter] = None
+        self.grad_checkpointing: bool = False
         if with_speech_adapter:
             self.enable_speech_adapter()
 
@@ -1537,7 +1551,7 @@ class SongyanOmniV10(nn.Module):
         boundary_reset_mask: Optional[torch.Tensor] = None,
         audio_frame_mask: Optional[torch.Tensor] = None,
         allowed_packs: Optional[Sequence[str]] = None,
-        router_prior_bias: Optional[dict[str, float]] = None,
+        router_prior_bias: Optional[dict[str, float] | Sequence[dict[str, float]]] = None,
         kv_caches: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
         conv_states: Optional[list[Optional[torch.Tensor]]] = None,
         top_k: Optional[int] = None,
@@ -1570,27 +1584,97 @@ class SongyanOmniV10(nn.Module):
         router_stats_all: list[dict[str, torch.Tensor]] = []
         v0: Optional[torch.Tensor] = None
 
+        use_ckpt = self.grad_checkpointing and self.training and kv_caches is None and conv_states is None
         for i, layer in enumerate(self.layers):
             kv_i = None if kv_caches is None else kv_caches[i]
             conv_i = None if conv_states is None else conv_states[i]
-            x_streams, new_kv, new_conv, v_raw, r_stats = layer(
-                x_streams=x_streams,
-                cos=self.rope_cos,
-                sin=self.rope_sin,
-                token_ids=token_ids_for_engram,
-                engram_prev_ids=engram_prev_ids,
-                boundary_reset_mask=boundary_reset_mask,
-                audio_frame_mask=audio_frame_mask,
-                allowed_packs=allowed_packs,
-                router_prior_bias=router_prior_bias,
-                kv_cache=kv_i,
-                conv_state=conv_i,
-                v0=v0,
-                top_k=eff_top_k,
-                asr_mode=eff_asr_mode,
-                position_ids=position_ids,
-                key_padding_mask=key_padding_mask,
-            )
+            if use_ckpt:
+                _an_box: list[Any] = []
+                if i == 0:
+                    def _ckpt_l0(
+                        _x: torch.Tensor,
+                        _layer: SongyanOmniBlock = layer,
+                        _box: list[Any] = _an_box,
+                    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                        xs, _, _, vr, rs = _layer(
+                            x_streams=_x,
+                            cos=self.rope_cos,
+                            sin=self.rope_sin,
+                            token_ids=token_ids_for_engram,
+                            engram_prev_ids=engram_prev_ids,
+                            boundary_reset_mask=boundary_reset_mask,
+                            audio_frame_mask=audio_frame_mask,
+                            allowed_packs=allowed_packs,
+                            router_prior_bias=router_prior_bias,
+                            kv_cache=None,
+                            conv_state=None,
+                            v0=None,
+                            top_k=eff_top_k,
+                            asr_mode=eff_asr_mode,
+                            position_ids=position_ids,
+                            key_padding_mask=key_padding_mask,
+                        )
+                        if not _box:
+                            _box.append(rs["active_names"])
+                        return xs, vr, rs["probs"]
+
+                    x_streams, v_raw, probs_i = torch.utils.checkpoint.checkpoint(
+                        _ckpt_l0, x_streams, use_reentrant=False
+                    )
+                else:
+                    def _ckpt_li(
+                        _x: torch.Tensor,
+                        _v0: torch.Tensor,
+                        _layer: SongyanOmniBlock = layer,
+                        _box: list[Any] = _an_box,
+                    ) -> tuple[torch.Tensor, torch.Tensor]:
+                        xs, _, _, _, rs = _layer(
+                            x_streams=_x,
+                            cos=self.rope_cos,
+                            sin=self.rope_sin,
+                            token_ids=token_ids_for_engram,
+                            engram_prev_ids=engram_prev_ids,
+                            boundary_reset_mask=boundary_reset_mask,
+                            audio_frame_mask=audio_frame_mask,
+                            allowed_packs=allowed_packs,
+                            router_prior_bias=router_prior_bias,
+                            kv_cache=None,
+                            conv_state=None,
+                            v0=_v0,
+                            top_k=eff_top_k,
+                            asr_mode=eff_asr_mode,
+                            position_ids=position_ids,
+                            key_padding_mask=key_padding_mask,
+                        )
+                        if not _box:
+                            _box.append(rs["active_names"])
+                        return xs, rs["probs"]
+
+                    x_streams, probs_i = torch.utils.checkpoint.checkpoint(
+                        _ckpt_li, x_streams, v0, use_reentrant=False
+                    )
+                    v_raw = None
+                new_kv, new_conv = None, None
+                r_stats = {"active_names": _an_box[0], "probs": probs_i}
+            else:
+                x_streams, new_kv, new_conv, v_raw, r_stats = layer(
+                    x_streams=x_streams,
+                    cos=self.rope_cos,
+                    sin=self.rope_sin,
+                    token_ids=token_ids_for_engram,
+                    engram_prev_ids=engram_prev_ids,
+                    boundary_reset_mask=boundary_reset_mask,
+                    audio_frame_mask=audio_frame_mask,
+                    allowed_packs=allowed_packs,
+                    router_prior_bias=router_prior_bias,
+                    kv_cache=kv_i,
+                    conv_state=conv_i,
+                    v0=v0,
+                    top_k=eff_top_k,
+                    asr_mode=eff_asr_mode,
+                    position_ids=position_ids,
+                    key_padding_mask=key_padding_mask,
+                )
             if i == 0:
                 v0 = v_raw
             new_kvs.append(new_kv)

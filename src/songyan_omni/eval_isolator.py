@@ -20,6 +20,8 @@ from typing import Iterable, Sequence
 
 # Upstream license penetration audit blacklist (NEVER allowed in any training or distillation split)
 TRAINING_BLACKLIST_SUBSTRINGS: tuple[str, ...] = (
+    "youtube_cantonese_emilia",
+    "youtube-cantonese-emilia",
     "wordshk",
     "mdcc",
     "legco",
@@ -79,10 +81,13 @@ def is_blacklisted_source(source_tag: str) -> bool:
     low = source_tag.strip().lower()
     if not low:
         return True
-    # Allow explicit physical-isolated CC-BY Emilia-YODAS mirror only
-    if "tts-agi/emilia-yodas" in low or "emilia_yodas_ccby" in low:
-        return False
     return any(b in low for b in TRAINING_BLACKLIST_SUBSTRINGS)
+
+
+def uses_qwen_asr_transcript(row: dict) -> bool:
+    # A later agreement check may replace "teacher" without replacing the actual label.
+    fields = ("relabelled_by", "relabeled_by", "teacher", "teacher_model", "label_source")
+    return any("qwen3asr" in re.sub(r"[^a-z0-9]", "", str(row.get(k, "")).lower()) for k in fields)
 
 
 def count_cantonese_leak_chars(text: str) -> int:
@@ -97,9 +102,9 @@ def _text_sha256(norm: str) -> str:
 def _extract_ngrams(norm: str, n: int = 12) -> set[str]:
     if len(norm) < n:
         return set()
-    # Stride-2 12-char shingles keep memory compact while catching any >=13-char substring overlap
+    # A one-character offset must not hide a shared phrase from the training filter.
     out = set()
-    for i in range(0, len(norm) - n + 1, 2):
+    for i in range(len(norm) - n + 1):
         out.add(hashlib.blake2b(norm[i : i + n].encode("utf-8"), digest_size=8).hexdigest())
     return out
 
@@ -186,6 +191,8 @@ class EvalIsolator:
                 text = str(row.get("text", row.get("transcript", row.get("verbatim", ""))))
                 aid = str(row.get("id", row.get("audio_id", "")))
                 leaked, reason = self.is_leaked(text, source_tag=source, audio_id=aid)
+                if uses_qwen_asr_transcript(row):
+                    leaked, reason = True, "prior_asr_relabel"
                 if leaked:
                     counts["dropped"] += 1
                     key = f"drop_{reason.split(':', 1)[0]}"

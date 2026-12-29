@@ -1,6 +1,6 @@
-"""SongyanUnifiedTokenizer v10: Fixed V=24,576 unified IME + ASR tokenizer.
+"""Songyan's 24,576-row keyboard and speech vocabulary.
 
-Fixed vocabulary layout (NO Delta-Embedding, invariant across all tiers & stages):
+Legacy v10 layout:
   [0, 32)         : 32 control tokens (<pad>, <bos>, <eos>, <unk>, <ctx_*>, <audio_*>,
                     <lang_*>, <verbatim>, <smooth>, <ctc_blank>, <ime_*>, reserved ctrl)
   [32, 288)       : 256 raw UTF-8 byte fallback tokens (100% lossless round-trip)
@@ -10,7 +10,8 @@ Fixed vocabulary layout (NO Delta-Embedding, invariant across all tiers & stages
   [22088, 23288)  : 1,200 phonetic syllable tokens (\\t\\x1ep:<py>, \\t\\x1ej:<jp>, \\t\\x1er:<romaji>)
   [23288, 24576)  : 1,288 fixed reserved ID slots (masked out until assigned)
 
-Deterministic greedy longest-match encoding guarantees identical Python & C++20 tokenization.
+In v11, wordpieces replace the character and ASCII ranges. Training frequencies
+determine segmentation costs. Raw keystrokes use one byte per key.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ VOCAB_SIZE = 24_576
 
 CTRL_START = 0
 CTRL_COUNT = 32
+LAYOUT_TOKEN = {"full_pinyin": 30, "flypy": 31}
 BYTE_OFFSET = 32
 BYTE_COUNT = 256
 CHAR_START = 288
@@ -377,9 +379,10 @@ def _gpt2_unicode_to_bytes() -> dict[str, int]:
 
 
 class SongyanUnifiedTokenizer:
-    """Fixed V=24,576 deterministic hybrid tokenizer for SongyanOmni v10 (IME + ASR)."""
+    """Shared text and phonetic encoding for the keyboard and speech decoder."""
 
-    def __init__(self, id_to_bytes: Sequence[bytes]) -> None:
+    def __init__(self, id_to_bytes: Sequence[bytes], *, piece_costs: Sequence[int] | None = None,
+                 mixed_text: bool = False, text_only_ascii: Sequence[int] = ()) -> None:
         if len(id_to_bytes) != VOCAB_SIZE:
             raise ValueError(f"SongyanUnifiedTokenizer requires exact vocab_size={VOCAB_SIZE}, got {len(id_to_bytes)}")
         self.id_to_bytes: list[bytes] = list(id_to_bytes)
@@ -394,21 +397,42 @@ class SongyanUnifiedTokenizer:
         self.romaji_to_id: dict[str, int] = {}
         self.assigned_reserved_count: int = 0
 
-        for tid in range(CHAR_START, CHAR_START + CHAR_COUNT):
-            b = self.id_to_bytes[tid]
-            if not b or b.startswith(b"<unused_char_"):
-                continue
-            ch = b.decode("utf-8")
-            if len(ch) == 1:
-                self.unicode_char_to_id[ch] = tid
-
-        for tid in range(ASCII_START, ASCII_START + ASCII_COUNT):
-            b = self.id_to_bytes[tid]
-            if not b or b.startswith(b"<unused_ascii_"):
-                continue
-            self.ascii_trie[b] = tid
-            if len(b) > self.max_ascii_len:
-                self.max_ascii_len = len(b)
+        self.piece_costs = piece_costs
+        self.mixed_text = mixed_text
+        self.text_only_ascii = frozenset(text_only_ascii)
+        if piece_costs is not None:
+            pieces = self.id_to_bytes[BYTE_OFFSET:PHONETIC_START]
+            if len(piece_costs) != len(pieces) or len(set(pieces)) != len(pieces) or not all(pieces):
+                raise ValueError("Expected one cost per unique text piece")
+            if pieces[:256] != [bytes([b]) for b in range(256)]:
+                raise ValueError("The 256 byte rows must be in byte order")
+            self.piece_trie = {}
+            for tid, raw in enumerate(pieces, BYTE_OFFSET):
+                node = self.piece_trie
+                for b in raw:
+                    node = node.setdefault(b, {})
+                node[-1] = (tid, piece_costs[tid-BYTE_OFFSET])
+                try:
+                    ch = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue  # Byte-pair tokens may end inside a code point.
+                if len(ch) == 1:
+                    self.unicode_char_to_id[ch] = tid
+        else:
+            for tid in range(CHAR_START, PHONETIC_START):
+                b = self.id_to_bytes[tid]
+                if not b or b.startswith(b"<unused_"):
+                    continue
+                # Old tables reserve a separate interval for ASCII. Mixed tables reuse
+                # rare character slots to keep an entire word, including its space.
+                is_ascii = b.isascii() if mixed_text else tid >= ASCII_START
+                if is_ascii:
+                    self.ascii_trie[b] = tid
+                    self.max_ascii_len = max(self.max_ascii_len, len(b))
+                else:
+                    ch = b.decode("utf-8")
+                    if len(ch) == 1:
+                        self.unicode_char_to_id[ch] = tid
 
         py_b = PY_PREFIX.encode("ascii")
         jp_b = JP_PREFIX.encode("ascii")
@@ -454,8 +478,46 @@ class SongyanUnifiedTokenizer:
         """Tokens permanently masked out during IME next-word prediction."""
         return (tid < BYTE_OFFSET) or (PHONETIC_START <= tid < VOCAB_SIZE)
 
-    def encode(self, text: str, add_bos: bool = False, add_eos: bool = False) -> list[int]:
-        """Deterministic hybrid encode: single-char Unicode + greedy longest-match ASCII + UTF-8 fallback."""
+    def encode_bytes(self, raw: bytes) -> list[int]:
+        """Find the least-cost lossless segmentation using only the shipped wordpieces."""
+        if self.piece_costs is None:
+            return self.encode(raw.decode("utf-8"))
+        n = len(raw)
+        costs = [0] + [float("inf")] * n
+        previous = [None] * (n+1)
+        for i in range(n):
+            node = self.piece_trie
+            for j in range(i, n):
+                node = node.get(raw[j])
+                if node is None:
+                    break
+                if -1 in node:
+                    tid, weight = node[-1]
+                    candidate = costs[i] + weight
+                    if candidate < costs[j+1]:
+                        costs[j+1] = candidate
+                        previous[j+1] = i, tid
+        result = []
+        while n:
+            n, tid = previous[n]
+            result.append(tid)
+        result.reverse()
+        return result
+
+    def encode_keys(self, keys: str) -> list[int]:
+        # Single keystrokes keep literal English spellings intact across Pinyin boundaries.
+        if self.piece_costs is not None:
+            return [BYTE_OFFSET + b for b in keys.encode("ascii")]
+        return self.encode(keys, keys=True)
+
+    def encode(self, text: str, add_bos: bool = False, add_eos: bool = False, *, keys: bool = False) -> list[int]:
+        if self.piece_costs is not None:
+            tokens = self.encode_bytes(text.encode("utf-8"))
+            if add_bos:
+                tokens.insert(0, BOS_ID)
+            if add_eos:
+                tokens.append(EOS_ID)
+            return tokens
         ids: list[int] = []
         if add_bos:
             ids.append(BOS_ID)
@@ -477,7 +539,7 @@ class SongyanUnifiedTokenizer:
                     max_l = min(self.max_ascii_len, rlen - pos)
                     for l in range(max_l, 0, -1):
                         tid = self.ascii_trie.get(run[pos : pos + l])
-                        if tid is not None:
+                        if tid is not None and not (keys and tid in self.text_only_ascii):
                             matched_id = tid
                             matched_len = l
                             break
@@ -599,6 +661,15 @@ class SongyanUnifiedTokenizer:
             },
             "tokens_hex": [b.hex() for b in self.id_to_bytes],
         }
+        if self.piece_costs is not None or self.mixed_text:
+            out["version"] = 12 if self.mixed_text else 11
+            out["layout"].pop("chars")
+            out["layout"].pop("ascii")
+            out["layout"]["pieces"] = [CHAR_START, PHONETIC_START-CHAR_START]
+        if self.text_only_ascii:
+            out["text_only_ascii"] = sorted(self.text_only_ascii)
+        if self.piece_costs is not None:
+            out["piece_costs"] = list(self.piece_costs)
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
@@ -607,7 +678,8 @@ class SongyanUnifiedTokenizer:
     def load(cls, path: str | Path) -> "SongyanUnifiedTokenizer":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         id_to_bytes = [bytes.fromhex(h) for h in data["tokens_hex"]]
-        return cls(id_to_bytes)
+        return cls(id_to_bytes, piece_costs=data.get("piece_costs"), mixed_text=data.get("version") == 12,
+                   text_only_ascii=data.get("text_only_ascii", ()))
 
     def audit_coverage(self, sample_texts: dict[str, Sequence[str]]) -> dict[str, dict[str, float]]:
         """Measure lossless round-trip, byte-fallback rate, and compression ratio per language."""

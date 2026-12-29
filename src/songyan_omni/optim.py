@@ -12,7 +12,7 @@ Strict v3.1 partitioning invariant:
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import Callable, Iterable
 
 import torch
 from torch.optim import AdamW, Optimizer
@@ -198,28 +198,43 @@ class PartitionedMuonAdamW:
         weight_decay: float = 0.1,
         betas: tuple[float, float] = (0.9, 0.95),
         engram_lr_mult: float = 5.0,
+        lr_mult_fn: Callable[[str], float] | None = None,
     ) -> None:
         muon_named, adamw_dec_named, adamw_nodec_named = partition_muon_adamw_params(model)
         self.muon_names = [n for n, _ in muon_named]
         self.adamw_decay_names = [n for n, _ in adamw_dec_named]
         self.adamw_nodecay_names = [n for n, _ in adamw_nodec_named]
 
+        def _mult(name: str, base: float = 1.0) -> float:
+            return base * (float(lr_mult_fn(name)) if lr_mult_fn is not None else 1.0)
+
         self.optimizers: list[Optimizer] = []
         if muon_named:
-            self.muon = Muon([p for _, p in muon_named], lr=muon_lr, weight_decay=weight_decay)
+            muon_buckets: dict[float, list[torch.nn.Parameter]] = {}
+            for n, p in muon_named:
+                m = round(_mult(n, 1.0), 6)
+                muon_buckets.setdefault(m, []).append(p)
+            muon_groups = [
+                {"params": ps, "lr": muon_lr * m, "weight_decay": weight_decay, "lr_mult": m}
+                for m, ps in sorted(muon_buckets.items())
+            ]
+            self.muon = Muon(muon_groups, lr=muon_lr, weight_decay=weight_decay)
             self.optimizers.append(self.muon)
         else:
             self.muon = None
 
-        engram_tbl_params = [p for n, p in adamw_nodec_named if "engram_table" in n.lower()]
-        other_nodec_params = [p for n, p in adamw_nodec_named if "engram_table" not in n.lower()]
-        adam_groups = []
-        if adamw_dec_named:
-            adam_groups.append({"params": [p for _, p in adamw_dec_named], "weight_decay": weight_decay, "lr_mult": 1.0})
-        if other_nodec_params:
-            adam_groups.append({"params": other_nodec_params, "weight_decay": 0.0, "lr_mult": 1.0})
-        if engram_tbl_params:
-            adam_groups.append({"params": engram_tbl_params, "weight_decay": 0.0, "lr_mult": float(engram_lr_mult)})
+        adam_buckets: dict[tuple[float, float], list[torch.nn.Parameter]] = {}
+        for n, p in adamw_dec_named:
+            key = (float(weight_decay), round(_mult(n, 1.0), 6))
+            adam_buckets.setdefault(key, []).append(p)
+        for n, p in adamw_nodec_named:
+            base_m = float(engram_lr_mult) if "engram_table" in n.lower() else 1.0
+            key = (0.0, round(_mult(n, base_m), 6))
+            adam_buckets.setdefault(key, []).append(p)
+        adam_groups = [
+            {"params": ps, "weight_decay": wd, "lr_mult": m}
+            for (wd, m), ps in sorted(adam_buckets.items())
+        ]
         if adam_groups:
             all_cuda = all(p.is_cuda for grp in adam_groups for p in grp["params"])
             adam_kwargs: dict[str, object] = {"lr": adamw_lr, "betas": betas, "eps": 1e-8}
@@ -247,7 +262,7 @@ class PartitionedMuonAdamW:
     def set_lr_scale(self, scale: float, muon_base_lr: float, adamw_base_lr: float) -> None:
         if self.muon is not None:
             for g in self.muon.param_groups:
-                g["lr"] = muon_base_lr * scale
+                g["lr"] = muon_base_lr * float(g.get("lr_mult", 1.0)) * scale
         if self.adamw is not None:
             for g in self.adamw.param_groups:
                 g["lr"] = adamw_base_lr * float(g.get("lr_mult", 1.0)) * scale

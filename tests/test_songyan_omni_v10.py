@@ -631,6 +631,288 @@ def test_stage3_v45_corpus_and_short_clip_guards() -> None:
     print("[PASS] Stage 3 v4.5 pooling + pre-shard n_full weighting + 0.05x anneal cap + <1.2s protection + post_save_hook")
 
 
+def test_phase0_short_clip_quiet_silence_and_per_sample_rpb() -> None:
+    """Verify Phase 0 fixes: 0.35s audio hygiene, augment_speech <1.2s guard, quiet-only silence, per-sample RPB."""
+    import numpy as np
+    from songyan_omni.data_utils import check_audio_hygiene
+    from songyan_omni.model import TwoTierFP32Router
+    from songyan_omni.train_utils import AcousticAugmenter, router_prior_for_lang
+
+    sr = 16000
+    # 1. Real 0.45s backchannel clips ("嗯"/"对"/"是的") must pass default check_audio_hygiene (min_dur=0.35s)
+    short_wav = (0.15 * np.sin(np.linspace(0, 120, int(0.45 * sr)))).astype(np.float32)
+    ok, reason, _ = check_audio_hygiene(short_wav)
+    assert ok, f"0.45s real utterance should pass check_audio_hygiene, got {reason}"
+    too_short = (0.15 * np.sin(np.linspace(0, 40, int(0.20 * sr)))).astype(np.float32)
+    ok2, reason2, _ = check_audio_hygiene(too_short)
+    assert (not ok2) and reason2 == "too_short"
+
+    # 2. augment_speech must never apply 1.65-2.05x speedup to <1.2s clips
+    aug = AcousticAugmenter(None, split="train")
+    rng = np.random.default_rng(20261219)
+    for _ in range(40):
+        out_w = aug.augment_speech(short_wav, rng, aug_strength=1.0, max_sec=26.0)
+        assert len(out_w) >= int(len(short_wav) / 1.26) - 64, f"Short clip over-sped: {len(out_w)} < {len(short_wav)/1.26}"
+
+    # 3. generate_silence_negative(loud_prob=0.0) stays strictly in quiet regime (<= -24 dBFS RMS)
+    for _ in range(30):
+        sil = aug.generate_silence_negative(rng, loud_prob=0.0)
+        rms = float(np.sqrt(np.mean(sil * sil) + 1e-12))
+        assert rms <= 10.0 ** (-23.0 / 20.0), f"Quiet silence negative exceeded -23 dBFS: rms={rms:.4f}"
+
+    # 4. Per-sample TwoTierFP32Router prior_bias matches exact single-item eval forward
+    router = TwoTierFP32Router(d_model=32, pack_names=("cmn", "en", "yue"))
+    h = torch.randn(3, 5, 32)
+    langs = ["cmn", "en", "yue"]
+    rpbs = [router_prior_for_lang(lg) for lg in langs]
+    _, probs_batched, logits_batched = router(h, prior_bias=rpbs)
+    for b, lg in enumerate(langs):
+        _, p_single, l_single = router(h[b : b + 1], prior_bias=router_prior_for_lang(lg))
+        assert torch.allclose(logits_batched[b : b + 1], l_single, atol=1e-6)
+        assert torch.allclose(probs_batched[b : b + 1], p_single, atol=1e-6)
+    print("[PASS] Phase 0: 0.35s hygiene + augment_speech <1.2s guard + quiet-only silence + per-sample RPB parity")
+
+
+def test_phase1_itn_unifier_dual_teacher_and_basalt_s2w() -> None:
+    """Verify Phase 1 deterministic ITN unifier, Qwen3-ASR ban, tar+jsonl cleaning, and Basalt S2W guardrails."""
+    import importlib.util
+    import io
+    import json
+    import tarfile
+    import tempfile
+    import numpy as np
+    from songyan_omni.data_utils import (
+        encode_flac_16k,
+        filter_teacher_agreement,
+        unify_asr_transcript_format,
+    )
+
+    # 1. Deterministic cross-teacher ITN / punctuation unification
+    assert unify_asr_transcript_format("<Speaker1>: 你 好, 这 个 A P P 卖 3.14 元, 下午 3 : 30 开始!", "cmn") == "你好，这个 APP 卖 3.14 元，下午 3:30 开始！"
+    assert unify_asr_transcript_format("三 D 打印, 3 D 模型, 50 % 概率", "cmn") == "三 D 打印，3D 模型，50% 概率"
+    assert unify_asr_transcript_format("佢 喺 屋企 寫緊 代碼, 唔係 講笑!", "yue") == "佢喺屋企寫緊代碼，唔係講笑！"
+    assert unify_asr_transcript_format("i ' m sure we don ' t need 50 % at 3 : 30 , right ?", "en") == "I'm sure we don't need 50% at 3:30, right?"
+
+    # 2. Agreement filter (accept / MER reject / loop reject / Yue-leak reject)
+    ok, reason, uni, mer = filter_teacher_agreement("帮我 review 一下这个 A P P", "帮我review一下这个APP。", "csw")
+    assert ok and reason == "ok" and "APP" in uni and mer == 0.0
+    ok_bad, reason_bad, _, _ = filter_teacher_agreement("今天天气很好", "完全不相关的胡言乱语", "cmn", max_mer=0.25)
+    assert (not ok_bad) and reason_bad.startswith("mer_gt_")
+    ok_leak, reason_leak, _, _ = filter_teacher_agreement("佢喺屋企", "佢喺屋企", "cmn")
+    assert (not ok_leak) and reason_leak == "yue_leak_in_cmn"
+
+    # 3. Load Phase 1 script and verify Qwen3-ASR teacher ban + end-to-end shard cleaning + Basalt S2W guardrail
+    spec = importlib.util.spec_from_file_location("clean_and_distill_phase1", ROOT / "scripts" / "clean_and_distill_phase1.py")
+    assert spec is not None and spec.loader is not None
+    p1 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(p1)
+
+    for banned in ("Qwen/Qwen3-ASR-1.7B", "qwen3-asr-0.6b", "qwen_asr_custom"):
+        try:
+            p1.assert_allowed_teacher_model(banned)
+            raise AssertionError(f"Expected ValueError for banned teacher {banned}")
+        except ValueError:
+            pass
+    p1.assert_allowed_teacher_model("FireRedTeam/FireRedASR2-AED")
+    p1.assert_allowed_teacher_model("nvidia/canary-qwen-2.5b")
+
+    with tempfile.TemporaryDirectory(prefix="p1_clean_") as td:
+        td_p = Path(td)
+        in_dir = td_p / "in"
+        out_dir = td_p / "out"
+        in_dir.mkdir()
+        sr = 16000
+        w_short = (0.15 * np.sin(np.linspace(0, 120, int(0.45 * sr)))).astype(np.float32)
+        env = np.concatenate([np.full(int(0.3 * sr), 0.01, dtype=np.float32), np.full(int(1.2 * sr), 0.25, dtype=np.float32)])
+        w_med = (env * np.sin(np.linspace(0, 600, len(env)))).astype(np.float32)
+        b_short = encode_flac_16k(w_short)
+        b_med = encode_flac_16k(w_med)
+
+        rows = [
+            {"member": "u1.flac", "text": "是的", "lang": "cmn", "duration": 0.45, "source": "aishell1"},
+            {"member": "u2.flac", "text": "帮我 review 这个 A P P", "lang": "csw", "duration": 1.50, "source": "emilia_yodas"},
+            {"member": "u3.flac", "text": "坏掉的标签", "lang": "cmn", "duration": 1.50, "source": "emilia_yodas"},
+            {"member": "u4.flac", "text": "blocked nc", "lang": "cmn", "duration": 1.50, "source": "WenetSpeech-Formal"},
+        ]
+        with tarfile.open(in_dir / "shard0.tar", "w") as tf:
+            for nm, raw in (("u1.flac", b_short), ("u2.flac", b_med), ("u3.flac", b_med), ("u4.flac", b_med)):
+                ti = tarfile.TarInfo(name=nm)
+                ti.size = len(raw)
+                tf.addfile(ti, io.BytesIO(raw))
+        (in_dir / "shard0.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+        # Mock FireRedASR2 returning exact match on u1 (short 0.45s) & u2 (CSW), mismatch on u3
+        mock_preds = ["是的。", "帮我 review 这个 APP。", "完全不一样的胡说八道"]
+        idx_box = [0]
+
+        def _mock_tr(wavs):
+            out = mock_preds[idx_box[0] : idx_box[0] + len(wavs)]
+            idx_box[0] += len(wavs)
+            return out
+
+        from songyan_omni.eval_isolator import EvalIsolator
+
+        iso = EvalIsolator()
+        iso.add_sample("绝不允许泄露的评测句子测试文本", audio_id="eval_leak_1")
+        summary = p1.clean_speech_shards(
+            in_dir=in_dir,
+            out_dir=out_dir,
+            shard_glob="*.jsonl",
+            target_langs={"cmn", "csw"},
+            transcribe_fn=_mock_tr,
+            teacher_name="FireRedTeam/FireRedASR2-AED",
+            max_mer=0.25,
+            batch_size=8,
+            reencode_opus=False,
+            isolator=iso,
+        )
+        assert summary["stats"]["kept_teacher_agree"] == 2
+        assert summary["stats"]["drop_blacklisted_source"] == 1
+        assert summary["audit_samples_count"] == 2
+        assert (out_dir / "audit_samples_50.jsonl").is_file()
+
+        # 4. Basalt S2W minimal-edit guardrail
+        ok_s2w, _ = p1.validate_s2w_rewrite("呃那个，我想订周三，不对，周四下午三点半的票", "我想订周四下午3:30的票。", "cmn")
+        assert ok_s2w
+        bad_s2w, r_bad = p1.validate_s2w_rewrite("今天去吃饭", "今天去北京一家非常著名的五星级米其林餐厅吃大餐。", "cmn")
+        assert (not bad_s2w) and ("balloon" in r_bad or "insert" in r_bad)
+        bad_meta, r_meta = p1.validate_s2w_rewrite("今天去吃饭", "好的，改写如下：今天去吃饭。", "cmn")
+        assert (not bad_meta) and r_meta == "meta_chatter"
+
+        s2w_in = td_p / "s2w_in.jsonl"
+        s2w_out = td_p / "s2w_out.jsonl"
+        s2w_in.write_text(
+            json.dumps({"text": "呃那个明天下午 3 : 30 开会", "lang": "cmn"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        s2w_sum = p1.run_basalt_s2w_distill(
+            in_jsonl=s2w_in,
+            out_jsonl=s2w_out,
+            base_url="http://127.0.0.1:8080/v1",
+            call_fn=lambda _sys, _usr: "明天下午3:30开会。",
+        )
+        assert s2w_sum["kept"] == 1
+    print("[PASS] Phase 1: ITN unifier + Qwen3-ASR teacher ban + shard cleaner + audit dump + Basalt S2W guardrails")
+
+
+def test_e2e_unified_moe_differential_lr() -> None:
+    """Verify PartitionedMuonAdamW differential lr_mult_fn across Muon and AdamW param groups."""
+    from songyan_omni.model import SongyanOmniV10
+    from songyan_omni.optim import PartitionedMuonAdamW
+
+    cfg = _tiny_cfg(packs=("cmn", "en"))
+    m = SongyanOmniV10(cfg)
+    m.enable_speech_adapter()
+    for p in m.parameters():
+        p.requires_grad = True
+
+    opt = PartitionedMuonAdamW(
+        m,
+        muon_lr=4e-4,
+        adamw_lr=2e-4,
+        weight_decay=0.01,
+        lr_mult_fn=lambda n: 1.0 if ("speech_adapter" in n or "speech_ffn" in n) else 0.15,
+    )
+    assert opt.muon is not None and opt.adamw is not None
+    muon_mults = sorted({round(float(g["lr_mult"]), 4) for g in opt.muon.param_groups})
+    assert muon_mults == [0.15, 1.0], f"Expected differential Muon lr_mults [0.15, 1.0], got {muon_mults}"
+    opt.set_lr_scale(0.5, 4e-4, 2e-4)
+    muon_lrs = sorted({round(float(g["lr"]), 8) for g in opt.muon.param_groups})
+    assert muon_lrs == [round(4e-4 * 0.15 * 0.5, 8), round(4e-4 * 1.0 * 0.5, 8)], f"Unexpected scaled LRs: {muon_lrs}"
+    print("[PASS] E2E Unified MoE: differential lr_mult_fn verified on Muon + AdamW param groups")
+
+
+def test_qwen3_24k_teacher_and_mobile_unified_moe() -> None:
+    """Verify 24k vocab surgery, Qwen3-ASR LLM ban, greedy KV decode, and Mobile M/S UnifiedMoE presets."""
+    from songyan_omni.qwen3_unified_teacher import SongyanQwen3UnifiedTeacher, build_24k_embedding_from_qwen3
+    from songyan_omni.unified_moe import SongyanUnifiedMoE, UNIFIED_MOE_PRESETS
+
+    tok = SongyanUnifiedTokenizer.load(ROOT / "artifacts" / "v10" / "tokenizer_v10.json")
+
+    # 1. Hard ban on Qwen3-ASR as LLM backbone
+    try:
+        SongyanQwen3UnifiedTeacher.from_pretrained_text_base("Qwen/Qwen3-ASR-1.7B", tok, smoke=True)
+        raise AssertionError("Expected ValueError for forbidden Qwen3-ASR backbone")
+    except ValueError:
+        pass
+
+    # 2. Vocab surgery exact 1-to-1 + subword-avg mapping check
+    class _FakeQwenTok:
+        bos_token_id = 1
+        eos_token_id = 2
+
+        def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+            return [10 + (ord(c) % 40) for c in s[:3]]
+
+    src_emb = torch.randn(64, 32)
+    mapped, stats = build_24k_embedding_from_qwen3(src_emb, _FakeQwenTok(), tok)
+    assert mapped.shape == (VOCAB_SIZE, 32)
+    assert stats["exact_1to1"] > 10000 and stats["subword_avg"] > 1000
+
+    # 3. Smoke Teacher forward + KV-cached greedy ASR decode
+    teacher, _ = SongyanQwen3UnifiedTeacher.from_pretrained_text_base("Qwen/Qwen3-1.7B-Base", tok, audio_in_dim=32, audio_fusion_layers=(0, 1), smoke=True)
+    taps = [torch.randn(1, 6, 32), torch.randn(1, 6, 32)]
+    a_emb, ctc = teacher.audio_frontend(taps, teacher.embed_tokens.weight, compute_aux_ctc=True)
+    assert a_emb.shape == (1, 6, 128) and ctc is not None and ctc.shape == (1, 12, VOCAB_SIZE)
+    gen_ids = teacher.generate_asr_greedy(a_emb, [BOS_ID], max_new_tokens=4, amp_dtype=torch.float32)
+    assert len(gen_ids) <= 4
+
+    # 4. Mobile M & S SongyanUnifiedMoE parameter budget verification
+    for name, cfg in (("M", UNIFIED_MOE_PRESETS["M"]), ("S", UNIFIED_MOE_PRESETS["S"])):
+        m = SongyanUnifiedMoE(cfg)
+        br = m.parameter_breakdown()
+        assert br["active_M"] < br["total_M"]
+        print(f"  [UnifiedMoE-{name}] total={br['total_M']}M active={br['active_M']}M")
+    print("[PASS] 24k Qwen3 Teacher vocab surgery + Qwen3-ASR ban + KV decode + Mobile M/S UnifiedMoE")
+
+
+def test_step3_ratio_gated_kl_and_loss_only_router_prior() -> None:
+    """Verify Ratio-Gated KL preserves open-context dark knowledge while attenuating Teacher blind spots,
+    and verify loss-only router_group_targets leaves inference logits 100% identical."""
+    from songyan_omni.unified_moe import SongyanUnifiedMoE, UnifiedMoEConfig, compute_ratio_gated_distill_loss
+
+    # 1. Ratio-Gated KL: open high-entropy context vs confident-wrong Teacher blind spot (new slang/hotword)
+    V = 64
+    s_logits = torch.zeros(1, 2, V, requires_grad=True)
+    t_logits = torch.zeros(1, 2, V)
+    # Token 0 (open context): top-1 has logit 1.0, gold (idx 5) has logit 0.8 -> ratio ~ exp(-0.2) = 0.82
+    t_logits[0, 0, 3] = 1.0
+    t_logits[0, 0, 5] = 0.8
+    # Token 1 (hotword/meme blind spot): Teacher confidently predicts wrong token 7 (logit 8.0), gold (idx 9) is 0.0 -> ratio -> floor 0.10
+    t_logits[0, 1, 7] = 8.0
+    t_logits[0, 1, 9] = 0.0
+
+    _, _, _, r_open = compute_ratio_gated_distill_loss(
+        s_logits[:, 0:1], t_logits[:, 0:1], torch.tensor([[5]]), kl_min_ratio=0.10
+    )
+    _, _, _, r_blind = compute_ratio_gated_distill_loss(
+        s_logits[:, 1:2], t_logits[:, 1:2], torch.tensor([[9]]), kl_min_ratio=0.10
+    )
+    assert float(r_open.item()) > 0.75, f"Open high-entropy context should preserve KL, got ratio={r_open.item()}"
+    assert abs(float(r_blind.item()) - 0.10) < 1e-4, f"Teacher blind spot should hit floor 0.10, got ratio={r_blind.item()}"
+
+    tot_loss, _, _, _ = compute_ratio_gated_distill_loss(s_logits, t_logits, torch.tensor([[5, 9]]))
+    tot_loss.backward()
+    assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all()
+
+    # 2. Loss-only annealed router prior: exact forward parity when router_group_targets=None vs provided
+    cfg = UnifiedMoEConfig(
+        d_model=64, n_layers=2, n_heads=4, n_kv_heads=2,
+        shared_ffn_dim=64, expert_ffn_dim=32, n_routed_experts=8, top_k=2,
+        audio_in_dim=32, audio_fusion_layers=(0, 1),
+    )
+    m = SongyanUnifiedMoE(cfg)
+    m.eval()
+    x_ids = torch.randint(32, 1000, (2, 6))
+    g_tgt = torch.tensor([[0, 0, 1, -1, 2, 3], [1, 1, -1, 2, 3, -1]], dtype=torch.long)
+    out_inf = m(input_ids=x_ids, router_group_targets=None)
+    out_sup = m(input_ids=x_ids, router_group_targets=g_tgt)
+    assert torch.allclose(out_inf["logits"], out_sup["logits"], atol=1e-6), "Router prior must NOT alter forward logits!"
+    assert float(out_inf["router_prior_loss"].item()) == 0.0
+    assert float(out_sup["router_prior_loss"].item()) > 0.0 and torch.isfinite(out_sup["router_prior_loss"])
+    print("[PASS] Step 3 Distill: Ratio-Gated KL (open-context vs hotword blind-spot) + loss-only router prior")
+
+
 if __name__ == "__main__":
     tok_p = ROOT / "artifacts" / "v10" / "tokenizer_v10.json"
     if tok_p.is_file():
@@ -640,6 +922,11 @@ if __name__ == "__main__":
     test_zero_nc_blacklist_and_asr_hygiene()
     test_stage3_v4_specaug_gating_and_soft_source_cap()
     test_stage3_v45_corpus_and_short_clip_guards()
+    test_phase0_short_clip_quiet_silence_and_per_sample_rpb()
+    test_phase1_itn_unifier_dual_teacher_and_basalt_s2w()
+    test_e2e_unified_moe_differential_lr()
+    test_qwen3_24k_teacher_and_mobile_unified_moe()
+    test_step3_ratio_gated_kl_and_loss_only_router_prior()
     test_sinkhorn_mhc_doubly_stochastic_and_single_kv()
     test_engram_zero_init_and_phonetic_isolation()
     test_boundary_conv1d_audio_reset()
