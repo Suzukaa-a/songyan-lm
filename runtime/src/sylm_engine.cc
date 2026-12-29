@@ -2057,11 +2057,12 @@ struct sylm_session {
     rms_norm(x.data(), model->final_norm, h.rms_norm_eps, D, out_hidden);
   }
 
-  // Batched forward over a prefix trie of N tokens extending cached_ids[0..base_pos-1].
-  // Nodes MUST be in topological order (parent < u). Reads every weight matrix ONCE per layer
-  // across all N nodes instead of N times, matching step_token numerically.
-  void forward_trie_batch(const TrieNode* nodes, uint32_t N, uint32_t base_pos,
-                          bool commit_to_cache, float* out_hiddens) {
+ private:
+  template <bool CommitToCache>
+  void forward_batch_impl(const TrieNode* all_nodes, uint32_t start_idx, uint32_t N,
+                          uint32_t base_pos, uint16_t* conv_buf, size_t conv_layer_stride,
+                          uint16_t* k16_buf, uint16_t* v16_buf, size_t kv_layer_stride,
+                          float* out_hiddens) {
     if (N == 0) return;
     ensure_caches();
     const auto& h = model->hdr;
@@ -2090,13 +2091,10 @@ struct sylm_session {
     ensure_vec(b_qx, static_cast<size_t>(N) * max_cols);
     ensure_vec(b_qx_pack, static_cast<size_t>(N) * max_cols);
     ensure_vec(b_xs, N);
-    if (model->use_conv1d) ensure_vec(b_conv, static_cast<size_t>(N) * D);
-    ensure_vec(b_k16, static_cast<size_t>(N) * KVD);
-    ensure_vec(b_v16, static_cast<size_t>(N) * KVD);
 
     // 1. Dequantize token embeddings for all N nodes
     for (uint32_t u = 0; u < N; ++u) {
-      uint32_t tid = nodes[u].token_id;
+      uint32_t tid = all_nodes[start_idx + u].token_id;
       const int8_t* erow =
           reinterpret_cast<const int8_t*>(model->tok_emb.data) + static_cast<size_t>(tid) * D;
       float escale = model->tok_emb.scales[tid];
@@ -2118,28 +2116,31 @@ struct sylm_session {
       }
 
       if (model->use_conv1d) {
-        size_t conv_layer_off = static_cast<size_t>(l) * h.max_seq_len * D;
-        const uint16_t* hist_base = conv_hist.data() + conv_layer_off;
+        const size_t hist_off = static_cast<size_t>(l) * h.max_seq_len * D;
+        const uint16_t* hist_base = conv_hist.data() + hist_off;
+        uint16_t* conv_base = conv_buf + static_cast<size_t>(l) * conv_layer_stride;
         for (uint32_t u = 0; u < N; ++u) {
           const float* raw_xb = b_xb.data() + static_cast<size_t>(u) * D;
-          uint16_t* cur_c = b_conv.data() + static_cast<size_t>(u) * D;
+          uint16_t* cur_c = conv_base + static_cast<size_t>(start_idx + u) * D;
           for (uint32_t d = 0; d < D; ++d) cur_c[d] = fp32_to_fp16(raw_xb[d]);
-          if (commit_to_cache) {
-            std::memcpy(conv_hist.data() + conv_layer_off + static_cast<size_t>(nodes[u].pos) * D,
+          if constexpr (CommitToCache) {
+            std::memcpy(conv_hist.data() + hist_off +
+                            static_cast<size_t>(all_nodes[start_idx + u].pos) * D,
                         cur_c, D * sizeof(uint16_t));
           }
         }
         const float* cw = lw.local_conv;
         for (uint32_t u = 0; u < N; ++u) {
-          const uint32_t pos = nodes[u].pos;
-          const int32_t p1 = nodes[u].parent;
+          const TrieNode& nd = all_nodes[start_idx + u];
+          const uint32_t pos = nd.pos;
+          const int32_t p1 = nd.parent;
           const uint16_t* prev1 = nullptr;
           const uint16_t* prev2 = nullptr;
           if (p1 >= 0) {
-            prev1 = b_conv.data() + static_cast<size_t>(p1) * D;
-            int32_t p2 = nodes[p1].parent;
+            prev1 = conv_base + static_cast<size_t>(p1) * D;
+            int32_t p2 = all_nodes[p1].parent;
             if (p2 >= 0) {
-              prev2 = b_conv.data() + static_cast<size_t>(p2) * D;
+              prev2 = conv_base + static_cast<size_t>(p2) * D;
             } else if (pos >= 2) {
               prev2 = hist_base + static_cast<size_t>(pos - 2) * D;
             }
@@ -2179,6 +2180,8 @@ struct sylm_session {
 
       const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
       const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
+      uint16_t* k16_base = k16_buf + static_cast<size_t>(l) * kv_layer_stride;
+      uint16_t* v16_base = v16_buf + static_cast<size_t>(l) * kv_layer_stride;
       for (uint32_t u = 0; u < N; ++u) {
         float* qu = b_q.data() + static_cast<size_t>(u) * D;
         float* ku = b_k.data() + static_cast<size_t>(u) * KVD;
@@ -2191,17 +2194,17 @@ struct sylm_session {
             rms_norm(ku + kvh * HD, lw.k_norm, h.rms_norm_eps, HD, ku + kvh * HD);
           }
         }
-        const uint32_t pos = nodes[u].pos;
+        const uint32_t pos = all_nodes[start_idx + u].pos;
         const float* cos_row = model->rope_cos.data() + static_cast<size_t>(pos) * (HD / 2);
         const float* sin_row = model->rope_sin.data() + static_cast<size_t>(pos) * (HD / 2);
         apply_rope_vec(qu, H, HD, cos_row, sin_row);
         apply_rope_vec(ku, KVH, HD, cos_row, sin_row);
 
-        uint16_t* k16_dst = b_k16.data() + static_cast<size_t>(u) * KVD;
-        uint16_t* v16_dst = b_v16.data() + static_cast<size_t>(u) * KVD;
+        uint16_t* k16_dst = k16_base + static_cast<size_t>(start_idx + u) * KVD;
+        uint16_t* v16_dst = v16_base + static_cast<size_t>(start_idx + u) * KVD;
         fp32_to_fp16_vec(ku, k16_dst, KVD);
         fp32_to_fp16_vec(vu, v16_dst, KVD);
-        if (commit_to_cache) {
+        if constexpr (CommitToCache) {
           for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
             const size_t off =
                 layer_off + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(pos) * HD;
@@ -2219,7 +2222,8 @@ struct sylm_session {
       const uint16_t* vc_base = v_cache.data() + layer_off;
       for (uint32_t u = 0; u < N; ++u) {
         anc_nodes.clear();
-        for (int32_t cur = static_cast<int32_t>(u); cur >= 0; cur = nodes[cur].parent) {
+        for (int32_t cur = static_cast<int32_t>(start_idx + u); cur >= 0;
+             cur = all_nodes[cur].parent) {
           anc_nodes.push_back(static_cast<uint32_t>(cur));
         }
         const uint32_t n_anc = static_cast<uint32_t>(anc_nodes.size());
@@ -2239,7 +2243,7 @@ struct sylm_session {
             if (sc > max_s) max_s = sc;
           }
           for (uint32_t a = 0; a < n_anc; ++a) {
-            const uint16_t* kh = b_k16.data() + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
+            const uint16_t* kh = k16_base + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
             float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
             attn_scores[base_pos + a] = sc;
             if (sc > max_s) max_s = sc;
@@ -2258,7 +2262,7 @@ struct sylm_session {
           }
           for (uint32_t a = 0; a < n_anc; ++a) {
             float w = attn_scores[base_pos + a] * inv_sum;
-            const uint16_t* vh = b_v16.data() + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
+            const uint16_t* vh = v16_base + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
             axpy_f32_f16(oh, w, vh, HD);
           }
         }
@@ -2297,225 +2301,40 @@ struct sylm_session {
     }
   }
 
-  void step_pool_batch(BeamPool& pool, uint32_t start_idx, uint32_t N, uint32_t base_pos,
-                       float* out_hiddens) {
+ public:
+  // Batched forward over a prefix trie of N tokens extending cached_ids[0..base_pos-1].
+  // Nodes MUST be in topological order (parent < u). Reads every weight matrix ONCE per layer
+  // across all N nodes instead of N times, matching step_token numerically.
+  void forward_trie_batch(const TrieNode* nodes, uint32_t N, uint32_t base_pos,
+                          bool commit_to_cache, float* out_hiddens) {
     if (N == 0) return;
-    ensure_caches();
-    const auto& h = model->hdr;
-    const uint32_t D = h.d_model;
-    const uint32_t H = h.n_heads;
-    const uint32_t KVH = h.n_kv_heads;
-    const uint32_t HD = model->head_dim;
+    const uint32_t D = model->hdr.d_model;
     const uint32_t KVD = model->kv_dim;
-    const uint32_t FF = h.d_ff;
-    const uint32_t n_rep = H / KVH;
-    const uint32_t max_cols = std::max(D, FF);
-    const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD));
-    const TrieNode* all_nodes = pool.nodes.data();
-
     auto ensure_vec = [](auto& vec, size_t need) {
       if (vec.size() < need) vec.resize(need);
     };
-    ensure_vec(b_x, static_cast<size_t>(N) * D);
-    ensure_vec(b_xb, static_cast<size_t>(N) * D);
-    ensure_vec(b_q, static_cast<size_t>(N) * D);
-    ensure_vec(b_k, static_cast<size_t>(N) * KVD);
-    ensure_vec(b_v, static_cast<size_t>(N) * KVD);
-    if (model->use_value_residual) ensure_vec(b_v0, static_cast<size_t>(N) * KVD);
-    ensure_vec(b_attn, static_cast<size_t>(N) * D);
-    ensure_vec(b_gate, static_cast<size_t>(N) * FF);
-    ensure_vec(b_up, static_cast<size_t>(N) * FF);
-    ensure_vec(b_qx, static_cast<size_t>(N) * max_cols);
-    ensure_vec(b_qx_pack, static_cast<size_t>(N) * max_cols);
-    ensure_vec(b_xs, N);
+    if (model->use_conv1d) ensure_vec(b_conv, static_cast<size_t>(N) * D);
+    ensure_vec(b_k16, static_cast<size_t>(N) * KVD);
+    ensure_vec(b_v16, static_cast<size_t>(N) * KVD);
 
-    for (uint32_t u = 0; u < N; ++u) {
-      uint32_t tid = all_nodes[start_idx + u].token_id;
-      const int8_t* erow =
-          reinterpret_cast<const int8_t*>(model->tok_emb.data) + static_cast<size_t>(tid) * D;
-      float escale = model->tok_emb.scales[tid];
-      float* dst = b_x.data() + static_cast<size_t>(u) * D;
-      for (uint32_t i = 0; i < D; ++i) dst[i] = static_cast<float>(erow[i]) * escale;
+    uint16_t* conv_buf = model->use_conv1d ? b_conv.data() : nullptr;
+    if (commit_to_cache) {
+      forward_batch_impl<true>(nodes, 0, N, base_pos, conv_buf, 0, b_k16.data(), b_v16.data(), 0,
+                               out_hiddens);
+    } else {
+      forward_batch_impl<false>(nodes, 0, N, base_pos, conv_buf, 0, b_k16.data(), b_v16.data(), 0,
+                                out_hiddens);
     }
+  }
 
-    std::vector<uint32_t> anc_nodes;
-    anc_nodes.reserve(h.max_seq_len);
-
-    for (uint32_t l = 0; l < h.n_layers; ++l) {
-      const auto& lw = model->layers[l];
-      for (uint32_t u = 0; u < N; ++u) {
-        rms_norm(b_x.data() + static_cast<size_t>(u) * D, lw.attn_norm, h.rms_norm_eps, D,
-                 b_xb.data() + static_cast<size_t>(u) * D);
-      }
-
-      if (model->use_conv1d) {
-        const size_t hist_off = static_cast<size_t>(l) * h.max_seq_len * D;
-        const size_t pool_conv_off = static_cast<size_t>(l) * pool.max_nodes * D;
-        const uint16_t* hist_base = conv_hist.data() + hist_off;
-        uint16_t* pconv_base = pool.conv_pool.data() + pool_conv_off;
-        for (uint32_t u = 0; u < N; ++u) {
-          const float* raw_xb = b_xb.data() + static_cast<size_t>(u) * D;
-          uint16_t* cur_c = pconv_base + static_cast<size_t>(start_idx + u) * D;
-          for (uint32_t d = 0; d < D; ++d) cur_c[d] = fp32_to_fp16(raw_xb[d]);
-        }
-        const float* cw = lw.local_conv;
-        for (uint32_t u = 0; u < N; ++u) {
-          const TrieNode& nd = all_nodes[start_idx + u];
-          const uint32_t pos = nd.pos;
-          const int32_t p1 = nd.parent;
-          const uint16_t* prev1 = nullptr;
-          const uint16_t* prev2 = nullptr;
-          if (p1 >= 0) {
-            prev1 = pconv_base + static_cast<size_t>(p1) * D;
-            int32_t p2 = all_nodes[p1].parent;
-            if (p2 >= 0) {
-              prev2 = pconv_base + static_cast<size_t>(p2) * D;
-            } else if (pos >= 2) {
-              prev2 = hist_base + static_cast<size_t>(pos - 2) * D;
-            }
-          } else {
-            if (pos >= 1) prev1 = hist_base + static_cast<size_t>(pos - 1) * D;
-            if (pos >= 2) prev2 = hist_base + static_cast<size_t>(pos - 2) * D;
-          }
-          float* dst_xb = b_xb.data() + static_cast<size_t>(u) * D;
-          for (uint32_t d = 0; d < D; ++d) {
-            float acc = cw[d * 3 + 2] * dst_xb[d];
-            if (prev1) acc += cw[d * 3 + 1] * fp16_to_fp32(prev1[d]);
-            if (prev2) acc += cw[d * 3 + 0] * fp16_to_fp32(prev2[d]);
-            dst_xb[d] += acc;
-          }
-        }
-      }
-
-      quantize_batch(b_xb.data(), N, D, b_qx.data(), b_xs.data(), b_qx_pack.data());
-      matmul_q_batch_prequant(lw.wq, b_xb.data(), b_qx.data(), b_xs.data(), N, b_q.data(),
-                              b_qx_pack.data());
-      matmul_q_batch_prequant(lw.wk, b_xb.data(), b_qx.data(), b_xs.data(), N, b_k.data(),
-                              b_qx_pack.data());
-      matmul_q_batch_prequant(lw.wv, b_xb.data(), b_qx.data(), b_xs.data(), N, b_v.data(),
-                              b_qx_pack.data());
-
-      if (model->use_value_residual) {
-        if (l == 0) {
-          std::memcpy(b_v0.data(), b_v.data(), static_cast<size_t>(N) * KVD * sizeof(float));
-        } else {
-          float a = lw.v_res_alpha;
-          float b_w = 1.0f - a;
-          size_t tot = static_cast<size_t>(N) * KVD;
-          for (size_t i = 0; i < tot; ++i) b_v[i] = b_w * b_v[i] + a * b_v0[i];
-        }
-      }
-
-      const size_t pool_kv_off = static_cast<size_t>(l) * pool.max_nodes * KVD;
-      uint16_t* pk_base = pool.k_pool.data() + pool_kv_off;
-      uint16_t* pv_base = pool.v_pool.data() + pool_kv_off;
-      for (uint32_t u = 0; u < N; ++u) {
-        float* qu = b_q.data() + static_cast<size_t>(u) * D;
-        float* ku = b_k.data() + static_cast<size_t>(u) * KVD;
-        float* vu = b_v.data() + static_cast<size_t>(u) * KVD;
-        if (model->use_qk_norm) {
-          for (uint32_t head = 0; head < H; ++head) {
-            rms_norm(qu + head * HD, lw.q_norm, h.rms_norm_eps, HD, qu + head * HD);
-          }
-          for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
-            rms_norm(ku + kvh * HD, lw.k_norm, h.rms_norm_eps, HD, ku + kvh * HD);
-          }
-        }
-        const uint32_t pos = all_nodes[start_idx + u].pos;
-        const float* cos_row = model->rope_cos.data() + static_cast<size_t>(pos) * (HD / 2);
-        const float* sin_row = model->rope_sin.data() + static_cast<size_t>(pos) * (HD / 2);
-        apply_rope_vec(qu, H, HD, cos_row, sin_row);
-        apply_rope_vec(ku, KVH, HD, cos_row, sin_row);
-
-        uint16_t* k16_dst = pk_base + static_cast<size_t>(start_idx + u) * KVD;
-        uint16_t* v16_dst = pv_base + static_cast<size_t>(start_idx + u) * KVD;
-        fp32_to_fp16_vec(ku, k16_dst, KVD);
-        fp32_to_fp16_vec(vu, v16_dst, KVD);
-      }
-
-      std::fill(b_attn.begin(), b_attn.begin() + static_cast<size_t>(N) * D, 0.0f);
-      const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
-      const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
-      const uint16_t* kc_base = k_cache.data() + layer_off;
-      const uint16_t* vc_base = v_cache.data() + layer_off;
-      for (uint32_t u = 0; u < N; ++u) {
-        anc_nodes.clear();
-        for (int32_t cur = static_cast<int32_t>(start_idx + u); cur >= 0;
-             cur = all_nodes[cur].parent) {
-          anc_nodes.push_back(static_cast<uint32_t>(cur));
-        }
-        const uint32_t n_anc = static_cast<uint32_t>(anc_nodes.size());
-        const uint32_t tot_k = base_pos + n_anc;
-        const float* qu = b_q.data() + static_cast<size_t>(u) * D;
-        float* au = b_attn.data() + static_cast<size_t>(u) * D;
-
-        for (uint32_t head = 0; head < H; ++head) {
-          const float* qh = qu + head * HD;
-          const uint32_t kvh = head / n_rep;
-          const uint16_t* k_head = kc_base + static_cast<size_t>(kvh) * head_stride;
-          const uint16_t* v_head = vc_base + static_cast<size_t>(kvh) * head_stride;
-          float max_s = -1e30f;
-          for (uint32_t t = 0; t < base_pos; ++t) {
-            float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
-            attn_scores[t] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          for (uint32_t a = 0; a < n_anc; ++a) {
-            const uint16_t* kh = pk_base + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
-            float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
-            attn_scores[base_pos + a] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          float sum_exp = 0.0f;
-          for (uint32_t t = 0; t < tot_k; ++t) {
-            float e = std::exp(attn_scores[t] - max_s);
-            attn_scores[t] = e;
-            sum_exp += e;
-          }
-          float inv_sum = 1.0f / sum_exp;
-          float* oh = au + head * HD;
-          for (uint32_t t = 0; t < base_pos; ++t) {
-            float w = attn_scores[t] * inv_sum;
-            axpy_f32_f16(oh, w, v_head + static_cast<size_t>(t) * HD, HD);
-          }
-          for (uint32_t a = 0; a < n_anc; ++a) {
-            float w = attn_scores[base_pos + a] * inv_sum;
-            const uint16_t* vh = pv_base + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
-            axpy_f32_f16(oh, w, vh, HD);
-          }
-        }
-      }
-
-      quantize_batch(b_attn.data(), N, D, b_qx.data(), b_xs.data(), b_qx_pack.data());
-      matmul_q_batch_prequant(lw.wo, b_attn.data(), b_qx.data(), b_xs.data(), N, b_xb.data(),
-                              b_qx_pack.data());
-      size_t tot_d = static_cast<size_t>(N) * D;
-      for (size_t i = 0; i < tot_d; ++i) b_x[i] += b_xb[i];
-
-      for (uint32_t u = 0; u < N; ++u) {
-        rms_norm(b_x.data() + static_cast<size_t>(u) * D, lw.ffn_norm, h.rms_norm_eps, D,
-                 b_xb.data() + static_cast<size_t>(u) * D);
-      }
-      quantize_batch(b_xb.data(), N, D, b_qx.data(), b_xs.data(), b_qx_pack.data());
-      matmul_q_batch_prequant(lw.w_gate, b_xb.data(), b_qx.data(), b_xs.data(), N, b_gate.data(),
-                              b_qx_pack.data());
-      matmul_q_batch_prequant(lw.w_up, b_xb.data(), b_qx.data(), b_xs.data(), N, b_up.data(),
-                              b_qx_pack.data());
-      size_t tot_ff = static_cast<size_t>(N) * FF;
-      for (size_t i = 0; i < tot_ff; ++i) {
-        float g = b_gate[i];
-        b_gate[i] = (g / (1.0f + std::exp(-g))) * b_up[i];
-      }
-      quantize_batch(b_gate.data(), N, FF, b_qx.data(), b_xs.data(), b_qx_pack.data());
-      matmul_q_batch_prequant(lw.w_down, b_gate.data(), b_qx.data(), b_xs.data(), N, b_xb.data(),
-                              b_qx_pack.data());
-      for (size_t i = 0; i < tot_d; ++i) b_x[i] += b_xb[i];
-    }
-
-    for (uint32_t u = 0; u < N; ++u) {
-      rms_norm(b_x.data() + static_cast<size_t>(u) * D, model->final_norm, h.rms_norm_eps, D,
-               out_hiddens + static_cast<size_t>(u) * D);
-    }
+  void step_pool_batch(BeamPool& pool, uint32_t start_idx, uint32_t N, uint32_t base_pos,
+                       float* out_hiddens) {
+    if (N == 0) return;
+    const size_t conv_stride = static_cast<size_t>(pool.max_nodes) * model->hdr.d_model;
+    const size_t kv_stride = static_cast<size_t>(pool.max_nodes) * model->kv_dim;
+    uint16_t* conv_buf = model->use_conv1d ? pool.conv_pool.data() : nullptr;
+    forward_batch_impl<false>(pool.nodes.data(), start_idx, N, base_pos, conv_buf, conv_stride,
+                              pool.k_pool.data(), pool.v_pool.data(), kv_stride, out_hiddens);
   }
 
   float score_single_token_sn(const float* hidden, uint32_t tid) {
