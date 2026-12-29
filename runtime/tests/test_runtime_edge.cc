@@ -29,8 +29,9 @@ const char* kCands[] = {"内存写漏", "内存泄漏", "内村泄漏", "内存�
                         "线程死锁", "磁盘满了", "网络异常", "配置错误"};
 constexpr size_t kNumCands = sizeof(kCands) / sizeof(kCands[0]);
 
-// Scores that exercise batched GEMMs (16 candidates) and a constrained patch; printed with full
-// precision so separate processes with different SYLM_NUM_THREADS can be compared.
+// Scores that exercise batched GEMMs + parallel GQA attention (16 candidates) and a constrained
+// patch; printed with full precision so separate processes with different SYLM_NUM_THREADS can be
+// compared.
 void EmitScores(sylm_session_t* sess) {
   sylm_session_set_context(sess, kCtx, std::strlen(kCtx));
   float scores[kNumCands] = {};
@@ -40,6 +41,95 @@ void EmitScores(sylm_session_t* sess) {
   sylm_hypothesis_t hyps[4] = {};
   const int n = sylm_patch_span(sess, "内存", allowed, nullptr, 2, "了", 4, 4, hyps);
   for (int i = 0; i < n; ++i) std::printf("%s %.6f\n", hyps[i].text, hyps[i].score);
+
+  // Also emit scores after a longer batched prefill + trim_memory cycle to exercise parallel GQA
+  // above the work threshold.
+  sylm_session_trim_memory(sess);
+  const std::string long_ctx = std::string(kCtx) + kCtx;
+  sylm_session_set_context(sess, long_ctx.c_str(), long_ctx.size());
+  float long_scores[kNumCands] = {};
+  sylm_score_candidates(sess, kCands, kNumCands, long_scores, 0);
+  for (float s : long_scores) std::printf("%.6f\n", s);
+}
+
+std::vector<size_t> Utf8CharEnds(const std::string& s) {
+  std::vector<size_t> ends;
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char b = static_cast<unsigned char>(s[i]);
+    size_t clen = 1;
+    if ((b & 0xE0) == 0xC0) clen = 2;
+    else if ((b & 0xF0) == 0xE0) clen = 3;
+    else if ((b & 0xF8) == 0xF0) clen = 4;
+    i += clen;
+    if (i <= s.size()) ends.push_back(i);
+  }
+  return ends;
+}
+
+// Regression test: verify numerical parity between batched trie attention (forward_trie_batch +
+// step_pool_batch) and sequential single-token step_token execution, plus trim_memory scratch
+// release/reallocation.
+void TestBatchedVsStepTokenParity(const sylm_model_t* model) {
+  sylm_session_t* s_seq = sylm_session_create(model);
+  sylm_session_t* s_bat = sylm_session_create(model);
+  CHECK(s_seq != nullptr && s_bat != nullptr);
+  if (!s_seq || !s_bat) {
+    sylm_session_free(s_seq);
+    sylm_session_free(s_bat);
+    return;
+  }
+
+  const std::string ctx = std::string(kCtx) + kCtx;
+  // Build context sequentially (1 UTF-8 character at a time -> step_token).
+  CHECK(sylm_session_set_context(s_seq, "", 0) >= 1);
+  for (size_t end : Utf8CharEnds(ctx)) {
+    CHECK(sylm_session_set_context(s_seq, ctx.c_str(), end) >= 1);
+  }
+
+  // Build context in one batched call (forward_trie_batch) and score 16 candidates (step_pool_batch).
+  CHECK(sylm_session_set_context(s_bat, ctx.c_str(), ctx.size()) >= 1);
+  float bat_scores[kNumCands] = {};
+  CHECK(sylm_score_candidates(s_bat, kCands, kNumCands, bat_scores, 0) == 0);
+
+  // Compare first 4 multi-token candidates against sequential step_token scoring.
+  for (size_t c = 0; c < 4; ++c) {
+    sylm_session_set_context(s_seq, ctx.c_str(), ctx.size());
+    const std::string cand = kCands[c];
+    const auto ends = Utf8CharEnds(cand);
+    float seq_score = 0.0f;
+    size_t prev = 0;
+    std::string cur_ctx = ctx;
+    for (size_t end : ends) {
+      const std::string ch = cand.substr(prev, end - prev);
+      const char* ch_p = ch.c_str();
+      float ch_s = 0.0f;
+      CHECK(sylm_score_candidates(s_seq, &ch_p, 1, &ch_s, 0) == 0);
+      seq_score += ch_s;
+      cur_ctx += ch;
+      sylm_session_set_context(s_seq, cur_ctx.c_str(), cur_ctx.size());
+      prev = end;
+    }
+    const float diff = std::fabs(bat_scores[c] - seq_score);
+    if (diff > 1e-2f) {
+      std::fprintf(stderr, "batched vs step_token mismatch at cand %zu: %.6f vs %.6f (diff=%.6f)\n",
+                   c, bat_scores[c], seq_score, diff);
+      ++g_failures;
+    }
+  }
+
+  // Trim all session caches/scratch buffers and re-run to verify lazy reallocation parity.
+  sylm_session_trim_memory(s_bat);
+  CHECK(sylm_session_set_context(s_bat, ctx.c_str(), ctx.size()) >= 1);
+  float after_trim[kNumCands] = {};
+  CHECK(sylm_score_candidates(s_bat, kCands, kNumCands, after_trim, 0) == 0);
+  for (size_t i = 0; i < kNumCands; ++i) {
+    CHECK(std::fabs(after_trim[i] - bat_scores[i]) < 1e-4f);
+  }
+
+  sylm_session_trim_memory(s_seq);
+  sylm_session_trim_memory(s_bat);
+  sylm_session_free(s_seq);
+  sylm_session_free(s_bat);
 }
 
 std::string RunChild(const char* self, const char* model, int threads) {
@@ -141,13 +231,15 @@ int main(int argc, char** argv) {
   }
   sylm_session_t* sess = sylm_session_create(model);
   if (argc >= 3 && std::strcmp(argv[2], "--emit") == 0) {
+    TestBatchedVsStepTokenParity(model);
     EmitScores(sess);
     sylm_session_free(sess);
     sylm_model_free(model);
-    return 0;
+    return g_failures ? 1 : 0;
   }
 
   TestPatchSpanEdges(sess);
+  TestBatchedVsStepTokenParity(model);
 
   // Thread-pool parity: the pool (and its inline fallback when workers are late) must give the
   // same numbers as a single thread. Oversubscribed runs make late workers likely.

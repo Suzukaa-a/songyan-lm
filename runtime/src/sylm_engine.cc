@@ -1658,6 +1658,96 @@ inline void axpy_f32_f16(float* oh, float w, const uint16_t* v16, uint32_t dim) 
 #endif
 }
 
+inline void fp16_to_fp32_vec(const uint16_t* src, float* dst, uint32_t dim) {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+  const __fp16* s16 = reinterpret_cast<const __fp16*>(src);
+  uint32_t d = 0;
+  for (; d + 8 <= dim; d += 8) {
+    float16x8_t v = vld1q_f16(s16 + d);
+    vst1q_f32(dst + d, vcvt_f32_f16(vget_low_f16(v)));
+    vst1q_f32(dst + d + 4, vcvt_f32_f16(vget_high_f16(v)));
+  }
+  for (; d + 4 <= dim; d += 4) {
+    vst1q_f32(dst + d, vcvt_f32_f16(vld1_f16(s16 + d)));
+  }
+  for (; d < dim; ++d) dst[d] = static_cast<float>(s16[d]);
+#else
+  for (uint32_t d = 0; d < dim; ++d) dst[d] = fp16_to_fp32(src[d]);
+#endif
+}
+
+inline float dot_f32(const float* a, const float* b, uint32_t dim) {
+#if defined(__aarch64__)
+  float32x4_t acc0 = vdupq_n_f32(0.0f);
+  float32x4_t acc1 = vdupq_n_f32(0.0f);
+  uint32_t d = 0;
+  for (; d + 8 <= dim; d += 8) {
+    acc0 = vfmaq_f32(acc0, vld1q_f32(a + d), vld1q_f32(b + d));
+    acc1 = vfmaq_f32(acc1, vld1q_f32(a + d + 4), vld1q_f32(b + d + 4));
+  }
+  for (; d + 4 <= dim; d += 4) {
+    acc0 = vfmaq_f32(acc0, vld1q_f32(a + d), vld1q_f32(b + d));
+  }
+  float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+  for (; d < dim; ++d) sum += a[d] * b[d];
+  return sum;
+#elif defined(__AVX2__)
+  __m256 acc = _mm256_setzero_ps();
+  uint32_t d = 0;
+  for (; d + 8 <= dim; d += 8) {
+    __m256 av = _mm256_loadu_ps(a + d);
+    __m256 bv = _mm256_loadu_ps(b + d);
+#if defined(__FMA__) || defined(_MSC_VER)
+    acc = _mm256_fmadd_ps(av, bv, acc);
+#else
+    acc = _mm256_add_ps(acc, _mm256_mul_ps(av, bv));
+#endif
+  }
+  __m128 lo = _mm256_castps256_ps128(acc);
+  __m128 hi = _mm256_extractf128_ps(acc, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  float sum = _mm_cvtss_f32(s);
+  for (; d < dim; ++d) sum += a[d] * b[d];
+  return sum;
+#else
+  float sum = 0.0f;
+  for (uint32_t d = 0; d < dim; ++d) sum += a[d] * b[d];
+  return sum;
+#endif
+}
+
+inline void axpy_f32(float* y, float w, const float* x, uint32_t dim) {
+#if defined(__aarch64__)
+  float32x4_t wv = vdupq_n_f32(w);
+  uint32_t d = 0;
+  for (; d + 8 <= dim; d += 8) {
+    vst1q_f32(y + d, vfmaq_f32(vld1q_f32(y + d), wv, vld1q_f32(x + d)));
+    vst1q_f32(y + d + 4, vfmaq_f32(vld1q_f32(y + d + 4), wv, vld1q_f32(x + d + 4)));
+  }
+  for (; d + 4 <= dim; d += 4) {
+    vst1q_f32(y + d, vfmaq_f32(vld1q_f32(y + d), wv, vld1q_f32(x + d)));
+  }
+  for (; d < dim; ++d) y[d] += w * x[d];
+#elif defined(__AVX2__)
+  __m256 wv = _mm256_set1_ps(w);
+  uint32_t d = 0;
+  for (; d + 8 <= dim; d += 8) {
+    __m256 yv = _mm256_loadu_ps(y + d);
+    __m256 xv = _mm256_loadu_ps(x + d);
+#if defined(__FMA__) || defined(_MSC_VER)
+    _mm256_storeu_ps(y + d, _mm256_fmadd_ps(wv, xv, yv));
+#else
+    _mm256_storeu_ps(y + d, _mm256_add_ps(yv, _mm256_mul_ps(wv, xv)));
+#endif
+  }
+  for (; d < dim; ++d) y[d] += w * x[d];
+#else
+  for (uint32_t d = 0; d < dim; ++d) y[d] += w * x[d];
+#endif
+}
+
 inline void apply_rope_vec(float* vec, uint32_t n_heads, uint32_t head_dim, const float* cos_row,
                            const float* sin_row) {
   uint32_t half = head_dim / 2;
@@ -1827,6 +1917,9 @@ struct sylm_session {
   std::vector<uint16_t> b_conv;
   std::vector<uint16_t> b_k16;
   std::vector<uint16_t> b_v16;
+  std::vector<uint32_t> b_anc_offsets;
+  std::vector<uint32_t> b_anc_nodes;
+  std::vector<float> b_attn_scores;
 
   struct TrieNode {
     uint32_t token_id;
@@ -2057,6 +2150,166 @@ struct sylm_session {
     rms_norm(x.data(), model->final_norm, h.rms_norm_eps, D, out_hidden);
   }
 
+  // Precompute flattened ancestor chains for N trie nodes starting at start_idx once before the
+  // layer loop. Returns total ancestor entries across all N nodes and sets out_max_anc.
+  uint64_t build_ancestor_paths(const TrieNode* all_nodes, uint32_t start_idx, uint32_t N,
+                                uint32_t& out_max_anc) {
+    b_anc_offsets.resize(static_cast<size_t>(N) + 1);
+    b_anc_nodes.clear();
+    uint32_t max_anc = 0;
+    for (uint32_t u = 0; u < N; ++u) {
+      const uint32_t start = static_cast<uint32_t>(b_anc_nodes.size());
+      b_anc_offsets[u] = start;
+      for (int32_t cur = static_cast<int32_t>(start_idx + u); cur >= 0;
+           cur = all_nodes[cur].parent) {
+        b_anc_nodes.push_back(static_cast<uint32_t>(cur));
+      }
+      const uint32_t n_anc = static_cast<uint32_t>(b_anc_nodes.size()) - start;
+      if (n_anc > max_anc) max_anc = n_anc;
+    }
+    b_anc_offsets[N] = static_cast<uint32_t>(b_anc_nodes.size());
+    out_max_anc = max_anc;
+    return static_cast<uint64_t>(b_anc_nodes.size());
+  }
+
+  // Shared KV-head-outer batched causal GQA attention over cached context [0..base_pos-1] plus
+  // precomputed trie ancestor paths in b_anc_offsets / b_anc_nodes.
+  // Processes all n_rep query heads per KV group together so each FP16 K/V vector is loaded and
+  // converted once per KV head, and dispatches disjoint (node, kv_head) work units across
+  // SylmThreadPool when total attention work exceeds the parallelization threshold.
+  void batched_causal_gqa_attention(uint32_t N, uint32_t base_pos, uint32_t max_anc,
+                                    uint64_t total_anc, const uint16_t* kc_base,
+                                    const uint16_t* vc_base, const uint16_t* extra_k_base,
+                                    const uint16_t* extra_v_base) {
+    if (N == 0) return;
+    const auto& h = model->hdr;
+    const uint32_t D = h.d_model;
+    const uint32_t H = h.n_heads;
+    const uint32_t KVH = h.n_kv_heads;
+    const uint32_t HD = model->head_dim;
+    const uint32_t KVD = model->kv_dim;
+    const uint32_t n_rep = H / KVH;
+    const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
+    const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD));
+
+    const uint32_t total_units = N * KVH;
+    const uint32_t max_tot_k = base_pos + max_anc;
+    const uint64_t total_kv_steps = static_cast<uint64_t>(N) * base_pos + total_anc;
+    const uint64_t work_score = total_kv_steps * static_cast<uint64_t>(H) * HD;
+
+    // Dispatch across worker threads when total attention work amortizes barrier overhead.
+    constexpr uint64_t kParallelAttnThreshold = 65536;
+    auto& pool = SylmThreadPool::instance();
+    const bool use_parallel =
+        (pool.num_threads() > 1) && (total_units >= 2) && (work_score >= kParallelAttnThreshold);
+
+    // Per-worker scratch layout (padded to 16 floats / 64 bytes to prevent false sharing):
+    //   [0 .. n_rep * max_tot_k - 1]  scores[r * tot_k + t]
+    //   [+0 .. n_rep - 1]             max_s[r]
+    //   [+0 .. HD - 1]                kv_f32[d]
+    const size_t raw_slot =
+        static_cast<size_t>(n_rep) * max_tot_k + static_cast<size_t>(n_rep) + HD;
+    const size_t slot_stride = (raw_slot + 15u) & ~static_cast<size_t>(15u);
+    const uint32_t num_slots = use_parallel ? std::min(pool.num_threads(), total_units) : 1u;
+    const size_t need_scores = static_cast<size_t>(num_slots) * slot_stride;
+    if (b_attn_scores.size() < need_scores) b_attn_scores.resize(need_scores);
+
+    const uint32_t* anc_offsets = b_anc_offsets.data();
+    const uint32_t* anc_nodes = b_anc_nodes.data();
+    const float* q_data = b_q.data();
+    float* attn_data = b_attn.data();
+    float* scores_base = b_attn_scores.data();
+
+    std::atomic<uint32_t> next_slot{0};
+    auto run_range = [&](uint32_t unit_begin, uint32_t unit_end) {
+      const uint32_t slot = next_slot.fetch_add(1, std::memory_order_relaxed);
+      float* slot_buf = scores_base + static_cast<size_t>(slot) * slot_stride;
+      float* scores = slot_buf;
+      float* max_s = scores + static_cast<size_t>(n_rep) * max_tot_k;
+      float* kv_f32 = max_s + n_rep;
+
+      for (uint32_t unit = unit_begin; unit < unit_end; ++unit) {
+        const uint32_t u = unit / KVH;
+        const uint32_t kvh = unit % KVH;
+        const uint32_t anc_begin = anc_offsets[u];
+        const uint32_t n_anc = anc_offsets[u + 1] - anc_begin;
+        const uint32_t* anc = anc_nodes + anc_begin;
+        const uint32_t tot_k = base_pos + n_anc;
+
+        const float* q_group =
+            q_data + static_cast<size_t>(u) * D + static_cast<size_t>(kvh) * n_rep * HD;
+        float* o_group =
+            attn_data + static_cast<size_t>(u) * D + static_cast<size_t>(kvh) * n_rep * HD;
+        std::memset(o_group, 0, static_cast<size_t>(n_rep) * HD * sizeof(float));
+
+        const uint16_t* k_head = kc_base + static_cast<size_t>(kvh) * head_stride;
+        const uint16_t* v_head = vc_base + static_cast<size_t>(kvh) * head_stride;
+
+        for (uint32_t r = 0; r < n_rep; ++r) max_s[r] = -1e30f;
+
+        // 1. Q * K^T: load & convert each cached and ancestor FP16 key vector ONCE per KV group.
+        for (uint32_t t = 0; t < base_pos; ++t) {
+          fp16_to_fp32_vec(k_head + static_cast<size_t>(t) * HD, kv_f32, HD);
+          for (uint32_t r = 0; r < n_rep; ++r) {
+            const float sc =
+                dot_f32(q_group + static_cast<size_t>(r) * HD, kv_f32, HD) * inv_sqrt_hd;
+            scores[static_cast<size_t>(r) * tot_k + t] = sc;
+            if (sc > max_s[r]) max_s[r] = sc;
+          }
+        }
+        for (uint32_t a = 0; a < n_anc; ++a) {
+          const uint16_t* kh = extra_k_base + static_cast<size_t>(anc[a]) * KVD +
+                               static_cast<size_t>(kvh) * HD;
+          fp16_to_fp32_vec(kh, kv_f32, HD);
+          for (uint32_t r = 0; r < n_rep; ++r) {
+            const float sc =
+                dot_f32(q_group + static_cast<size_t>(r) * HD, kv_f32, HD) * inv_sqrt_hd;
+            scores[static_cast<size_t>(r) * tot_k + base_pos + a] = sc;
+            if (sc > max_s[r]) max_s[r] = sc;
+          }
+        }
+
+        // 2. Numerically stable softmax per query head in the group.
+        for (uint32_t r = 0; r < n_rep; ++r) {
+          float* sr = scores + static_cast<size_t>(r) * tot_k;
+          const float m = max_s[r];
+          float sum_exp = 0.0f;
+          for (uint32_t t = 0; t < tot_k; ++t) {
+            const float e = std::exp(sr[t] - m);
+            sr[t] = e;
+            sum_exp += e;
+          }
+          const float inv_sum = 1.0f / sum_exp;
+          for (uint32_t t = 0; t < tot_k; ++t) sr[t] *= inv_sum;
+        }
+
+        // 3. Weighted V accumulation: load & convert each FP16 value vector ONCE per KV group.
+        for (uint32_t t = 0; t < base_pos; ++t) {
+          fp16_to_fp32_vec(v_head + static_cast<size_t>(t) * HD, kv_f32, HD);
+          for (uint32_t r = 0; r < n_rep; ++r) {
+            const float w = scores[static_cast<size_t>(r) * tot_k + t];
+            axpy_f32(o_group + static_cast<size_t>(r) * HD, w, kv_f32, HD);
+          }
+        }
+        for (uint32_t a = 0; a < n_anc; ++a) {
+          const uint16_t* vh = extra_v_base + static_cast<size_t>(anc[a]) * KVD +
+                               static_cast<size_t>(kvh) * HD;
+          fp16_to_fp32_vec(vh, kv_f32, HD);
+          for (uint32_t r = 0; r < n_rep; ++r) {
+            const float w = scores[static_cast<size_t>(r) * tot_k + base_pos + a];
+            axpy_f32(o_group + static_cast<size_t>(r) * HD, w, kv_f32, HD);
+          }
+        }
+      }
+    };
+
+    if (use_parallel) {
+      pool.parallel_for_chunks(total_units, 1, run_range);
+    } else {
+      run_range(0, total_units);
+    }
+  }
+
   // Batched forward over a prefix trie of N tokens extending cached_ids[0..base_pos-1].
   // Nodes MUST be in topological order (parent < u). Reads every weight matrix ONCE per layer
   // across all N nodes instead of N times, matching step_token numerically.
@@ -2071,9 +2324,7 @@ struct sylm_session {
     const uint32_t HD = model->head_dim;
     const uint32_t KVD = model->kv_dim;
     const uint32_t FF = h.d_ff;
-    const uint32_t n_rep = H / KVH;
     const uint32_t max_cols = std::max(D, FF);
-    const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD));
 
     auto ensure_vec = [](auto& vec, size_t need) {
       if (vec.size() < need) vec.resize(need);
@@ -2104,9 +2355,9 @@ struct sylm_session {
       for (uint32_t i = 0; i < D; ++i) dst[i] = static_cast<float>(erow[i]) * escale;
     }
 
-    // Precompute ancestor chain for each trie node once (at most max_seq_len entries)
-    std::vector<uint32_t> anc_nodes;
-    anc_nodes.reserve(h.max_seq_len);
+    // Precompute flattened ancestor chains for all N trie nodes once before the layer loop.
+    uint32_t max_anc = 0;
+    const uint64_t total_anc = build_ancestor_paths(nodes, 0, N, max_anc);
 
     // 2. Transformer layers
     for (uint32_t l = 0; l < h.n_layers; ++l) {
@@ -2214,55 +2465,8 @@ struct sylm_session {
       }
 
       // Causal GQA attention per trie node over cached context [0..base_pos-1] + ancestor chain
-      std::fill(b_attn.begin(), b_attn.begin() + static_cast<size_t>(N) * D, 0.0f);
-      const uint16_t* kc_base = k_cache.data() + layer_off;
-      const uint16_t* vc_base = v_cache.data() + layer_off;
-      for (uint32_t u = 0; u < N; ++u) {
-        anc_nodes.clear();
-        for (int32_t cur = static_cast<int32_t>(u); cur >= 0; cur = nodes[cur].parent) {
-          anc_nodes.push_back(static_cast<uint32_t>(cur));
-        }
-        const uint32_t n_anc = static_cast<uint32_t>(anc_nodes.size());
-        const uint32_t tot_k = base_pos + n_anc;
-        const float* qu = b_q.data() + static_cast<size_t>(u) * D;
-        float* au = b_attn.data() + static_cast<size_t>(u) * D;
-
-        for (uint32_t head = 0; head < H; ++head) {
-          const float* qh = qu + head * HD;
-          const uint32_t kvh = head / n_rep;
-          const uint16_t* k_head = kc_base + static_cast<size_t>(kvh) * head_stride;
-          const uint16_t* v_head = vc_base + static_cast<size_t>(kvh) * head_stride;
-          float max_s = -1e30f;
-          for (uint32_t t = 0; t < base_pos; ++t) {
-            float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
-            attn_scores[t] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          for (uint32_t a = 0; a < n_anc; ++a) {
-            const uint16_t* kh = b_k16.data() + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
-            float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
-            attn_scores[base_pos + a] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          float sum_exp = 0.0f;
-          for (uint32_t t = 0; t < tot_k; ++t) {
-            float e = std::exp(attn_scores[t] - max_s);
-            attn_scores[t] = e;
-            sum_exp += e;
-          }
-          float inv_sum = 1.0f / sum_exp;
-          float* oh = au + head * HD;
-          for (uint32_t t = 0; t < base_pos; ++t) {
-            float w = attn_scores[t] * inv_sum;
-            axpy_f32_f16(oh, w, v_head + static_cast<size_t>(t) * HD, HD);
-          }
-          for (uint32_t a = 0; a < n_anc; ++a) {
-            float w = attn_scores[base_pos + a] * inv_sum;
-            const uint16_t* vh = b_v16.data() + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
-            axpy_f32_f16(oh, w, vh, HD);
-          }
-        }
-      }
+      batched_causal_gqa_attention(N, base_pos, max_anc, total_anc, k_cache.data() + layer_off,
+                                   v_cache.data() + layer_off, b_k16.data(), b_v16.data());
 
       quantize_batch(b_attn.data(), N, D, b_qx.data(), b_xs.data(), b_qx_pack.data());
       matmul_q_batch_prequant(lw.wo, b_attn.data(), b_qx.data(), b_xs.data(), N, b_xb.data(),
@@ -2308,9 +2512,7 @@ struct sylm_session {
     const uint32_t HD = model->head_dim;
     const uint32_t KVD = model->kv_dim;
     const uint32_t FF = h.d_ff;
-    const uint32_t n_rep = H / KVH;
     const uint32_t max_cols = std::max(D, FF);
-    const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(HD));
     const TrieNode* all_nodes = pool.nodes.data();
 
     auto ensure_vec = [](auto& vec, size_t need) {
@@ -2338,8 +2540,8 @@ struct sylm_session {
       for (uint32_t i = 0; i < D; ++i) dst[i] = static_cast<float>(erow[i]) * escale;
     }
 
-    std::vector<uint32_t> anc_nodes;
-    anc_nodes.reserve(h.max_seq_len);
+    uint32_t max_anc = 0;
+    const uint64_t total_anc = build_ancestor_paths(all_nodes, start_idx, N, max_anc);
 
     for (uint32_t l = 0; l < h.n_layers; ++l) {
       const auto& lw = model->layers[l];
@@ -2433,58 +2635,10 @@ struct sylm_session {
         fp32_to_fp16_vec(vu, v16_dst, KVD);
       }
 
-      std::fill(b_attn.begin(), b_attn.begin() + static_cast<size_t>(N) * D, 0.0f);
       const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
       const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
-      const uint16_t* kc_base = k_cache.data() + layer_off;
-      const uint16_t* vc_base = v_cache.data() + layer_off;
-      for (uint32_t u = 0; u < N; ++u) {
-        anc_nodes.clear();
-        for (int32_t cur = static_cast<int32_t>(start_idx + u); cur >= 0;
-             cur = all_nodes[cur].parent) {
-          anc_nodes.push_back(static_cast<uint32_t>(cur));
-        }
-        const uint32_t n_anc = static_cast<uint32_t>(anc_nodes.size());
-        const uint32_t tot_k = base_pos + n_anc;
-        const float* qu = b_q.data() + static_cast<size_t>(u) * D;
-        float* au = b_attn.data() + static_cast<size_t>(u) * D;
-
-        for (uint32_t head = 0; head < H; ++head) {
-          const float* qh = qu + head * HD;
-          const uint32_t kvh = head / n_rep;
-          const uint16_t* k_head = kc_base + static_cast<size_t>(kvh) * head_stride;
-          const uint16_t* v_head = vc_base + static_cast<size_t>(kvh) * head_stride;
-          float max_s = -1e30f;
-          for (uint32_t t = 0; t < base_pos; ++t) {
-            float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
-            attn_scores[t] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          for (uint32_t a = 0; a < n_anc; ++a) {
-            const uint16_t* kh = pk_base + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
-            float sc = dot_f32_f16(qh, kh, HD) * inv_sqrt_hd;
-            attn_scores[base_pos + a] = sc;
-            if (sc > max_s) max_s = sc;
-          }
-          float sum_exp = 0.0f;
-          for (uint32_t t = 0; t < tot_k; ++t) {
-            float e = std::exp(attn_scores[t] - max_s);
-            attn_scores[t] = e;
-            sum_exp += e;
-          }
-          float inv_sum = 1.0f / sum_exp;
-          float* oh = au + head * HD;
-          for (uint32_t t = 0; t < base_pos; ++t) {
-            float w = attn_scores[t] * inv_sum;
-            axpy_f32_f16(oh, w, v_head + static_cast<size_t>(t) * HD, HD);
-          }
-          for (uint32_t a = 0; a < n_anc; ++a) {
-            float w = attn_scores[base_pos + a] * inv_sum;
-            const uint16_t* vh = pv_base + static_cast<size_t>(anc_nodes[a]) * KVD + kvh * HD;
-            axpy_f32_f16(oh, w, vh, HD);
-          }
-        }
-      }
+      batched_causal_gqa_attention(N, base_pos, max_anc, total_anc, k_cache.data() + layer_off,
+                                   v_cache.data() + layer_off, pk_base, pv_base);
 
       quantize_batch(b_attn.data(), N, D, b_qx.data(), b_xs.data(), b_qx_pack.data());
       matmul_q_batch_prequant(lw.wo, b_attn.data(), b_qx.data(), b_xs.data(), N, b_xb.data(),
@@ -2781,6 +2935,9 @@ SYLM_API void sylm_session_trim_memory(sylm_session_t* session) {
   std::vector<uint16_t>().swap(session->b_conv);
   std::vector<uint16_t>().swap(session->b_k16);
   std::vector<uint16_t>().swap(session->b_v16);
+  std::vector<uint32_t>().swap(session->b_anc_offsets);
+  std::vector<uint32_t>().swap(session->b_anc_nodes);
+  std::vector<float>().swap(session->b_attn_scores);
   session->invalidate_ephemeral_caches();
   session->cand_pool.release();
   session->tier3_pool.release();
