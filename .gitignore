@@ -18,8 +18,13 @@ runtime/build/
 *.safetensors
 *.npz
 *.sygr
+*.sybase
+*.sypack
+*.syasr
+*.sypost
 .scratch/
 .local/
 .env
 *.env
 *.egg-info/
+AGENTS.md

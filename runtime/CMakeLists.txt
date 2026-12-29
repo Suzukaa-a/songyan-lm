@@ -8,24 +8,91 @@ option(SONGYAN_LM_ENABLE_AVX2 "Enable x86_64 AVX2/FMA SIMD kernels" ON)
 
 find_package(Threads REQUIRED)
 
-add_library(songyan_lm STATIC
+add_library(songyan_keyboard_objects OBJECT
     src/sylm_engine.cc
+    src/key_encoder.cc
+    src/songyan_mobile.cc
+    src/mobile_spelling.cc
+)
+target_compile_definitions(songyan_keyboard_objects PRIVATE SONGYAN_QUANT_KERNELS_ONLY SONGYAN_KEYBOARD_ONLY)
+target_include_directories(songyan_keyboard_objects PRIVATE include)
+set_target_properties(songyan_keyboard_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(songyan_keyboard STATIC $<TARGET_OBJECTS:songyan_keyboard_objects>)
+add_library(songyan_keyboard_shared SHARED $<TARGET_OBJECTS:songyan_keyboard_objects>)
+set_target_properties(songyan_keyboard_shared PROPERTIES OUTPUT_NAME "songyan_keyboard")
+
+# Dictation can ship without the keyboard loader, grammar engine or typing weights.
+add_library(songyan_speech_objects OBJECT
+    src/sylm_engine.cc
+    src/mobile_aed.cc
+    src/mobile_audio.cc
+    src/mobile_dictation.cc
+    src/mobile_transcription.cc
+)
+target_compile_definitions(songyan_speech_objects PRIVATE SONGYAN_QUANT_KERNELS_ONLY)
+target_include_directories(songyan_speech_objects PRIVATE include)
+set_target_properties(songyan_speech_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(songyan_speech STATIC $<TARGET_OBJECTS:songyan_speech_objects>)
+add_library(songyan_speech_shared SHARED $<TARGET_OBJECTS:songyan_speech_objects>)
+set_target_properties(songyan_speech_shared PROPERTIES OUTPUT_NAME "songyan_speech")
+add_library(songyan_dictation_shared SHARED
+    src/sylm_engine.cc
+    src/mobile_audio.cc
+    src/mobile_dictation.cc
+)
+target_compile_definitions(songyan_dictation_shared PRIVATE SONGYAN_QUANT_KERNELS_ONLY)
+target_include_directories(songyan_dictation_shared PUBLIC include)
+target_link_libraries(songyan_dictation_shared PUBLIC Threads::Threads)
+set_target_properties(songyan_dictation_shared PROPERTIES OUTPUT_NAME "songyan_dictation")
+foreach(target songyan_speech songyan_speech_shared songyan_keyboard songyan_keyboard_shared)
+  target_include_directories(${target} PUBLIC include)
+  target_link_libraries(${target} PUBLIC Threads::Threads)
+endforeach()
+
+set(SONGYAN_MOBILE_SOURCES
+    src/sylm_engine.cc
+    src/key_encoder.cc
+    src/songyan_mobile.cc
+    src/mobile_aed.cc
+    src/mobile_audio.cc
+    src/mobile_dictation.cc
+    src/mobile_ctc.cc
+    src/mobile_english.cc
+    src/mobile_transcription.cc
+    src/mobile_spelling.cc
+    src/mobile_phrases.cc
+    src/mobile_phrase_index.cc
     src/sygr_engine.cc
 )
+add_library(songyan_lm STATIC ${SONGYAN_MOBILE_SOURCES})
 target_include_directories(songyan_lm PUBLIC include)
 target_link_libraries(songyan_lm PUBLIC Threads::Threads)
 
-if(MSVC)
-  target_compile_options(songyan_lm PRIVATE /O2 /W4)
-  if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
-    target_compile_options(songyan_lm PRIVATE /arch:AVX2)
-  endif()
-else()
-  target_compile_options(songyan_lm PRIVATE -O3 -fvisibility=hidden -Wall -Wextra)
-  if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    target_compile_options(songyan_lm PRIVATE -mavx2 -mfma)
-  endif()
+add_library(songyan_mobile_shared SHARED ${SONGYAN_MOBILE_SOURCES})
+set_target_properties(songyan_mobile_shared PROPERTIES OUTPUT_NAME "songyan_mobile")
+target_include_directories(songyan_mobile_shared PUBLIC include)
+target_link_libraries(songyan_mobile_shared PUBLIC Threads::Threads)
+option(SONGYAN_SPELLING_TRAINING "Collect training-only spelling comparisons" OFF)
+if(SONGYAN_SPELLING_TRAINING)
+  target_compile_definitions(songyan_mobile_shared PRIVATE SONGYAN_SPELLING_TRAINING)
 endif()
+
+foreach(target songyan_lm songyan_mobile_shared songyan_speech_objects songyan_keyboard_objects songyan_dictation_shared)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /O2 /W4)
+    if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+      target_compile_options(${target} PRIVATE /arch:AVX2)
+    endif()
+  else()
+    target_compile_options(${target} PRIVATE -O3 -fvisibility=hidden -Wall -Wextra)
+    if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+      target_compile_options(${target} PRIVATE -mavx2 -mfma)
+    endif()
+  endif()
+endforeach()
+
+add_executable(songyan src/songyan_infer.cc)
+target_link_libraries(songyan PRIVATE songyan_lm)
 
 add_executable(test_runtime tests/test_runtime.cc)
 target_link_libraries(test_runtime PRIVATE songyan_lm)
@@ -73,4 +140,37 @@ if(SONGYAN_LM_TEST_MODEL)
 endif()
 if(SONGYAN_LM_TEST_GRAMMAR)
   add_test(NAME grammar COMMAND test_grammar "${SONGYAN_LM_TEST_GRAMMAR}")
+endif()
+
+add_executable(test_quantized tests/test_quantized.cc)
+# Exercise the deployed speech kernels; the CTC attention test also needs the combined library.
+target_link_libraries(test_quantized PRIVATE songyan_speech songyan_lm)
+add_test(NAME quantized COMMAND test_quantized)
+
+add_executable(test_ctc_search tests/test_ctc_search.cc)
+add_test(NAME ctc_search COMMAND test_ctc_search)
+
+add_executable(test_mobile tests/test_mobile.cc)
+target_link_libraries(test_mobile PRIVATE songyan_lm)
+add_executable(test_keyboard tests/test_keyboard.cc)
+target_link_libraries(test_keyboard PRIVATE songyan_keyboard)
+set(SONGYAN_MOBILE_TEST_MODEL "" CACHE FILEPATH "Path to a keyboard.sym model for native tests")
+set(SONGYAN_AUDIO_TEST_MODEL "" CACHE FILEPATH "Optional matching audio.syma for native tests")
+set(SONGYAN_PRONUNCIATIONS "" CACHE FILEPATH "Optional Chinese and English pronunciation table")
+if(SONGYAN_PRONUNCIATIONS)
+  add_test(NAME phrases COMMAND test_mobile --phrases "${SONGYAN_PRONUNCIATIONS}")
+endif()
+set(SONGYAN_SPELLING_TEST_INDEX "" CACHE FILEPATH "Optional full and double pinyin spelling index")
+set(SONGYAN_NINE_TEST_INDEX "" CACHE FILEPATH "Optional spelling index exported with --nine")
+if(SONGYAN_NINE_TEST_INDEX AND SONGYAN_MOBILE_TEST_MODEL)
+  add_test(NAME numeric_keys COMMAND test_keyboard "${SONGYAN_MOBILE_TEST_MODEL}" "${SONGYAN_NINE_TEST_INDEX}")
+endif()
+if(SONGYAN_SPELLING_TEST_INDEX)
+  add_test(NAME spelling COMMAND test_mobile --spelling "${SONGYAN_SPELLING_TEST_INDEX}")
+  if(SONGYAN_MOBILE_TEST_MODEL)
+    add_test(NAME suggest COMMAND test_mobile "${SONGYAN_MOBILE_TEST_MODEL}" --suggest "${SONGYAN_SPELLING_TEST_INDEX}")
+  endif()
+endif()
+if(SONGYAN_MOBILE_TEST_MODEL)
+  add_test(NAME mobile COMMAND test_mobile "${SONGYAN_MOBILE_TEST_MODEL}" ${SONGYAN_AUDIO_TEST_MODEL})
 endif()

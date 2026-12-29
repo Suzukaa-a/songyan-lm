@@ -270,6 +270,30 @@ SygrModel* sygr_model_validate(SygrModel* m, sylm_load_status_t* out_status) {
 
 extern "C" {
 
+SygrModel* sygr_model_load_fd(int fd) {
+#ifdef _WIN32
+  (void)fd;
+  return nullptr;
+#else
+  if (fd < 0) return nullptr;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 ||
+      !S_ISREG(st.st_mode) ||
+      st.st_size < static_cast<off_t>(sizeof(SygrHeader)) ||
+      static_cast<uint64_t>(st.st_size) > kMaxFileBytes) {
+    return nullptr;
+  }
+  auto* m = new (std::nothrow) SygrModel();
+  if (!m) return nullptr;
+  m->fd = -1; // Caller retains ownership of fd; Linux mmap keeps backing inode pinned.
+  m->file_size = static_cast<size_t>(st.st_size);
+  void* ptr = ::mmap(nullptr, m->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (ptr == MAP_FAILED) { sygr_model_free(m); return nullptr; }
+  m->data = static_cast<const uint8_t*>(ptr);
+  return sygr_model_validate(m, nullptr);
+#endif
+}
+
 SygrModel* sygr_model_load_mmap(const char* path) {
   return sygr_model_load_mmap_ex(path, nullptr);
 }

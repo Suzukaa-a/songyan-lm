@@ -2,7 +2,7 @@
 
 # songyan-lm
 
-**端侧中英文语言模型（`.sylm`）、语法模型（`.sygr`）、C++ `mmap` 运行时与 `librime` 插件。**
+**端侧听写、中英文语言模型（`.sylm`）、语法模型（`.sygr`）、C++ `mmap` 运行时与 `librime` 插件。**
 
 [![Hugging Face 模型](https://img.shields.io/badge/Hugging%20Face-Suzukaa--a%2Fsongyan--lm-yellow)](https://huggingface.co/Suzukaa-a/songyan-lm)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
@@ -19,6 +19,7 @@
 
 ## 核心特性
 
+- **离线听写**支持边说边预览，松手后可以校对。ARM64 设备上长句定稿更快。
 - **零依赖 C++17/20 `mmap` 运行时：** 独立单文件推理引擎（`sylm_engine.cc`、`sygr_engine.cc`），只读 `mmap` 零拷贝加载、ARM64 NEON / i8mm 向量加速、候选前缀 KV-Cache 共享，并支持移动端低内存回收。
 - **整句重排与上屏联想：** `.sygr` 字符 n-gram 语法打分（支持 CJK 扩展 A/B 与普粤联合叠加）配合 `.sylm` 因果 GQA Transformer 整句重排、复用缓存的局部 Tier-3 补全与连续上屏联想预测。
 - **噪声信道错键纠正（有无 `.sylm` 均可用）：** 结合高斯按键落点概率与音节纠错（破音节、多键、漏键、`-ian`/`-ain` 换位、`t`/`y` 滑键），覆盖全拼及小鹤 / 自然码 / 微软双拼，精确命中始终优先、不误抢准确输入。
@@ -26,7 +27,7 @@
 
 ## 目录结构
 
-- `runtime/` — 独立 C++17/20 `mmap` 运行时（`sylm_engine.cc`、`sygr_engine.cc`）及测试
+- `runtime/` — C++ 打字与语法引擎（`sylm_engine.cc`、`sygr_engine.cc`）、`songyan_speech` 的[听写接口](runtime/include/songyan_dictation.h)和测试
 - `rime-plugin/` — `librime` 插件（`songyan_lm_filter`、`songyan_lm_predictor`、`songyan_lm_predict_translator`、`songyan_grammar`）与真实 `librime` 端到端测试
 - `src/songyan_lm/` — 模型训练、导出与 `.sygr` 构建脚本
 - `eval/` — 输入法错键与候选评测集（`typo_benchmark_v1.json`）
@@ -68,8 +69,10 @@ patch:
 ```bash
 cmake -B runtime/build -S runtime -DCMAKE_BUILD_TYPE=Release
 cmake --build runtime/build -j
+ctest --test-dir runtime/build --output-on-failure
 ./runtime/build/test_runtime path/to/songyan_lm_30m_q4.sylm
 ./runtime/build/test_grammar path/to/songyan_gram_12m.sygr
+./runtime/build/test_mobile --review path/to/mandarin.syad path/to/voice.syav < mono-16k-s16le.pcm
 ```
 
 ### 插件端到端测试（真实 `librime`）
@@ -104,7 +107,7 @@ python3 scripts/run_e2e_benchmark.py --librime-prefix <前缀> \
 | [songyan-android](https://github.com/Suzukaa-a/songyan-android) | 松烟输入法 Android 版 |
 | [songyan-ios](https://github.com/Suzukaa-a/songyan-ios) | 松烟输入法 iPhone / iPad 版 |
 | [songyan-pinyin](https://github.com/Suzukaa-a/songyan-pinyin) | 松烟拼音与双拼 RIME 输入方案、词库、粤语词表与热词库 |
-| [songyan-asr](https://github.com/Suzukaa-a/songyan-asr) | 端侧流式普通话 / 方言 / 粤语 / 英文语音识别模型（`.syasr`）与独立 Android 扩展 |
+| [songyan-asr](https://github.com/Suzukaa-a/songyan-asr) | 松烟键盘的离线语音润色、标点和数字格式处理 |
 | [songyan-themes](https://github.com/Suzukaa-a/songyan-themes) | 网页外观编辑器（[在线打开](https://suzukaa-a.github.io/songyan-themes/)），Android 与 iOS 通用 |
 
 ## 许可
