@@ -70,7 +70,7 @@ class ModelConfig:
         Path(path).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "ModelConfig":
+    def load(cls, path: str | Path) -> ModelConfig:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         # Backward compatible with v1 configs lacking new fields
         defaults = {

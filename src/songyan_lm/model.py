@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import math
-from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -64,7 +63,7 @@ class QATInt4Linear(nn.Module):
 
 
 def precompute_rope_freqs(
-    head_dim: int, max_seq_len: int, theta: float = 10000.0, device: Optional[torch.device] = None
+    head_dim: int, max_seq_len: int, theta: float = 10000.0, device: torch.device | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
     t = torch.arange(max_seq_len, device=device).float()
@@ -98,7 +97,7 @@ class CausalDepthwiseConv1d(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        conv_state: Optional[torch.Tensor] = None,
+        conv_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # x: [B, T, D], conv_state: [B, D, K-1] or None
         B, T, D = x.shape
@@ -142,8 +141,8 @@ class GQAAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
-        v0: Optional[torch.Tensor] = None,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        v0: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         B, T, _ = x.shape
         q = self.wq(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
@@ -214,10 +213,10 @@ class TransformerBlock(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
-        conv_state: Optional[torch.Tensor] = None,
-        v0: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        conv_state: torch.Tensor | None = None,
+        v0: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor | None, torch.Tensor]:
         xn = self.attn_norm(x)
         new_conv_state = None
         if self.use_conv1d:
@@ -286,17 +285,17 @@ class SongyanLM(nn.Module):
     def forward_hidden(
         self,
         input_ids: torch.Tensor,
-        kv_caches: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
-        conv_states: Optional[list[Optional[torch.Tensor]]] = None,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        conv_states: list[torch.Tensor | None] | None = None,
         start_pos: int = 0,
-    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]], list[Optional[torch.Tensor]]]:
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]], list[torch.Tensor | None]]:
         _, T = input_ids.shape
         x = self.tok_emb(input_ids)
         cos = self.rope_cos[start_pos : start_pos + T]
         sin = self.rope_sin[start_pos : start_pos + T]
         new_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
-        new_convs: list[Optional[torch.Tensor]] = []
-        v0: Optional[torch.Tensor] = None
+        new_convs: list[torch.Tensor | None] = []
+        v0: torch.Tensor | None = None
         for idx, layer in enumerate(self.layers):
             cache_i = kv_caches[idx] if kv_caches is not None else None
             conv_i = conv_states[idx] if conv_states is not None else None
@@ -310,7 +309,7 @@ class SongyanLM(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        targets: Optional[torch.Tensor] = None,
+        targets: torch.Tensor | None = None,
         sn_weight: float = 0.05,
         mtp_weight: float = 0.25,
         ignore_index: int = 0,
@@ -403,7 +402,7 @@ class SongyanLM(nn.Module):
         beam_width: int = 6,
         max_steps: int = 3,
         top_k: int = 6,
-        forbid_ids: Optional[set[int]] = None,
+        forbid_ids: set[int] | None = None,
     ) -> list[tuple[list[int], float]]:
         device = self.tok_emb.weight.device
         max_ctx = self.cfg.max_seq_len - max_steps - 1

@@ -39,7 +39,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Iterator
+from collections.abc import Iterator
 
 import numpy as np
 
@@ -99,7 +99,7 @@ class VerifiedLexiconPinyin:
         self.max_word_len = max_word_len
 
     @classmethod
-    def from_tsv_gz(cls, path: str | Path) -> "VerifiedLexiconPinyin":
+    def from_tsv_gz(cls, path: str | Path) -> VerifiedLexiconPinyin:
         word_py: dict[str, tuple[tuple[str, ...], float]] = {}
         max_len = 1
         opener = gzip.open if str(path).endswith(".gz") else open

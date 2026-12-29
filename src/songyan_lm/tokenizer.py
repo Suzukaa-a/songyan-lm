@@ -14,7 +14,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
-from typing import Iterable
+from collections.abc import Iterable
 
 PAD_ID = 0
 BOS_ID = 1
@@ -173,9 +173,9 @@ class SongyanTokenizer:
     @classmethod
     def extend_with_pinyin(
         cls,
-        base: "SongyanTokenizer",
+        base: SongyanTokenizer,
         syllables: Iterable[str] = MANDARIN_SYLLABLES_413,
-    ) -> "SongyanTokenizer":
+    ) -> SongyanTokenizer:
         """Append <CTX>, <PY>, <HZ> and dedicated Mandarin syllable tokens (0..base-1 untouched)."""
         id_to_bytes = list(base.id_to_bytes)
         seen = set(id_to_bytes)
@@ -200,7 +200,7 @@ class SongyanTokenizer:
         texts: Iterable[str],
         vocab_size: int = 8192,
         target_ascii_tokens: int = 2200,
-    ) -> "SongyanTokenizer":
+    ) -> SongyanTokenizer:
         """Build a balanced CJK-char + ASCII/EN-subword + byte-fallback vocabulary."""
         unicode_counts: Counter[str] = Counter()
         ascii_word_counts: Counter[str] = Counter()
@@ -364,7 +364,7 @@ class SongyanTokenizer:
         Path(path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "SongyanTokenizer":
+    def load(cls, path: str | Path) -> SongyanTokenizer:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         id_to_bytes = [bytes.fromhex(h) for h in payload["tokens_hex"]]
         return cls(id_to_bytes)
