@@ -85,6 +85,92 @@ constexpr uint32_t kFlagQuantInt4G32 = 1u << 3;
 constexpr uint32_t kFlagUseValueResidual = 1u << 4;
 constexpr uint32_t kFlagFp16Scales = 1u << 5;
 
+constexpr uint8_t kImeTokAlwaysBad = 1u << 0;
+constexpr uint8_t kImeTokAsciiWordStart = 1u << 1;
+constexpr uint8_t kImeTokDisallowedPunct = 1u << 2;
+
+inline bool is_ascii_word_char(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+inline bool is_valid_utf8_ime_text(const std::string& s) {
+  if (s.empty()) return false;
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n) {
+    unsigned char b0 = p[i];
+    uint32_t cp = 0;
+    size_t len = 0;
+    if (b0 < 0x80) {
+      if (b0 < 0x20 || b0 == 0x7F) return false;
+      cp = b0;
+      len = 1;
+    } else if ((b0 & 0xE0) == 0xC0) {
+      len = 2;
+      if (i + 2 > n || (p[i + 1] & 0xC0) != 0x80) return false;
+      cp = ((b0 & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+      if (cp < 0x80) return false;
+    } else if ((b0 & 0xF0) == 0xE0) {
+      len = 3;
+      if (i + 3 > n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
+      cp = ((b0 & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    } else if ((b0 & 0xF8) == 0xF0) {
+      len = 4;
+      if (i + 4 > n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80 ||
+          (p[i + 3] & 0xC0) != 0x80) {
+        return false;
+      }
+      cp = ((b0 & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) |
+           (p[i + 3] & 0x3Fu);
+      if (cp < 0x10000 || cp > 0x10FFFF) return false;
+    } else {
+      return false;
+    }
+    if (cp == 0xFFFD) return false;
+    i += len;
+  }
+  return true;
+}
+
+inline uint8_t compute_ime_token_flags(uint32_t tid, const std::string& s) {
+  uint8_t flags = 0;
+  bool always_bad = false;
+  if (tid < kByteOffset) {
+    always_bad = true;
+  } else if (tid < kByteOffset + 256) {
+    // Reject raw byte fallback tokens for control chars and non-ASCII bytes so beams never
+    // emit incomplete UTF-8 fragments (which render as U+FFFD replacement diamonds in the UI).
+    uint32_t b = tid - kByteOffset;
+    if (b < 0x20 || b >= 0x7F) always_bad = true;
+  }
+  if (!always_bad) {
+    if (!is_valid_utf8_ime_text(s)) {
+      always_bad = true;
+    } else {
+      bool all_space = true;
+      for (unsigned char c : s) {
+        if (c != ' ') {
+          all_space = false;
+          break;
+        }
+      }
+      if (all_space) always_bad = true;
+    }
+  }
+  if (always_bad) flags |= kImeTokAlwaysBad;
+  if (!s.empty() && is_ascii_word_char(static_cast<unsigned char>(s.front()))) {
+    flags |= kImeTokAsciiWordStart;
+  }
+  if (s == "，" || s == "。" || s == "！" || s == "？" || s == "、" || s == "；" || s == "：" ||
+      s == "," || s == "." || s == "!" || s == "?" || s == ":" || s == ";" || s == "-" ||
+      s == " ") {
+    flags |= kImeTokDisallowedPunct;
+  }
+  return flags;
+}
+
 inline float fp16_to_fp32(uint16_t h) {
 #if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
   __fp16 f;
@@ -1708,6 +1794,7 @@ struct sylm_model {
   std::vector<float> rope_sin;
 
   std::vector<std::string> id_to_bytes;
+  std::vector<uint8_t> ime_token_flags;
   std::unordered_map<std::string, uint32_t> ascii_map;
   std::unordered_map<std::string, uint32_t> unicode_map;
   size_t max_ascii_len = 1;
@@ -2634,6 +2721,7 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   std::memcpy(lens.data(), tok_ptr, len_table_bytes);
   size_t cur = len_table_bytes;
   model->id_to_bytes.resize(h.vocab_size);
+  model->ime_token_flags.resize(h.vocab_size);
   for (uint32_t i = 0; i < h.vocab_size; ++i) {
     if (cur + lens[i] > h.tok_size) return nullptr;
     std::string tok(reinterpret_cast<const char*>(tok_ptr + cur), lens[i]);
@@ -2653,6 +2741,7 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
         model->unicode_map[tok] = i;
       }
     }
+    model->ime_token_flags[i] = compute_ime_token_flags(i, tok);
     model->id_to_bytes[i] = std::move(tok);
   }
 
@@ -3090,51 +3179,6 @@ SYLM_API int sylm_score_candidates(sylm_session_t* session, const char* const* c
 
 namespace {
 
-inline bool is_ascii_word_char(unsigned char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
-
-inline bool is_valid_utf8_ime_text(const std::string& s) {
-  if (s.empty()) return false;
-  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
-  const size_t n = s.size();
-  size_t i = 0;
-  while (i < n) {
-    unsigned char b0 = p[i];
-    uint32_t cp = 0;
-    size_t len = 0;
-    if (b0 < 0x80) {
-      if (b0 < 0x20 || b0 == 0x7F) return false;
-      cp = b0;
-      len = 1;
-    } else if ((b0 & 0xE0) == 0xC0) {
-      len = 2;
-      if (i + 2 > n || (p[i + 1] & 0xC0) != 0x80) return false;
-      cp = ((b0 & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
-      if (cp < 0x80) return false;
-    } else if ((b0 & 0xF0) == 0xE0) {
-      len = 3;
-      if (i + 3 > n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
-      cp = ((b0 & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
-      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
-    } else if ((b0 & 0xF8) == 0xF0) {
-      len = 4;
-      if (i + 4 > n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80 ||
-          (p[i + 3] & 0xC0) != 0x80) {
-        return false;
-      }
-      cp = ((b0 & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) |
-           (p[i + 3] & 0x3Fu);
-      if (cp < 0x10000 || cp > 0x10FFFF) return false;
-    } else {
-      return false;
-    }
-    if (cp == 0xFFFD) return false;
-    i += len;
-  }
-  return true;
-}
-
 inline std::string canonical_punct_key(const std::string& s) {
   if (s == "," || s == "，") return ",";
   if (s == "." || s == "。") return ".";
@@ -3181,36 +3225,12 @@ int predict_next_impl(sylm_session_t* session, int beam_width, int max_steps, in
   std::vector<Beam> all_results;
 
   session->compute_log_probs(session->last_hidden.data(), session->logits.data());
-  auto is_bad_ime_token = [&](uint32_t tid, bool allow_punct, bool is_step0) -> bool {
-    if (tid < kByteOffset) return true;
-    // Reject raw byte fallback tokens for control chars and non-ASCII bytes so beams never
-    // emit incomplete UTF-8 fragments (which render as U+FFFD replacement diamonds in the UI).
-    if (tid < kByteOffset + 256) {
-      uint32_t b = tid - kByteOffset;
-      if (b < 0x20 || b >= 0x7F) return true;
-    }
-    const std::string& s = session->model->id_to_bytes[tid];
-    if (!is_valid_utf8_ime_text(s)) return true;
-    bool all_space = true;
-    for (unsigned char c : s) {
-      if (c != ' ') all_space = false;
-    }
-    if (all_space) return true;
-    if (is_step0 && block_step0_ascii_word &&
-        is_ascii_word_char(static_cast<unsigned char>(s.front()))) {
-      return true;
-    }
-    if (!allow_punct) {
-      if (s == "，" || s == "。" || s == "！" || s == "？" || s == "、" || s == "；" ||
-          s == "：" || s == "," || s == "." || s == "!" || s == "?" || s == ":" || s == ";" ||
-          s == "-" || s == " ") {
-        return true;
-      }
-    }
-    return false;
-  };
+  const uint8_t* ime_flags = session->model->ime_token_flags.data();
+  const uint8_t step0_bad_mask = static_cast<uint8_t>(
+      kImeTokAlwaysBad | (block_step0_ascii_word ? kImeTokAsciiWordStart : 0u));
+  const uint8_t cont_bad_mask = static_cast<uint8_t>(kImeTokAlwaysBad | kImeTokDisallowedPunct);
   for (uint32_t fid = 0; fid < V; ++fid) {
-    if (is_bad_ime_token(fid, /*allow_punct=*/true, /*is_step0=*/true)) {
+    if ((ime_flags[fid] & step0_bad_mask) != 0) {
       session->logits[fid] = -1e9f;
     }
   }
@@ -3226,7 +3246,7 @@ int predict_next_impl(sylm_session_t* session, int beam_width, int max_steps, in
     if (session->logits[tid] <= -1e8f) continue;
     float lp = session->logits[tid];
     all_results.push_back({{tid}, lp, -1});
-    if (!is_bad_ime_token(tid, /*allow_punct=*/false, /*is_step0=*/true)) {
+    if ((ime_flags[tid] & cont_bad_mask) == 0) {
       beams.push_back({{tid}, lp, -1});
     }
   }
@@ -3289,7 +3309,7 @@ int predict_next_impl(sylm_session_t* session, int beam_width, int max_steps, in
         const auto& bm = beams[bi];
         float* lp = batch_logits.data() + static_cast<size_t>(bi) * V;
         for (uint32_t fid = 0; fid < V; ++fid) {
-          if (is_bad_ime_token(fid, /*allow_punct=*/false, /*is_step0=*/false)) {
+          if ((ime_flags[fid] & cont_bad_mask) != 0) {
             lp[fid] = -1e9f;
           }
         }
