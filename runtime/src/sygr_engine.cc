@@ -67,18 +67,32 @@ inline uint32_t read_u32_unaligned(const uint8_t* p) {
   return v;
 }
 
-inline uint64_t hash_bytes(const uint8_t* data, size_t len) {
-  uint64_t h = 14695981039346656037ULL;
+constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
+constexpr uint64_t kFnvPrime = 1099511628211ULL;
+
+inline uint64_t fnv1a_update_bytes(uint64_t h, const uint8_t* data, size_t len) {
   for (size_t i = 0; i < len; ++i) {
     h ^= static_cast<uint64_t>(data[i]);
-    h *= 1099511628211ULL;
+    h *= kFnvPrime;
   }
+  return h;
+}
+
+inline uint64_t fnv1a_update_codepoints(uint64_t h, const uint32_t* cps, size_t n) {
+  return fnv1a_update_bytes(h, reinterpret_cast<const uint8_t*>(cps), n * sizeof(uint32_t));
+}
+
+inline uint64_t finalize_hash(uint64_t h) {
   h ^= h >> 33;
   h *= 0xff51afd7ed558ccdULL;
   h ^= h >> 33;
   h *= 0xc4ceb9fe1a85ec53ULL;
   h ^= h >> 33;
   return h;
+}
+
+inline uint64_t hash_bytes(const uint8_t* data, size_t len) {
+  return finalize_hash(fnv1a_update_bytes(kFnvOffsetBasis, data, len));
 }
 
 inline uint64_t hash_codepoints(const uint32_t* cps, size_t n) {
@@ -205,14 +219,117 @@ inline bool is_clause_punct(uint32_t cp) {
   }
 }
 
+// Strictly decodes one valid UTF-8 codepoint ending at `end` (`end > begin`).
+// Updates `end` to the start of the decoded codepoint on success; returns false on
+// invalid or truncated UTF-8 so the caller can fall back to forward decoding.
+inline bool decode_utf8_prev(const uint8_t* begin, const uint8_t*& end, uint32_t* cp_out) {
+  const uint8_t* p = end - 1;
+  const uint8_t b0 = *p;
+  if (b0 < 0x80) {
+    *cp_out = b0;
+    end = p;
+    return true;
+  }
+  if ((b0 & 0xC0) != 0x80) return false;
+
+  size_t cont = 1;
+  while (p > begin && cont < 3 && ((p[-1] & 0xC0) == 0x80)) {
+    --p;
+    ++cont;
+  }
+  if (p == begin) return false;
+  --p;
+  const uint8_t lead = *p;
+  if (cont == 1 && (lead & 0xE0) == 0xC0) {
+    *cp_out = ((lead & 0x1F) << 6) | (p[1] & 0x3F);
+    end = p;
+    return true;
+  }
+  if (cont == 2 && (lead & 0xF0) == 0xE0) {
+    *cp_out = ((lead & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    end = p;
+    return true;
+  }
+  if (cont == 3 && (lead & 0xF8) == 0xF0) {
+    *cp_out = ((lead & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+    end = p;
+    return true;
+  }
+  return false;
+}
+
+inline void extract_context_tail_forward_fallback(const char* context, std::vector<uint32_t>& seq) {
+  std::vector<uint32_t> ctx_cps;
+  utf8_to_codepoints(context, ctx_cps);
+  size_t start = ctx_cps.size();
+  bool hit_punct = false;
+  while (start > 0 && (ctx_cps.size() - start) < 4) {
+    if (is_clause_punct(ctx_cps[start - 1])) {
+      hit_punct = true;
+      break;
+    }
+    --start;
+  }
+  if (hit_punct || start == 0) {
+    seq.push_back(kClauseStartCp);
+  }
+  seq.insert(seq.end(), ctx_cps.begin() + static_cast<ptrdiff_t>(start), ctx_cps.end());
+}
+
+inline void extract_context_tail(const char* context, std::vector<uint32_t>& seq) {
+  const auto* begin = reinterpret_cast<const uint8_t*>(context);
+  const uint8_t* cur = begin + std::strlen(context);
+  uint32_t tail[4];
+  size_t tail_count = 0;
+  bool hit_punct = false;
+
+  while (cur > begin && tail_count < 4) {
+    uint32_t cp = 0;
+    if (!decode_utf8_prev(begin, cur, &cp)) {
+      extract_context_tail_forward_fallback(context, seq);
+      return;
+    }
+    if (is_clause_punct(cp)) {
+      hit_punct = true;
+      break;
+    }
+    tail[tail_count++] = cp;
+  }
+
+  // Verify up to 3 bytes immediately preceding `cur` form valid UTF-8 so a malformed lead
+  // byte just before the tail window cannot have swallowed bytes across `cur` in forward
+  // decoding, and so an invalid-only prefix before a 4-char tail matches `start == 0`.
+  if (cur > begin) {
+    const uint8_t* check = cur;
+    const uint8_t* guard = (static_cast<size_t>(cur - begin) > 3) ? (cur - 3) : begin;
+    while (check > guard) {
+      uint32_t dummy = 0;
+      if (!decode_utf8_prev(begin, check, &dummy)) {
+        extract_context_tail_forward_fallback(context, seq);
+        return;
+      }
+    }
+  }
+
+  if (hit_punct || cur == begin) {
+    seq.push_back(kClauseStartCp);
+  }
+  for (size_t i = tail_count; i > 0; --i) {
+    seq.push_back(tail[i - 1]);
+  }
+}
+
 // Recursive Modified Kneser-Ney backoff log P(cp_cur | history) for char 1..4-gram
 float mkn_char_logp(const SygrModel* m, const uint32_t* seq, size_t pos) {
   const size_t max_ctx = std::min<size_t>(pos, kMaxOrder - 1);
+  const uint32_t* cur_cp = seq + pos;
   float accum_bo = 0.0f;
   for (int ctx_len = static_cast<int>(max_ctx); ctx_len >= 0; --ctx_len) {
     const size_t start = pos - static_cast<size_t>(ctx_len);
     const size_t n = static_cast<size_t>(ctx_len) + 1;
-    const uint64_t h = hash_codepoints(seq + start, n);
+    const uint64_t prefix_h =
+        fnv1a_update_codepoints(kFnvOffsetBasis, seq + start, static_cast<size_t>(ctx_len));
+    const uint64_t h = finalize_hash(fnv1a_update_codepoints(prefix_h, cur_cp, 1));
 
     if (n == 4) {
       if (const auto* e = m->order4.find(h)) {
@@ -224,7 +341,7 @@ float mkn_char_logp(const SygrModel* m, const uint32_t* seq, size_t pos) {
       }
     }
     if (ctx_len > 0) {
-      const uint64_t h_ctx = hash_codepoints(seq + start, static_cast<size_t>(ctx_len));
+      const uint64_t h_ctx = finalize_hash(prefix_h);
       if (const auto* ce = m->orders[ctx_len - 1].find(h_ctx)) {
         accum_bo += static_cast<float>(ce->backoff_q) / kScoreScale;
       }
@@ -323,24 +440,9 @@ double sygr_query(const SygrModel* m, const char* context, const char* word, int
   // Reused per thread: librime and the plugin call this thousands of times per keystroke on the
   // engine thread, so per-call vector allocation dominated short queries.
   thread_local std::vector<uint32_t> seq;
-  thread_local std::vector<uint32_t> ctx_cps;
   seq.clear();
   if (context && *context) {
-    ctx_cps.clear();
-    utf8_to_codepoints(context, ctx_cps);
-    size_t start = ctx_cps.size();
-    bool hit_punct = false;
-    while (start > 0 && (ctx_cps.size() - start) < 4) {
-      if (is_clause_punct(ctx_cps[start - 1])) {
-        hit_punct = true;
-        break;
-      }
-      --start;
-    }
-    if (hit_punct || start == 0) {
-      seq.push_back(kClauseStartCp);
-    }
-    seq.insert(seq.end(), ctx_cps.begin() + static_cast<ptrdiff_t>(start), ctx_cps.end());
+    extract_context_tail(context, seq);
   } else {
     seq.push_back(kClauseStartCp);
   }
