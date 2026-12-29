@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 import urllib.request
-from typing import Iterator
+from typing import Any, Iterator
 
 import torch
 import torch.nn.functional as F

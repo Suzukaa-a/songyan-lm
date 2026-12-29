@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cpp:
+    name: C++ (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Configure and build runtime
+        run: |
+          cmake -S runtime -B runtime/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build runtime/build --parallel
+
+      - name: Run model-free runtime tests
+        run: ctest --test-dir runtime/build --output-on-failure
+
+      - name: Configure, build, and test rime-plugin
+        run: |
+          cmake -S rime-plugin -B build/rime-plugin -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/rime-plugin --parallel
+          ctest --test-dir build/rime-plugin --output-on-failure
+
+  python-lint:
+    name: Python Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: python3 -m pip install --no-cache-dir ruff==0.17.6
+
+      - name: Check Python syntax (py_compile)
+        run: find src scripts -name '*.py' -print0 | xargs -0 python3 -m py_compile
+
+      - name: Run ruff check
+        run: ruff check --select E9,F63,F7,F82 src scripts
