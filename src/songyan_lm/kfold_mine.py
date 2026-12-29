@@ -35,7 +35,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 from .data import EvalIsolator
 from .rerank_losses import char_match_ratio
@@ -47,7 +47,7 @@ _STRIP_PUNCT_RE = re.compile(r'[，,、：:""\'\'「」『』（）()\s]')
 
 def doc_fold_id(doc_text: str, num_folds: int = 5, salt: str = "songyan_v9_kfold") -> int:
     """Deterministic document-level fold assignment in [0, num_folds)."""
-    h = hashlib.blake2b(f"{salt}:{doc_text}".encode("utf-8"), digest_size=8).digest()
+    h = hashlib.blake2b(f"{salt}:{doc_text}".encode(), digest_size=8).digest()
     return int.from_bytes(h, "little") % num_folds
 
 

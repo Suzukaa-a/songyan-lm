@@ -18,7 +18,7 @@ import re
 import threading
 from collections import defaultdict
 from pathlib import Path
-from typing import Iterator
+from collections.abc import Iterator
 
 _CSW_ASCII_RE = re.compile(r"[A-Za-z]{2,}")
 _DAILY_CSW_RE = re.compile(
