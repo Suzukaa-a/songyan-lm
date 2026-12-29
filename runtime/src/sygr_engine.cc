@@ -235,7 +235,58 @@ float mkn_char_logp(const SygrModel* m, const uint32_t* seq, size_t pos) {
 
 }  // namespace
 
+static SygrModel* sygr_model_validate(SygrModel* m) {
+  std::memcpy(&m->hdr, m->data, sizeof(SygrHeader));
+  if (m->hdr.magic != kSygrMagic ||
+      m->hdr.version != kSygrVersion ||
+      m->hdr.max_order != kMaxOrder ||
+      !std::isfinite(m->hdr.default_unigram_lp) ||
+      m->hdr.default_unigram_lp > 0.0f || m->hdr.default_unigram_lp < -50.0f ||
+      !std::isfinite(m->hdr.rear_penalty) ||
+      std::fabs(m->hdr.rear_penalty) > 50.0f) {
+    sygr_model_free(m);
+    return nullptr;
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    if (!m->orders[i].bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[i], m->hdr.counts[i])) {
+      sygr_model_free(m);
+      return nullptr;
+    }
+  }
+  if (!m->order4.bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[3], m->hdr.counts[3]) ||
+      !m->typos.bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[4], m->hdr.typo_count)) {
+    sygr_model_free(m);
+    return nullptr;
+  }
+
+  return m;
+}
+
 extern "C" {
+
+SygrModel* sygr_model_load_fd(int fd) {
+#ifdef _WIN32
+  (void)fd;
+  return nullptr;
+#else
+  if (fd < 0) return nullptr;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 ||
+      !S_ISREG(st.st_mode) ||
+      st.st_size < static_cast<off_t>(sizeof(SygrHeader)) ||
+      static_cast<uint64_t>(st.st_size) > kMaxFileBytes) {
+    return nullptr;
+  }
+  auto* m = new SygrModel();
+  m->fd = -1; // Caller retains ownership of fd; Linux mmap keeps backing inode pinned.
+  m->file_size = static_cast<size_t>(st.st_size);
+  void* ptr = ::mmap(nullptr, m->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (ptr == MAP_FAILED) { sygr_model_free(m); return nullptr; }
+  m->data = static_cast<const uint8_t*>(ptr);
+  return sygr_model_validate(m);
+#endif
+}
 
 SygrModel* sygr_model_load_mmap(const char* path) {
   if (!path || !*path) return nullptr;
@@ -277,31 +328,7 @@ SygrModel* sygr_model_load_mmap(const char* path) {
   m->data = static_cast<const uint8_t*>(ptr);
 #endif
 
-  std::memcpy(&m->hdr, m->data, sizeof(SygrHeader));
-  if (m->hdr.magic != kSygrMagic ||
-      m->hdr.version != kSygrVersion ||
-      m->hdr.max_order != kMaxOrder ||
-      !std::isfinite(m->hdr.default_unigram_lp) ||
-      m->hdr.default_unigram_lp > 0.0f || m->hdr.default_unigram_lp < -50.0f ||
-      !std::isfinite(m->hdr.rear_penalty) ||
-      std::fabs(m->hdr.rear_penalty) > 50.0f) {
-    sygr_model_free(m);
-    return nullptr;
-  }
-
-  for (int i = 0; i < 3; ++i) {
-    if (!m->orders[i].bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[i], m->hdr.counts[i])) {
-      sygr_model_free(m);
-      return nullptr;
-    }
-  }
-  if (!m->order4.bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[3], m->hdr.counts[3]) ||
-      !m->typos.bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[4], m->hdr.typo_count)) {
-    sygr_model_free(m);
-    return nullptr;
-  }
-
-  return m;
+  return sygr_model_validate(m);
 }
 
 void sygr_model_free(SygrModel* m) {

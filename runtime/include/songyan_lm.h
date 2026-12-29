@@ -27,8 +27,9 @@ typedef struct sylm_hypothesis {
   float score;
 } sylm_hypothesis_t;
 
-/* Load an INT8 .sylm model via read-only mmap. Returns NULL on error. */
+/* Load an INT8 .sylm model via read-only mmap (by path or open POSIX fd). Returns NULL on error. */
 SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path);
+SYLM_API sylm_model_t* sylm_model_load_fd(int fd);
 SYLM_API void sylm_model_free(sylm_model_t* model);
 
 /* Create/destroy a per-engine-thread inference session holding the KV-cache. */

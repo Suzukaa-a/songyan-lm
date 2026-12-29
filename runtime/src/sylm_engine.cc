@@ -2,7 +2,10 @@
 // Supports both .sylm v1 (INT8) and .sylm v2 (Native QAT-INT4 group-32 + Causal Conv1d + QK-Norm).
 // Designed for static linking into songyan-ios (RimeKit) and songyan-android (libsongyan_rime.so).
 
+#include "quantized.h"
+#if !defined(SONGYAN_QUANT_KERNELS_ONLY)
 #include "songyan_lm.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -52,6 +55,9 @@
 #endif
 #if defined(__aarch64__) && defined(__APPLE__)
 #include <sys/sysctl.h>
+#if !defined(__ARM_FEATURE_DOTPROD)
+#define SYLM_RUNTIME_DOTPROD 1
+#endif
 #if !defined(__ARM_FEATURE_MATMUL_INT8)
 #define SYLM_RUNTIME_I8MM 1
 #endif
@@ -73,6 +79,7 @@
 
 namespace {
 
+#if !defined(SONGYAN_QUANT_KERNELS_ONLY)
 constexpr size_t kHeaderSize = 128;
 constexpr size_t kAlign = 64;
 constexpr uint32_t kBosId = 1;
@@ -93,7 +100,7 @@ inline bool is_ascii_word_char(unsigned char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-inline bool is_valid_utf8_ime_text(const std::string& s) {
+inline bool is_valid_utf8_ime_text(std::string_view s) {
   if (s.empty()) return false;
   const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
   const size_t n = s.size();
@@ -134,7 +141,7 @@ inline bool is_valid_utf8_ime_text(const std::string& s) {
   return true;
 }
 
-inline uint8_t compute_ime_token_flags(uint32_t tid, const std::string& s) {
+inline uint8_t compute_ime_token_flags(uint32_t tid, std::string_view s) {
   uint8_t flags = 0;
   bool always_bad = false;
   if (tid < kByteOffset) {
@@ -170,6 +177,7 @@ inline uint8_t compute_ime_token_flags(uint32_t tid, const std::string& s) {
   }
   return flags;
 }
+#endif
 
 inline float fp16_to_fp32(uint16_t h) {
 #if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
@@ -204,8 +212,11 @@ inline float fp16_to_fp32(uint16_t h) {
 #endif
 }
 
-inline float read_scale(const float* scales_f32, const uint16_t* scales_f16, uint32_t idx) {
-  return scales_f16 ? fp16_to_fp32(scales_f16[idx]) : scales_f32[idx];
+inline float read_scale(const songyan::QMatrix& mat, size_t i) {
+  if (!mat.scales_f16) return mat.scales[i];
+  uint16_t bits = mat.scales_f16[i];
+  if (mat.has_scale_delta) bits = uint16_t(bits + mat.scale_delta[i]);
+  return fp16_to_fp32(bits);
 }
 
 inline uint16_t fp32_to_fp16(float x) {
@@ -240,6 +251,9 @@ inline uint16_t fp32_to_fp16(float x) {
 #endif
 }
 
+using songyan::QMatrix;
+
+#if !defined(SONGYAN_QUANT_KERNELS_ONLY)
 inline size_t align_up(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
 
 struct Header {
@@ -262,16 +276,6 @@ struct Header {
   uint32_t qat_group_size;
 };
 
-struct QMatrix {
-  const uint8_t* data = nullptr;        // int8_t* for INT8, packed uint8_t* for INT4-g32
-  const float* scales = nullptr;        // [rows] for INT8, [rows * (cols / group_size)] for INT4-g32 (fp32)
-  const uint16_t* scales_f16 = nullptr; // [rows * (cols / group_size)] for INT4-g32 (fp16)
-  uint32_t rows = 0;
-  uint32_t cols = 0;
-  uint32_t group_size = 32;
-  bool is_int4 = false;
-};
-
 struct LayerWeights {
   const float* attn_norm = nullptr;
   const float* local_conv = nullptr;  // [d_model * conv_kernel] if kFlagUseConv1d
@@ -287,6 +291,8 @@ struct LayerWeights {
   QMatrix w_up;
   QMatrix w_down;
 };
+
+#endif
 
 inline float quantize_act(const float* x, int8_t* qx, uint32_t n) {
 #if defined(__aarch64__)
@@ -348,6 +354,7 @@ inline float quantize_act(const float* x, int8_t* qx, uint32_t n) {
 #endif
 }
 
+#if !defined(SONGYAN_QUANT_KERNELS_ONLY)
 inline void fp32_to_fp16_vec(const float* src, uint16_t* dst, uint32_t n) {
 #if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
   __fp16* d16 = reinterpret_cast<__fp16*>(dst);
@@ -362,6 +369,8 @@ inline void fp32_to_fp16_vec(const float* src, uint16_t* dst, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) dst[i] = fp32_to_fp16(src[i]);
 #endif
 }
+
+#endif
 
 // Low-jitter persistent thread pool for 18M-50M CPU GEMM/GEMV parallelization.
 // Workers spin briefly between layers (zero OS wakeup jitter inside a forward pass) then park on a
@@ -476,6 +485,11 @@ class SylmThreadPool {
     }
 #endif
     unsigned hw = std::thread::hardware_concurrency();
+#if defined(__ANDROID__) && defined(SONGYAN_QUANT_KERNELS_ONLY)
+    // Speech runs off the UI thread and uses larger projections than typing.
+    // One caller and one worker can share them even with two CPUs available.
+    if (hw == 2) return 2;
+#endif
     if (hw <= 2) return 1;
     // Cap at 4 threads: 18M-50M models saturate memory bandwidth around 3-4 P-cores on mobile.
     return std::min(4u, std::max(2u, hw / 2));
@@ -569,15 +583,27 @@ class SylmThreadPool {
     for (;;) {
       uint64_t cur = epoch_.load(std::memory_order_acquire);
       if (cur == seen) {
-        // Short spin (~100-150 us) keeps consecutive layer GEMMs jitter-free without OS wakeup.
+#if defined(__ANDROID__) && defined(__aarch64__) && \
+    defined(SONGYAN_QUANT_KERNELS_ONLY) && !defined(SONGYAN_KEYBOARD_ONLY)
+        // ARM YIELD may finish before the next speech projection is ready.
+        // Keep the existing poll budget on slower cores.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(20);
+        int polls = 4000;
+#else
+        constexpr int polls = 4000;
+#endif
         bool woke = false;
-        for (int s = 0; s < 4000; ++s) {
+        for (int s = 0; s < polls; ++s) {
           cpu_yield();
           cur = epoch_.load(std::memory_order_acquire);
           if (cur != seen) {
             woke = true;
             break;
           }
+#if defined(__ANDROID__) && defined(__aarch64__) && \
+    defined(SONGYAN_QUANT_KERNELS_ONLY) && !defined(SONGYAN_KEYBOARD_ONLY)
+          if (s+1 == polls && std::chrono::steady_clock::now() < deadline) polls += 128;
+#endif
         }
         if (!woke) {
           std::unique_lock<std::mutex> lk(wake_mu_);
@@ -598,9 +624,75 @@ class SylmThreadPool {
   }
 };
 
+#if defined(__ARM_FEATURE_DOTPROD) || defined(SYLM_RUNTIME_DOTPROD)
+// Flipping the nibble sign bit converts offset binary to two's complement.
+// Keep the sign in bit 7 and remove the factor of 16 after the integer dot.
+__attribute__((target("dotprod"))) inline int32x4_t dot_q4_shifted(const uint8_t* w,
+                                                                     const int8_t* x) {
+  const auto packed = veorq_u8(vld1q_u8(w), vdupq_n_u8(0x88));
+  const auto lo = vreinterpretq_s8_u8(vshlq_n_u8(packed, 4));
+  const auto hi = vreinterpretq_s8_u8(vandq_u8(packed, vdupq_n_u8(0xf0)));
+  const auto acc = vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(x));
+  return vdotq_s32(acc, hi, vld1q_s8(x + 16));
+}
+
+__attribute__((target("dotprod"))) inline float32x2_t accumulate_q4_groups(
+    float32x2_t sums, const uint8_t* w, const int8_t* q, uint16x4_t bits) {
+  const auto a = dot_q4_shifted(w, q);
+  const auto b = dot_q4_shifted(w + 16, q + 32);
+  const auto c = dot_q4_shifted(w + 32, q + 64);
+  const auto d = dot_q4_shifted(w + 48, q + 96);
+  const auto dots = vpaddq_s32(vpaddq_s32(a, b), vpaddq_s32(c, d));
+  const auto f = vcvtq_n_f32_s32(dots, 4);
+  const auto s = vcvt_f32_f16(vreinterpret_f16_u16(bits));
+  // The causal prefill kernel uses the same even/odd accumulation order.
+  sums = vfma_f32(sums, vget_low_f32(f), vget_low_f32(s));
+  return vfma_f32(sums, vget_high_f32(f), vget_high_f32(s));
+}
+
+__attribute__((target("dotprod"))) inline float dot_q4_four_groups(
+    const uint8_t* w, const QMatrix& mat, size_t base, const int8_t* x, float scale, uint32_t cols) {
+  const uint16_t* scales = mat.scales_f16 + base;
+  float32x2_t sums = vdup_n_f32(0.f);
+  if (mat.has_scale_delta) {
+    // Widen eight signed differences in registers and reconstruct the exact
+    // half bits before conversion. No expanded copy outlives the dot product.
+    const auto* delta = mat.scale_delta + base;
+    uint32_t k = 0;
+    for (; k + 256 <= cols; k += 256) {
+      const auto bits = vreinterpretq_s16_u16(vld1q_u16(scales + k / 32));
+      const auto mixed = vreinterpretq_u16_s16(vaddw_s8(bits, vld1_s8(delta + k / 32)));
+      sums = accumulate_q4_groups(sums, w + k / 2, x + k, vget_low_u16(mixed));
+      sums = accumulate_q4_groups(sums, w + k / 2 + 64, x + k + 128, vget_high_u16(mixed));
+    }
+    if (k < cols) {
+      int8x8_t tail = vdup_n_s8(0);
+      std::memcpy(&tail, delta + k / 32, 4);
+      const auto bits = vreinterpret_s16_u16(vld1_u16(scales + k / 32));
+      const auto mixed = vadd_s16(bits, vget_low_s16(vmovl_s8(tail)));
+      sums = accumulate_q4_groups(sums, w + k / 2, x + k, vreinterpret_u16_s16(mixed));
+    }
+  } else {
+    for (uint32_t k = 0; k < cols; k += 128)
+      sums = accumulate_q4_groups(sums, w + k / 2, x + k, vld1_u16(scales + k / 32));
+  }
+  return vaddv_f32(sums) * scale;
+}
+#endif
+
+
 #if defined(SYLM_RUNTIME_DOTPROD)
 inline bool cpu_has_dotprod() {
-  static const bool has_dp = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+  static const bool has_dp = [] {
+#if defined(__APPLE__)
+    // A13 and A14 have SDOT without I8MM, and the generic iOS target enables neither.
+    int value = 0;
+    size_t size = sizeof(value);
+    return sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 && value != 0;
+#else
+    return (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#endif
+  }();
   return has_dp;
 }
 
@@ -655,8 +747,10 @@ __attribute__((target("dotprod"))) inline void dot_q8_2rows_dotprod(
 }
 
 __attribute__((target("dotprod"))) inline float dot_q4_g32_row_dotprod(
-    const uint8_t* w_row, const float* w_scales, const uint16_t* w_scales_f16, const int8_t* qx,
+    const uint8_t* w_row, const QMatrix& mat, size_t base, const int8_t* qx,
     float x_scale, uint32_t cols) {
+  if (mat.scales_f16 && cols % 128 == 0)
+    return dot_q4_four_groups(w_row, mat, base, qx, x_scale, cols);
   const uint32_t n_groups = cols / 32;
   const uint8x16_t mask0f = vdupq_n_u8(0x0F);
   const int8x16_t bias8 = vdupq_n_s8(8);
@@ -676,8 +770,8 @@ __attribute__((target("dotprod"))) inline float dot_q4_g32_row_dotprod(
     acc0 = vdotq_s32(acc0, w0_hi, vld1q_s8(qx + g * 32 + 16));
     acc1 = vdotq_s32(acc1, w1_hi, vld1q_s8(qx + (g + 1) * 32 + 16));
 
-    row_sum0 += static_cast<float>(vaddvq_s32(acc0)) * read_scale(w_scales, w_scales_f16, g);
-    row_sum1 += static_cast<float>(vaddvq_s32(acc1)) * read_scale(w_scales, w_scales_f16, g + 1);
+    row_sum0 += static_cast<float>(vaddvq_s32(acc0)) * read_scale(mat, base + g);
+    row_sum1 += static_cast<float>(vaddvq_s32(acc1)) * read_scale(mat, base + g + 1);
   }
   for (; g < n_groups; ++g) {
     uint8x16_t packed = vld1q_u8(w_row + g * 16);
@@ -685,7 +779,7 @@ __attribute__((target("dotprod"))) inline float dot_q4_g32_row_dotprod(
     int8x16_t w_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), bias8);
     int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(qx + g * 32));
     acc = vdotq_s32(acc, w_hi, vld1q_s8(qx + g * 32 + 16));
-    row_sum0 += static_cast<float>(vaddvq_s32(acc)) * read_scale(w_scales, w_scales_f16, g);
+    row_sum0 += static_cast<float>(vaddvq_s32(acc)) * read_scale(mat, base + g);
   }
   return (row_sum0 + row_sum1) * x_scale;
 }
@@ -768,12 +862,14 @@ inline float dot_q8_row(const int8_t* w_row, float w_scale, const int8_t* qx, fl
 }
 
 // High-speed ARM NEON Group-32 INT4 GEMV (vdotq_s32 on ARMv8.2+ dotprod, vmull_s8 on ARMv8.0).
-inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
-                            const uint16_t* w_scales_f16, const int8_t* qx, float x_scale,
+inline float dot_q4_g32_row(const uint8_t* w_row, const QMatrix& mat, size_t base,
+                            const int8_t* qx, float x_scale,
                             const float* x_fp32, uint32_t cols) {
   const uint32_t n_groups = cols / 32;
 #if defined(__ARM_FEATURE_DOTPROD)
   (void)x_fp32;
+  if (mat.scales_f16 && cols % 128 == 0)
+    return dot_q4_four_groups(w_row, mat, base, qx, x_scale, cols);
   const uint8x16_t mask0f = vdupq_n_u8(0x0F);
   const int8x16_t bias8 = vdupq_n_s8(8);
   float row_sum0 = 0.0f;
@@ -792,8 +888,8 @@ inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
     acc0 = vdotq_s32(acc0, w0_hi, vld1q_s8(qx + g * 32 + 16));
     acc1 = vdotq_s32(acc1, w1_hi, vld1q_s8(qx + (g + 1) * 32 + 16));
 
-    row_sum0 += static_cast<float>(vaddvq_s32(acc0)) * read_scale(w_scales, w_scales_f16, g);
-    row_sum1 += static_cast<float>(vaddvq_s32(acc1)) * read_scale(w_scales, w_scales_f16, g + 1);
+    row_sum0 += static_cast<float>(vaddvq_s32(acc0)) * read_scale(mat, base + g);
+    row_sum1 += static_cast<float>(vaddvq_s32(acc1)) * read_scale(mat, base + g + 1);
   }
   for (; g < n_groups; ++g) {
     uint8x16_t packed = vld1q_u8(w_row + g * 16);
@@ -801,7 +897,7 @@ inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
     int8x16_t w_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)), bias8);
     int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w_lo, vld1q_s8(qx + g * 32));
     acc = vdotq_s32(acc, w_hi, vld1q_s8(qx + g * 32 + 16));
-    row_sum0 += static_cast<float>(vaddvq_s32(acc)) * read_scale(w_scales, w_scales_f16, g);
+    row_sum0 += static_cast<float>(vaddvq_s32(acc)) * read_scale(mat, base + g);
   }
   return (row_sum0 + row_sum1) * x_scale;
 #elif defined(__ARM_NEON)
@@ -828,7 +924,7 @@ inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
     pair = vpadd_s32(pair, pair);
     int32_t gsum = vget_lane_s32(pair, 0);
 #endif
-    row_sum += static_cast<float>(gsum) * read_scale(w_scales, w_scales_f16, g);
+    row_sum += static_cast<float>(gsum) * read_scale(mat, base + g);
   }
   return row_sum * x_scale;
 #elif defined(__AVX2__)
@@ -849,7 +945,7 @@ inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
     __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
     s4 = _mm_hadd_epi32(s4, s4);
     s4 = _mm_hadd_epi32(s4, s4);
-    row_sum += static_cast<float>(_mm_cvtsi128_si32(s4)) * read_scale(w_scales, w_scales_f16, g);
+    row_sum += static_cast<float>(_mm_cvtsi128_si32(s4)) * read_scale(mat, base + g);
   }
   return row_sum * x_scale;
 #else
@@ -865,7 +961,7 @@ inline float dot_q4_g32_row(const uint8_t* w_row, const float* w_scales,
       int w_hi = static_cast<int>(p[j] >> 4) - 8;
       gsum += static_cast<float>(w_lo) * xg[j] + static_cast<float>(w_hi) * xg[j + 16];
     }
-    row_sum += gsum * read_scale(w_scales, w_scales_f16, g);
+    row_sum += gsum * read_scale(mat, base + g);
   }
   return row_sum;
 #endif
@@ -888,11 +984,8 @@ inline void matvec_q_prequant(const QMatrix& mat, const float* x, const int8_t* 
           if (r + 2 < r_end) {
             __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
           }
-          const float* sf32 =
-              mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-          const uint16_t* sf16 =
-              mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-          out[r] = dot_q4_g32_row_dotprod(mat.data + static_cast<size_t>(r) * row_bytes, sf32, sf16,
+          const size_t base = size_t(r) * n_groups;
+          out[r] = dot_q4_g32_row_dotprod(mat.data + static_cast<size_t>(r) * row_bytes, mat, base,
                                           qx, x_scale, C);
         }
         return;
@@ -902,11 +995,8 @@ inline void matvec_q_prequant(const QMatrix& mat, const float* x, const int8_t* 
         if (r + 2 < r_end) {
           __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
         }
-        const float* sf32 =
-            mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-        const uint16_t* sf16 =
-            mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-        out[r] = dot_q4_g32_row(mat.data + static_cast<size_t>(r) * row_bytes, sf32, sf16, qx,
+        const size_t base = size_t(r) * n_groups;
+        out[r] = dot_q4_g32_row(mat.data + static_cast<size_t>(r) * row_bytes, mat, base, qx,
                                 x_scale, x, C);
       }
     } else {
@@ -941,12 +1031,13 @@ inline void matvec_q_prequant(const QMatrix& mat, const float* x, const int8_t* 
   }
 }
 
-inline void matvec_q(const QMatrix& mat, const float* x, int8_t* qx_scratch, float* out) {
+inline float matvec_q(const QMatrix& mat, const float* x, int8_t* qx_scratch, float* out) {
   float x_scale = 1.0f;
 #if defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_NEON) || defined(__AVX2__)
   x_scale = quantize_act(x, qx_scratch, mat.cols);
 #endif
   matvec_q_prequant(mat, x, qx_scratch, x_scale, out);
+  return x_scale;
 }
 
 #if defined(SYLM_RUNTIME_DOTPROD)
@@ -1025,6 +1116,9 @@ inline bool cpu_has_i8mm() {
 }
 #endif
 
+// The speech encoder and decoder both reduce 5120-wide feed-forward states.
+// Size group scales with the same bound as the unpacked weights.
+[[maybe_unused]] constexpr uint32_t kMaxBatchedCols = 5120;
 #if defined(__ARM_FEATURE_MATMUL_INT8) || defined(SYLM_RUNTIME_I8MM)
 #if defined(SYLM_RUNTIME_I8MM)
 #define SYLM_I8MM_ATTR __attribute__((target("i8mm")))
@@ -1046,8 +1140,375 @@ inline void pack_activations_i8mm(const int8_t* qx_all, uint32_t N, uint32_t C, 
   }
 }
 
-// ARMv8.6-A I8MM (SMMLA) 2-row x 4-activation batched Q4_G32 GEMM over row slice [r_begin, r_end).
+// Rounding before the next quantization can alter a whole transcription.
+// Causal prefill therefore follows the two partial sums used by a single row.
+template<bool Causal>
+struct BlockSum {
+  float32x4_t even = vdupq_n_f32(0.f), odd = vdupq_n_f32(0.f);
+  void add(uint32_t group, int32x4_t dot, float32x4_t scale) {
+    if (Causal && (group & 1))
+      odd = vfmaq_f32(odd, vcvtq_f32_s32(dot), scale);
+    else
+      even = vfmaq_f32(even, vcvtq_f32_s32(dot), scale);
+  }
+  float32x4_t finish(float32x4_t scales) const {
+    return vmulq_f32(Causal ? vaddq_f32(even, odd) : even, scales);
+  }
+};
+
+template<bool Causal>
+inline float32x4_t scale_int8_tile(int32x4_t dot, float32x4_t ws, float32x2_t xs) {
+  const auto s = vcombine_f32(xs, xs);
+  const auto value = vcvtq_f32_s32(dot);
+  if constexpr (Causal) return vmulq_f32(value, vmulq_f32(ws, s));
+  return vmulq_f32(vmulq_f32(value, ws), s);
+}
+
+#if defined(SONGYAN_QUANT_KERNELS_ONLY) && !defined(SONGYAN_KEYBOARD_ONLY)
+#define SYLM_SPEECH_ARM64 1
+
+template<bool Delta>
+inline uint16x4_t q4_scale_bits(const QMatrix& mat, size_t offset) {
+  auto bits = vld1_u16(mat.scales_f16 + offset);
+  if constexpr (Delta) {
+    int8x8_t d = vdup_n_s8(0);
+    std::memcpy(&d, mat.scale_delta + offset, 4);
+    bits = vadd_u16(bits, vreinterpret_u16_s16(vget_low_s16(vmovl_s8(d))));
+  }
+  return bits;
+}
+
+template<bool Delta>
+inline float32x4_t q4_scales_shifted(const QMatrix& mat, size_t offset) {
+  const auto bits = q4_scale_bits<Delta>(mat, offset);
+  // Leave the signed nibbles in the upper half of each byte.
+  return vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(bits)), 1.f/16);
+}
+#endif
+
+// Unpack two rows once per window. All four 8-byte chunks stay in the
+// same lane order as the interleaved activation pairs.
+struct Q4RowPair {
+  alignas(16) int8_t weights[2 * kMaxBatchedCols];
+  float32x4_t scales[kMaxBatchedCols / 32];
+
+  template<bool Wide = false>
+  void unpack(const QMatrix& mat, uint32_t row) {
+    const uint32_t groups = mat.cols / 32;
+    const auto* a = mat.data + size_t(mat.cols / 2) * row;
+    const auto* b = a + mat.cols / 2;
+    const auto decode = [&](uint32_t g) {
+      const auto pa = veorq_u8(vld1q_u8(a + g * 16), vdupq_n_u8(0x88));
+      const auto pb = veorq_u8(vld1q_u8(b + g * 16), vdupq_n_u8(0x88));
+      const auto lo = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(pa), vreinterpretq_u64_u8(pb)));
+      const auto hi = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(pa), vreinterpretq_u64_u8(pb)));
+      auto* dst = weights + g * 64;
+      vst1q_s8(dst, vreinterpretq_s8_u8(vshlq_n_u8(lo, 4)));
+      vst1q_s8(dst + 16, vreinterpretq_s8_u8(vshlq_n_u8(hi, 4)));
+      vst1q_s8(dst + 32, vreinterpretq_s8_u8(vandq_u8(lo, vdupq_n_u8(0xf0))));
+      vst1q_s8(dst + 48, vreinterpretq_s8_u8(vandq_u8(hi, vdupq_n_u8(0xf0))));
+    };
+#if defined(SYLM_SPEECH_ARM64)
+    if constexpr (Wide) {
+      for (uint32_t g = 0; g < groups; g += 4) {
+        const auto read = [&](size_t pos) {
+          return mat.has_scale_delta ? q4_scales_shifted<true>(mat, pos)
+                                     : q4_scales_shifted<false>(mat, pos);
+        };
+        const size_t pos = size_t(groups)*row+g;
+        const auto x = read(pos), y = read(pos+groups);
+        const auto lo = vzip1q_f32(x, y), hi = vzip2q_f32(x, y);
+        scales[g]   = vzip1q_f32(lo, lo);
+        scales[g+1] = vzip2q_f32(lo, lo);
+        scales[g+2] = vzip1q_f32(hi, hi);
+        scales[g+3] = vzip2q_f32(hi, hi);
+        for (unsigned i = 0; i < 4; ++i) decode(g+i);
+      }
+      return;
+    }
+#endif
+    for (uint32_t g = 0; g < groups; ++g) {
+      decode(g);
+      const size_t pos = size_t(groups) * row + g;
+      const float s0 = read_scale(mat, pos);
+      const float s1 = read_scale(mat, pos + groups);
+      scales[g] = vcombine_f32(vdup_n_f32(s0 / 16.f), vdup_n_f32(s1 / 16.f));
+    }
+  }
+};
+
+// A tile uses the same activation loads for up to four output rows, and
+// the same weights for up to four frames. Keep the sums in registers.
+template<bool Causal, unsigned Rows, unsigned Pairs>
+SYLM_I8MM_ATTR inline void project_q4_tile(const Q4RowPair* packed, const int8_t* x,
+                                           const float* xs, uint32_t cols, uint32_t stride,
+                                           float* out) {
+  BlockSum<Causal> sums[Rows][Pairs];
+  for (uint32_t g = 0; g < cols / 32; ++g) {
+    int32x4_t dots[Rows][Pairs] = {};
+    for (uint32_t k = 0; k < 4; ++k) {
+      int8x16_t activations[Pairs];
+      for (unsigned p = 0; p < Pairs; ++p)
+        activations[p] = vld1q_s8(x + (Pairs == 3 ? 16*((4*g+k)*Pairs+p)
+                                                   : p * 2 * cols + 64 * g + 16 * k));
+      for (unsigned r = 0; r < Rows; ++r) {
+        const auto w = vld1q_s8(packed[r].weights + 64 * g + 16 * k);
+        for (unsigned p = 0; p < Pairs; ++p)
+          dots[r][p] = vmmlaq_s32(dots[r][p], w, activations[p]);
+      }
+    }
+    for (unsigned r = 0; r < Rows; ++r)
+      for (unsigned p = 0; p < Pairs; ++p)
+        sums[r][p].add(g, dots[r][p], packed[r].scales[g]);
+  }
+  for (unsigned p = 0; p < Pairs; ++p) {
+    const auto gain = vld1_f32(xs + 2 * p);
+    for (unsigned r = 0; r < Rows; ++r) {
+      const auto v = sums[r][p].finish(vcombine_f32(gain, gain));
+      const auto z = vuzp_f32(vget_low_f32(v), vget_high_f32(v));
+      auto* o = out + 2 * r + size_t(p) * 2 * stride;
+      vst1_f32(o, z.val[0]);
+      vst1_f32(o + stride, z.val[1]);
+    }
+  }
+}
+
+template<bool Causal, unsigned Rows>
+SYLM_I8MM_ATTR inline void project_q4_rows(Q4RowPair* packed, const QMatrix& mat,
+                                           uint32_t first, const int8_t* x, const float* xs,
+                                           uint32_t batch, float* out) {
+  for (unsigned r = 0; r < Rows; ++r) packed[r].unpack(mat, first + 2 * r);
+  uint32_t j = 0;
+  for (; j + 4 <= batch; j += 4)
+    project_q4_tile<Causal, Rows, 2>(packed, x + size_t(j) * mat.cols, xs + j, mat.cols,
+                                    mat.rows, out + size_t(j) * mat.rows + first);
+  if (j + 2 <= batch)
+    project_q4_tile<Causal, Rows, 1>(packed, x + size_t(j) * mat.cols, xs + j, mat.cols,
+                                    mat.rows, out + size_t(j) * mat.rows + first);
+}
+
+
+#if defined(SYLM_SPEECH_ARM64)
+
+#if defined(__ARM_FEATURE_DOTPROD) || defined(SYLM_RUNTIME_DOTPROD)
+// Multiple frames use the same weight rows. Keep four output channels
+// together, retaining the single-token order of both scale factors.
+__attribute__((target("dotprod"))) inline void project_q8_prefill(
+    const QMatrix& m, const int8_t* q, const float* xs, uint32_t n, uint32_t first,
+    uint32_t last, float* out) {
+  const auto* data = reinterpret_cast<const int8_t*>(m.data);
+  for (uint32_t r = first; r < last; r += 4) {
+    const auto ws = vld1q_f32(m.scales+r);
+    for (uint32_t b = 0; b < n; b += 4) {
+      int32x4_t sums[4][4]{};
+      for (uint32_t j = 0; j < m.cols; j += 16) {
+        int8x16_t w[4];
+        for (uint32_t k = 0; k < 4; ++k) w[k] = vld1q_s8(data+size_t(r+k)*m.cols+j);
+        for (uint32_t t = 0; t < 4; ++t) {
+          const auto x = vld1q_s8(q+size_t(b+t)*m.cols+j);
+          for (uint32_t k = 0; k < 4; ++k)
+            sums[t][k] = vdotq_s32(sums[t][k], w[k], x);
+        }
+      }
+      for (uint32_t t = 0; t < 4; ++t) {
+        const auto* s = sums[t];
+        const auto dots = vpaddq_s32(vpaddq_s32(s[0],s[1]), vpaddq_s32(s[2],s[3]));
+        const auto y = vmulq_f32(vcvtq_f32_s32(dots), vmulq_n_f32(ws, xs[b+t]));
+        vst1q_f32(out+size_t(b+t)*m.rows+r, y);
+      }
+    }
+  }
+}
+
+// Non-I8MM CPUs use the single-vector reduction for each hypothesis.
+// Apply it to a shared group before moving to the next four scales.
+template<unsigned Batch>
+__attribute__((target("dotprod"))) void project_q4_small_batch(
+    const QMatrix& mat, const int8_t* q, const float* xs, uint32_t first, uint32_t last, float* out) {
+  const uint32_t cols = mat.cols, groups = cols/32;
+  for (uint32_t r = first; r < last; ++r) {
+    float32x2_t sums[Batch]{};
+    for (uint32_t g = 0; g < groups; g += 4) {
+      const auto index = size_t(r)*groups + g;
+      const auto bits = mat.has_scale_delta ? q4_scale_bits<true>(mat, index)
+                                           : q4_scale_bits<false>(mat, index);
+      for (uint32_t b = 0; b < Batch; ++b)
+        sums[b] = accumulate_q4_groups(sums[b], mat.data + 16*index, q + b*cols + 32*g, bits);
+    }
+    for (uint32_t b = 0; b < Batch; ++b) out[b*mat.rows+r] = vaddv_f32(sums[b])*xs[b];
+  }
+}
+
+// Keep one output channel per DOTPROD lane. Each weight quartet is
+// transposed once for the whole window, without expanding the 4-bit codes.
+struct Q4DotRows {
+  alignas(16) int32_t codes[2*kMaxBatchedCols/4];
+  alignas(16) float scales[4*(kMaxBatchedCols/32)];
+
+  void pack(const QMatrix& mat, uint32_t row) {
+    const uint32_t groups = mat.cols/32;
+    const auto* data = mat.data + size_t(row)*groups*16;
+    for (uint32_t g = 0; g < groups; ++g) {
+      int32x4x4_t words;
+      for (unsigned r = 0; r < 4; ++r) {
+        const auto w = vld1q_u8(data+16*(g+r*groups));
+        words.val[r] = vreinterpretq_s32_u8(veorq_u8(w, vdupq_n_u8(0x88)));
+      }
+      vst4q_s32(codes+16*g, words);
+    }
+    for (uint32_t g = 0; g < groups; g += 4) {
+      float32x4x4_t block;
+      for (unsigned r = 0; r < 4; ++r) {
+        const auto offset = size_t(row+r)*groups+g;
+        block.val[r] = mat.has_scale_delta ? q4_scales_shifted<true>(mat, offset)
+                                           : q4_scales_shifted<false>(mat, offset);
+      }
+      vst4q_f32(scales+4*g, block);
+    }
+  }
+
+  template<unsigned Frames, bool Causal>
+  __attribute__((target("dotprod"))) void apply(const int8_t* q, const float* xs, uint32_t cols,
+                                                uint32_t stride, float* out) const {
+    float32x4_t sums[Frames]{};
+    BlockSum<true> causal[Frames];
+    for (uint32_t g = 0; g < cols/32; ++g) {
+      int32x4_t dots[Frames]{};
+      for (unsigned half = 0; half < 2; ++half) {
+        int8x16_t w[4];
+        for (unsigned k = 0; k < 4; ++k) {
+          const auto v = vreinterpretq_u8_s32(vld1q_s32(codes+16*g+4*k));
+          w[k] = vreinterpretq_s8_u8(half ? vandq_u8(v, vdupq_n_u8(0xf0)) : vshlq_n_u8(v, 4));
+        }
+        for (unsigned b = 0; b < Frames; ++b) {
+          const auto a = vld1q_s8(q+b*cols+32*g+16*half);
+          dots[b] = vdotq_laneq_s32(dots[b], w[0], a, 0);
+          dots[b] = vdotq_laneq_s32(dots[b], w[1], a, 1);
+          dots[b] = vdotq_laneq_s32(dots[b], w[2], a, 2);
+          dots[b] = vdotq_laneq_s32(dots[b], w[3], a, 3);
+        }
+      }
+      const auto ws = vld1q_f32(scales+4*g);
+      for (unsigned b = 0; b < Frames; ++b) {
+        if constexpr (Causal) causal[b].add(g, dots[b], ws);
+        else sums[b] = vmlaq_f32(sums[b], vcvtq_f32_s32(dots[b]), ws);
+      }
+    }
+    for (unsigned b = 0; b < Frames; ++b) {
+      const auto y = Causal ? causal[b].finish(vdupq_n_f32(xs[b])) : vmulq_n_f32(sums[b], xs[b]);
+      vst1q_f32(out+b*stride, y);
+    }
+  }
+};
+
+template<bool Causal = false>
+__attribute__((target("dotprod"), noinline)) void project_q4_window(
+    const QMatrix& mat, const int8_t* q, const float* xs, uint32_t frames, uint32_t first,
+    uint32_t last, float* out) {
+  Q4DotRows packed;
+  const uint32_t cols = mat.cols, rows = mat.rows;
+  for (uint32_t r = first; r < last; r += 4) {
+    packed.pack(mat, r);
+    uint32_t b = 0;
+    for (; b+8 <= frames; b += 8)
+      packed.apply<8,Causal>(q+b*cols, xs+b, cols, rows, out+size_t(b)*rows+r);
+    if (b+4 <= frames) {
+      packed.apply<4,Causal>(q+b*cols, xs+b, cols, rows, out+size_t(b)*rows+r);
+      b += 4;
+    }
+    // The old four-frame kernel scores its tail with the single-row
+    // reduction, which rounds differently from extending the last tile.
+    for (; b < frames; ++b) {
+      for (uint32_t h = r; h < r+4; ++h) {
+        const auto* w = mat.data + size_t(h)*(cols/2);
+        const auto off = size_t(h)*(cols/32);
+#if defined(SYLM_RUNTIME_DOTPROD)
+        out[size_t(b)*rows+h] = dot_q4_g32_row_dotprod(w, mat, off, q+b*cols, xs[b], cols);
+#else
+        out[size_t(b)*rows+h] = dot_q4_g32_row(w, mat, off, q+b*cols, xs[b], nullptr, cols);
+#endif
+      }
+    }
+  }
+}
+#endif
+
+// Share the paired projection across two- and three-hypothesis searches.
+// A third hypothesis reuses the same unpacked weights when present.
+template<bool Delta, bool Third>
+SYLM_I8MM_ATTR void project_q4_beam(const QMatrix& mat, const int8_t* q, const int8_t* packed,
+                                     const float* xs, uint32_t first, uint32_t last, float* out) {
+  const uint32_t cols = mat.cols, groups = cols/32;
+  const auto gains = vcombine_f32(vld1_f32(xs), vld1_f32(xs));
+  for (uint32_t r = first; r < last; r += 2) {
+    const auto* w0 = mat.data + size_t(r)*cols/2;
+    const auto* w1 = w0 + cols/2;
+    BlockSum<false> pair;
+    // Match dot_q4_g32_row's compile-time accumulation order exactly.
+#if defined(__ARM_FEATURE_DOTPROD)
+    BlockSum<true> third;
+#else
+    float32x4_t third = {};
+#endif
+    for (uint32_t base = 0; base < groups; base += 4) {
+      const auto a = q4_scales_shifted<Delta>(mat, size_t(r)*groups + base);
+      const auto b = q4_scales_shifted<Delta>(mat, size_t(r+1)*groups + base);
+      const auto lo = vzip1q_f32(a, b), hi = vzip2q_f32(a, b);
+      const float32x4_t scales[] = {vzip1q_f32(lo, lo), vzip2q_f32(lo, lo),
+                                    vzip1q_f32(hi, hi), vzip2q_f32(hi, hi)};
+      for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t g = base+i;
+        const auto p = veorq_u8(vld1q_u8(w0 + g*16), vdupq_n_u8(0x88));
+        const auto t = veorq_u8(vld1q_u8(w1 + g*16), vdupq_n_u8(0x88));
+        const auto l = vcombine_u8(vget_low_u8(p), vget_low_u8(t));
+        const auto h = vcombine_u8(vget_high_u8(p), vget_high_u8(t));
+        const int8x16_t rows[] = {
+            vreinterpretq_s8_u8(vshlq_n_u8(l, 4)), vreinterpretq_s8_u8(vshlq_n_u8(h, 4)),
+            vreinterpretq_s8_u8(vandq_u8(l, vdupq_n_u8(0xf0))),
+            vreinterpretq_s8_u8(vandq_u8(h, vdupq_n_u8(0xf0)))};
+        int32x4_t dot = {};
+        for (unsigned j = 0; j < 4; ++j)
+          dot = vmmlaq_s32(dot, rows[j], vld1q_s8(packed + 64*g + 16*j));
+        pair.add(i, dot, scales[i]);
+        if constexpr (Third) {
+          int32x4_t tail = {};
+          for (unsigned j = 0; j < 4; ++j) {
+            const auto x = vld1_s8(q + 2*cols + 32*g + 8*j);
+#if defined(__ARM_FEATURE_DOTPROD)
+            tail = vdotq_s32(tail, rows[j], vcombine_s8(x, x));
+#else
+            tail = vmmlaq_s32(tail, rows[j], vcombine_s8(x, x));
+#endif
+          }
+#if defined(__ARM_FEATURE_DOTPROD)
+          tail = vpaddq_s32(tail, tail);
+          third.add(i, vzip1q_s32(tail, tail), scales[i]);
+#else
+          // Like the scalar tail, honor the compiler's FP contraction mode.
+          third += vcvtq_f32_s32(tail) * scales[i];
+#endif
+        }
+      }
+    }
+    const auto two = pair.finish(gains);
+    const auto split = vuzp_f32(vget_low_f32(two), vget_high_f32(two));
+    vst1_f32(out + r, split.val[0]);
+    vst1_f32(out + mat.rows + r, split.val[1]);
+    if constexpr (Third) {
+#if defined(__ARM_FEATURE_DOTPROD)
+      const auto one = third.finish(vdupq_n_f32(xs[2]));
+#else
+      const auto one = vmulq_n_f32(third, xs[2]);
+#endif
+      vst1_f32(out + 2*mat.rows + r, vget_low_f32(vuzp1q_f32(one, one)));
+    }
+  }
+}
+#endif
+
+// ARMv8.6-A I8MM (SMMLA) batched Q4_G32 GEMM over row slice [r_begin, r_end).
 // Each vmmlaq_s32 executes 32 INT8 MACs with zero horizontal reduction overhead.
+template<bool Causal>
 SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
                                          const int8_t* qx_all, const int8_t* xpack,
                                          const float* xs_all, uint32_t N, uint32_t r_begin,
@@ -1077,14 +1538,10 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
       }
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const uint8_t* w1 = w0 + row_bytes;
-      const float* sf32_0 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const float* sf32_1 = sf32_0 ? (sf32_0 + n_groups) : nullptr;
-      const uint16_t* sf16_0 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16_1 = sf16_0 ? (sf16_0 + n_groups) : nullptr;
+      const size_t base = size_t(r) * n_groups;
 
-      float32x4_t f01 = vdupq_n_f32(0.0f);
-      float32x4_t f23 = vdupq_n_f32(0.0f);
+      BlockSum<Causal> sum01;
+      BlockSum<Causal> sum23;
       for (uint32_t g = 0; g < n_groups; ++g) {
         uint8x16_t p0 = vld1q_u8(w0 + g * 16);
         uint8x16_t p1 = vld1q_u8(w1 + g * 16);
@@ -1112,14 +1569,14 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
         a01 = vmmlaq_s32(a01, W3, vld1q_s8(xp0 + 48));
         a23 = vmmlaq_s32(a23, W3, vld1q_s8(xp1 + 48));
 
-        float s0 = read_scale(sf32_0, sf16_0, g);
-        float s1 = read_scale(sf32_1, sf16_1, g);
+        float s0 = read_scale(mat, base + g);
+        float s1 = read_scale(mat, base + n_groups + g);
         float32x4_t ws = vcombine_f32(vdup_n_f32(s0), vdup_n_f32(s1));
-        f01 = vfmaq_f32(f01, vcvtq_f32_s32(a01), ws);
-        f23 = vfmaq_f32(f23, vcvtq_f32_s32(a23), ws);
+        sum01.add(g, a01, ws);
+        sum23.add(g, a23, ws);
       }
-      f01 = vmulq_f32(f01, xs01);
-      f23 = vmulq_f32(f23, xs23);
+      float32x4_t f01 = sum01.finish(xs01);
+      float32x4_t f23 = sum23.finish(xs23);
       out_all[static_cast<size_t>(0) * R + r] = vgetq_lane_f32(f01, 0);
       out_all[static_cast<size_t>(1) * R + r] = vgetq_lane_f32(f01, 1);
       out_all[static_cast<size_t>(0) * R + r + 1] = vgetq_lane_f32(f01, 2);
@@ -1131,12 +1588,10 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
     }
     if (r < r_end) {
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
-      const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+      const size_t base = size_t(r) * n_groups;
       for (uint32_t b = 0; b < 4; ++b) {
         out_all[static_cast<size_t>(b) * R + r] =
-            dot_q4_g32_row(w0, sf32, sf16, qx_all + static_cast<size_t>(b) * C, xs_all[b],
+            dot_q4_g32_row(w0, mat, base, qx_all + static_cast<size_t>(b) * C, xs_all[b],
                            x_all + static_cast<size_t>(b) * C, C);
       }
     }
@@ -1152,13 +1607,9 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
       }
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
       const uint8_t* w1 = w0 + row_bytes;
-      const float* sf32_0 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const float* sf32_1 = sf32_0 ? (sf32_0 + n_groups) : nullptr;
-      const uint16_t* sf16_0 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16_1 = sf16_0 ? (sf16_0 + n_groups) : nullptr;
+      const size_t base = size_t(r) * n_groups;
 
-      float32x4_t f01 = vdupq_n_f32(0.0f);
+      BlockSum<Causal> sum01;
       for (uint32_t g = 0; g < n_groups; ++g) {
         uint8x16_t p0 = vld1q_u8(w0 + g * 16);
         uint8x16_t p1 = vld1q_u8(w1 + g * 16);
@@ -1174,11 +1625,11 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
         a01 = vmmlaq_s32(a01, vcombine_s8(vget_low_s8(w0_hi), vget_low_s8(w1_hi)), vld1q_s8(xp0 + 32));
         a01 = vmmlaq_s32(a01, vcombine_s8(vget_high_s8(w0_hi), vget_high_s8(w1_hi)), vld1q_s8(xp0 + 48));
 
-        float s0 = read_scale(sf32_0, sf16_0, g);
-        float s1 = read_scale(sf32_1, sf16_1, g);
-        f01 = vfmaq_f32(f01, vcvtq_f32_s32(a01), vcombine_f32(vdup_n_f32(s0), vdup_n_f32(s1)));
+        float s0 = read_scale(mat, base + g);
+        float s1 = read_scale(mat, base + n_groups + g);
+        sum01.add(g, a01, vcombine_f32(vdup_n_f32(s0), vdup_n_f32(s1)));
       }
-      f01 = vmulq_f32(f01, xs01);
+      float32x4_t f01 = sum01.finish(xs01);
       out_all[static_cast<size_t>(0) * R + r] = vgetq_lane_f32(f01, 0);
       out_all[static_cast<size_t>(1) * R + r] = vgetq_lane_f32(f01, 1);
       out_all[static_cast<size_t>(0) * R + r + 1] = vgetq_lane_f32(f01, 2);
@@ -1186,122 +1637,28 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
     }
     if (r < r_end) {
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
-      const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+      const size_t base = size_t(r) * n_groups;
       for (uint32_t b = 0; b < 2; ++b) {
         out_all[static_cast<size_t>(b) * R + r] =
-            dot_q4_g32_row(w0, sf32, sf16, qx_all + static_cast<size_t>(b) * C, xs_all[b],
+            dot_q4_g32_row(w0, mat, base, qx_all + static_cast<size_t>(b) * C, xs_all[b],
                            x_all + static_cast<size_t>(b) * C, C);
       }
     }
   } else {
-    // General path for N >= 6: unpack 2 weight rows ONCE into L1-hot interleaved tiles and
-    // sweep all activation pairs 4-wide (2 pairs at a time).
-    alignas(16) int8_t w2_pack[2 * 4096];
-    float32x4_t ws_pair[128];
+    Q4RowPair packed[2];
     uint32_t r = r_begin;
-    for (; r + 1 < r_end; r += 2) {
-      if (r + 3 < r_end) {
-        __builtin_prefetch(mat.data + static_cast<size_t>(r + 2) * row_bytes, 0, 1);
-        __builtin_prefetch(mat.data + static_cast<size_t>(r + 3) * row_bytes, 0, 1);
-      }
-      const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
-      const uint8_t* w1 = w0 + row_bytes;
-      const float* sf32_0 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const float* sf32_1 = sf32_0 ? (sf32_0 + n_groups) : nullptr;
-      const uint16_t* sf16_0 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16_1 = sf16_0 ? (sf16_0 + n_groups) : nullptr;
-
-      for (uint32_t g = 0; g < n_groups; ++g) {
-        uint8x16_t p0 = vld1q_u8(w0 + g * 16);
-        uint8x16_t p1 = vld1q_u8(w1 + g * 16);
-        int8x16_t w0_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p0, mask0f)), bias8);
-        int8x16_t w0_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p0, 4)), bias8);
-        int8x16_t w1_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p1, mask0f)), bias8);
-        int8x16_t w1_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p1, 4)), bias8);
-        int8_t* wp = w2_pack + static_cast<size_t>(g) * 64;
-        vst1q_s8(wp, vcombine_s8(vget_low_s8(w0_lo), vget_low_s8(w1_lo)));
-        vst1q_s8(wp + 16, vcombine_s8(vget_high_s8(w0_lo), vget_high_s8(w1_lo)));
-        vst1q_s8(wp + 32, vcombine_s8(vget_low_s8(w0_hi), vget_low_s8(w1_hi)));
-        vst1q_s8(wp + 48, vcombine_s8(vget_high_s8(w0_hi), vget_high_s8(w1_hi)));
-        ws_pair[g] =
-            vcombine_f32(vdup_n_f32(read_scale(sf32_0, sf16_0, g)),
-                         vdup_n_f32(read_scale(sf32_1, sf16_1, g)));
-      }
-
-      uint32_t p = 0;
-      for (; p + 1 < n_pairs; p += 2) {
-        const int8_t* xp0_base = xpack + static_cast<size_t>(p) * 2 * C;
-        const int8_t* xp1_base = xp0_base + static_cast<size_t>(2) * C;
-        float32x4_t f01 = vdupq_n_f32(0.0f);
-        float32x4_t f23 = vdupq_n_f32(0.0f);
-        for (uint32_t g = 0; g < n_groups; ++g) {
-          const int8_t* wp = w2_pack + static_cast<size_t>(g) * 64;
-          const int8_t* xp0 = xp0_base + static_cast<size_t>(g) * 64;
-          const int8_t* xp1 = xp1_base + static_cast<size_t>(g) * 64;
-          int8x16_t W0 = vld1q_s8(wp);
-          int8x16_t W1 = vld1q_s8(wp + 16);
-          int8x16_t W2 = vld1q_s8(wp + 32);
-          int8x16_t W3 = vld1q_s8(wp + 48);
-          int32x4_t a01 = vdupq_n_s32(0);
-          int32x4_t a23 = vdupq_n_s32(0);
-          a01 = vmmlaq_s32(a01, W0, vld1q_s8(xp0));
-          a23 = vmmlaq_s32(a23, W0, vld1q_s8(xp1));
-          a01 = vmmlaq_s32(a01, W1, vld1q_s8(xp0 + 16));
-          a23 = vmmlaq_s32(a23, W1, vld1q_s8(xp1 + 16));
-          a01 = vmmlaq_s32(a01, W2, vld1q_s8(xp0 + 32));
-          a23 = vmmlaq_s32(a23, W2, vld1q_s8(xp1 + 32));
-          a01 = vmmlaq_s32(a01, W3, vld1q_s8(xp0 + 48));
-          a23 = vmmlaq_s32(a23, W3, vld1q_s8(xp1 + 48));
-          f01 = vfmaq_f32(f01, vcvtq_f32_s32(a01), ws_pair[g]);
-          f23 = vfmaq_f32(f23, vcvtq_f32_s32(a23), ws_pair[g]);
-        }
-        const uint32_t b0 = 2 * p;
-        float32x2_t xs01_h = vld1_f32(xs_all + b0);
-        float32x2_t xs23_h = vld1_f32(xs_all + b0 + 2);
-        f01 = vmulq_f32(f01, vcombine_f32(xs01_h, xs01_h));
-        f23 = vmulq_f32(f23, vcombine_f32(xs23_h, xs23_h));
-        out_all[static_cast<size_t>(b0) * R + r] = vgetq_lane_f32(f01, 0);
-        out_all[static_cast<size_t>(b0 + 1) * R + r] = vgetq_lane_f32(f01, 1);
-        out_all[static_cast<size_t>(b0) * R + r + 1] = vgetq_lane_f32(f01, 2);
-        out_all[static_cast<size_t>(b0 + 1) * R + r + 1] = vgetq_lane_f32(f01, 3);
-        out_all[static_cast<size_t>(b0 + 2) * R + r] = vgetq_lane_f32(f23, 0);
-        out_all[static_cast<size_t>(b0 + 3) * R + r] = vgetq_lane_f32(f23, 1);
-        out_all[static_cast<size_t>(b0 + 2) * R + r + 1] = vgetq_lane_f32(f23, 2);
-        out_all[static_cast<size_t>(b0 + 3) * R + r + 1] = vgetq_lane_f32(f23, 3);
-      }
-      for (; p < n_pairs; ++p) {
-        const int8_t* xp0_base = xpack + static_cast<size_t>(p) * 2 * C;
-        float32x4_t f01 = vdupq_n_f32(0.0f);
-        for (uint32_t g = 0; g < n_groups; ++g) {
-          const int8_t* wp = w2_pack + static_cast<size_t>(g) * 64;
-          const int8_t* xp0 = xp0_base + static_cast<size_t>(g) * 64;
-          int32x4_t a01 = vdupq_n_s32(0);
-          a01 = vmmlaq_s32(a01, vld1q_s8(wp), vld1q_s8(xp0));
-          a01 = vmmlaq_s32(a01, vld1q_s8(wp + 16), vld1q_s8(xp0 + 16));
-          a01 = vmmlaq_s32(a01, vld1q_s8(wp + 32), vld1q_s8(xp0 + 32));
-          a01 = vmmlaq_s32(a01, vld1q_s8(wp + 48), vld1q_s8(xp0 + 48));
-          f01 = vfmaq_f32(f01, vcvtq_f32_s32(a01), ws_pair[g]);
-        }
-        const uint32_t b0 = 2 * p;
-        float32x2_t xs01_h = vld1_f32(xs_all + b0);
-        f01 = vmulq_f32(f01, vcombine_f32(xs01_h, xs01_h));
-        out_all[static_cast<size_t>(b0) * R + r] = vgetq_lane_f32(f01, 0);
-        out_all[static_cast<size_t>(b0 + 1) * R + r] = vgetq_lane_f32(f01, 1);
-        out_all[static_cast<size_t>(b0) * R + r + 1] = vgetq_lane_f32(f01, 2);
-        out_all[static_cast<size_t>(b0 + 1) * R + r + 1] = vgetq_lane_f32(f01, 3);
-      }
+    for (; r + 3 < r_end; r += 4)
+      project_q4_rows<Causal, 2>(packed, mat, r, xpack, xs_all, N, out_all);
+    if (r + 1 < r_end) {
+      project_q4_rows<Causal, 1>(packed, mat, r, xpack, xs_all, N, out_all);
+      r += 2;
     }
     if (r < r_end) {
       const uint8_t* w0 = mat.data + static_cast<size_t>(r) * row_bytes;
-      const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+      const size_t base = size_t(r) * n_groups;
       for (uint32_t b = 0; b < 2 * n_pairs; ++b) {
         out_all[static_cast<size_t>(b) * R + r] =
-            dot_q4_g32_row(w0, sf32, sf16, qx_all + static_cast<size_t>(b) * C, xs_all[b],
+            dot_q4_g32_row(w0, mat, base, qx_all + static_cast<size_t>(b) * C, xs_all[b],
                            x_all + static_cast<size_t>(b) * C, C);
       }
     }
@@ -1314,15 +1671,14 @@ SYLM_I8MM_ATTR void matmul_q4_i8mm_range(const QMatrix& mat, const float* x_all,
     const float* xb = x_all + static_cast<size_t>(b) * C;
     for (uint32_t r = r_begin; r < r_end; ++r) {
       const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
-      const float* sf32 = mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-      const uint16_t* sf16 =
-          mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+      const size_t base = size_t(r) * n_groups;
       out_all[static_cast<size_t>(b) * R + r] =
-          dot_q4_g32_row(w_row, sf32, sf16, qb, xs_all[b], xb, C);
+          dot_q4_g32_row(w_row, mat, base, qb, xs_all[b], xb, C);
     }
   }
 }
 
+template<bool Causal = false>
 inline void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
                            const int8_t* xpack, const float* xs_all, uint32_t N, float* out_all) {
   const uint32_t R = mat.rows;
@@ -1334,13 +1690,14 @@ inline void matmul_q4_i8mm(const QMatrix& mat, const float* x_all, const int8_t*
         row_pairs, 32, [&](uint32_t p0, uint32_t p1) {
           uint32_t r0 = p0 * 2;
           uint32_t r1 = std::min(R, p1 * 2);
-          matmul_q4_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, r0, r1, out_all);
+          matmul_q4_i8mm_range<Causal>(mat, x_all, qx_all, xpack, xs_all, N, r0, r1, out_all);
         });
   } else {
-    matmul_q4_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, 0, R, out_all);
+    matmul_q4_i8mm_range<Causal>(mat, x_all, qx_all, xpack, xs_all, N, 0, R, out_all);
   }
 }
 
+template<bool Causal>
 SYLM_I8MM_ATTR void matmul_q8_i8mm_range(const QMatrix& mat, const float* x_all,
                                          const int8_t* qx_all, const int8_t* xpack,
                                          const float* xs_all, uint32_t N, uint32_t r_begin,
@@ -1350,12 +1707,52 @@ SYLM_I8MM_ATTR void matmul_q8_i8mm_range(const QMatrix& mat, const float* x_all,
   const uint32_t n_blocks = C / 8;
   const uint32_t n_pairs = N / 2;
   const int8_t* idata = reinterpret_cast<const int8_t*>(mat.data);
+  // Retain eight output rows and eight frames in registers. Each activation
+  // vector is shared by four row pairs, preserving the original integer dots
+  // and the two rounding orders used for acoustic and causal projections.
+  const uint32_t wide_end = r_begin + (r_end-r_begin)/8*8;
+  const uint32_t wide_pairs = n_pairs/4*4;
+  for (uint32_t first = r_begin; first < wide_end && wide_pairs; first += 8) {
+    const int8_t* base = idata + static_cast<size_t>(first)*C;
+    for (uint32_t pair = 0; pair < wide_pairs; pair += 4) {
+      const int8_t* input = xpack + static_cast<size_t>(pair)*2*C;
+      int32x4_t sums[4][4] = {};
+      for (uint32_t k = 0; k < n_blocks; ++k) {
+        const auto* sample = input + k*16;
+        int8x16_t a = vld1q_s8(sample);
+        int8x16_t b = vld1q_s8(sample+2*C);
+        int8x16_t c = vld1q_s8(sample+4*C);
+        int8x16_t d = vld1q_s8(sample+6*C);
+        for (uint32_t i = 0; i < 4; ++i) {
+          const auto* row = base + 2*i*C + k*8;
+          int8x16_t w = vcombine_s8(vld1_s8(row), vld1_s8(row+C));
+          sums[i][0] = vmmlaq_s32(sums[i][0], w, a);
+          sums[i][1] = vmmlaq_s32(sums[i][1], w, b);
+          sums[i][2] = vmmlaq_s32(sums[i][2], w, c);
+          sums[i][3] = vmmlaq_s32(sums[i][3], w, d);
+        }
+      }
+      for (uint32_t i = 0; i < 4; i += 2) {
+        const auto ws = vld1q_f32(mat.scales+first+2*i);
+        const auto w01 = vzip1q_f32(ws, ws), w23 = vzip2q_f32(ws, ws);
+        for (uint32_t j = 0; j < 4; ++j) {
+          uint32_t frame = 2*(pair+j);
+          auto xs = vld1_f32(xs_all+frame);
+          auto v01 = scale_int8_tile<Causal>(sums[i][j], w01, xs);
+          auto v23 = scale_int8_tile<Causal>(sums[i+1][j], w23, xs);
+          float* dest = out_all + static_cast<size_t>(frame)*R+first+2*i;
+          vst1q_f32(dest, vuzp1q_f32(v01, v23));
+          vst1q_f32(dest+R, vuzp2q_f32(v01, v23));
+        }
+      }
+    }
+  }
   uint32_t r = r_begin;
   for (; r + 1 < r_end; r += 2) {
     const int8_t* w0 = idata + static_cast<size_t>(r) * C;
     const int8_t* w1 = w0 + C;
     float32x4_t ws = vcombine_f32(vdup_n_f32(mat.scales[r]), vdup_n_f32(mat.scales[r + 1]));
-    uint32_t p = 0;
+    uint32_t p = r < wide_end ? wide_pairs : 0;
     for (; p + 1 < n_pairs; p += 2) {
       const int8_t* xp0 = xpack + static_cast<size_t>(p) * 2 * C;
       const int8_t* xp1 = xp0 + static_cast<size_t>(2) * C;
@@ -1369,8 +1766,8 @@ SYLM_I8MM_ATTR void matmul_q8_i8mm_range(const QMatrix& mat, const float* x_all,
       const uint32_t b0 = 2 * p;
       float32x2_t xs01_h = vld1_f32(xs_all + b0);
       float32x2_t xs23_h = vld1_f32(xs_all + b0 + 2);
-      float32x4_t f01 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(a01), ws), vcombine_f32(xs01_h, xs01_h));
-      float32x4_t f23 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(a23), ws), vcombine_f32(xs23_h, xs23_h));
+      float32x4_t f01 = scale_int8_tile<Causal>(a01, ws, xs01_h);
+      float32x4_t f23 = scale_int8_tile<Causal>(a23, ws, xs23_h);
       out_all[static_cast<size_t>(b0) * R + r] = vgetq_lane_f32(f01, 0);
       out_all[static_cast<size_t>(b0 + 1) * R + r] = vgetq_lane_f32(f01, 1);
       out_all[static_cast<size_t>(b0) * R + r + 1] = vgetq_lane_f32(f01, 2);
@@ -1389,7 +1786,7 @@ SYLM_I8MM_ATTR void matmul_q8_i8mm_range(const QMatrix& mat, const float* x_all,
       }
       const uint32_t b0 = 2 * p;
       float32x2_t xs01_h = vld1_f32(xs_all + b0);
-      float32x4_t f01 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(a01), ws), vcombine_f32(xs01_h, xs01_h));
+      float32x4_t f01 = scale_int8_tile<Causal>(a01, ws, xs01_h);
       out_all[static_cast<size_t>(b0) * R + r] = vgetq_lane_f32(f01, 0);
       out_all[static_cast<size_t>(b0 + 1) * R + r] = vgetq_lane_f32(f01, 1);
       out_all[static_cast<size_t>(b0) * R + r + 1] = vgetq_lane_f32(f01, 2);
@@ -1415,6 +1812,7 @@ SYLM_I8MM_ATTR void matmul_q8_i8mm_range(const QMatrix& mat, const float* x_all,
   }
 }
 
+template<bool Causal = false>
 inline void matmul_q8_i8mm(const QMatrix& mat, const float* x_all, const int8_t* qx_all,
                            const int8_t* xpack, const float* xs_all, uint32_t N, float* out_all) {
   const uint32_t R = mat.rows;
@@ -1426,10 +1824,10 @@ inline void matmul_q8_i8mm(const QMatrix& mat, const float* x_all, const int8_t*
         row_pairs, 48, max_t, [&](uint32_t p0, uint32_t p1) {
           uint32_t r0 = p0 * 2;
           uint32_t r1 = std::min(R, p1 * 2);
-          matmul_q8_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, r0, r1, out_all);
+          matmul_q8_i8mm_range<Causal>(mat, x_all, qx_all, xpack, xs_all, N, r0, r1, out_all);
         });
   } else {
-    matmul_q8_i8mm_range(mat, x_all, qx_all, xpack, xs_all, N, 0, R, out_all);
+    matmul_q8_i8mm_range<Causal>(mat, x_all, qx_all, xpack, xs_all, N, 0, R, out_all);
   }
 }
 #endif
@@ -1464,7 +1862,7 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
   const uint32_t R = mat.rows;
   const uint32_t C = mat.cols;
 #if defined(__ARM_FEATURE_MATMUL_INT8) || defined(SYLM_RUNTIME_I8MM)
-  if (xpack_i8mm && N >= 2 && C <= 4096 && (C % 8) == 0 && cpu_has_i8mm()) {
+  if (xpack_i8mm && N >= 2 && C <= kMaxBatchedCols && (C % 8) == 0 && cpu_has_i8mm()) {
     if (mat.is_int4) {
       matmul_q4_i8mm(mat, x_all, qx_all, xpack_i8mm, xs_all, N, out_all);
     } else {
@@ -1483,26 +1881,44 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
       const uint32_t n_groups = C / 32;
       const size_t row_bytes = C / 2;
 #if defined(__ARM_FEATURE_DOTPROD) || defined(SYLM_RUNTIME_DOTPROD)
-      bool can_fast_dp = (N >= 4 && C <= 4096);
+#if defined(SYLM_SPEECH_ARM64)
+      bool small = (N == 2 || N == 3) && mat.scales_f16 && C % 128 == 0;
+#if defined(SYLM_RUNTIME_DOTPROD)
+      small = small && use_dp;
+#endif
+      if (small) {
+        const auto project = N == 2 ? project_q4_small_batch<2> : project_q4_small_batch<3>;
+        project(mat, qx_all, xs_all, r_begin, r_end, out_all);
+        return;
+      }
+#endif
+      bool can_fast_dp = (N >= 4 && C <= kMaxBatchedCols);
 #if defined(SYLM_RUNTIME_DOTPROD)
       can_fast_dp = can_fast_dp && use_dp;
 #endif
+#if defined(SYLM_SPEECH_ARM64)
+      if (can_fast_dp && mat.scales_f16 && !(C%128)) {
+        // A three-way split of 1280 output rows leaves a partial quartet
+        // on every worker. Only those trailing rows need the one-row path.
+        const auto end = r_end - (r_end-r_begin)%4;
+        project_q4_window(mat, qx_all, xs_all, N, r_begin, end, out_all);
+        if (end == r_end) return;
+        r_begin = end;
+      }
+#endif
       if (can_fast_dp) {
-        alignas(16) int8_t w_u[4096];
-        float ws_u[128];
+        alignas(16) int8_t w_u[kMaxBatchedCols];
+        float ws_u[kMaxBatchedCols / 32];
         const uint8x16_t mask0f = vdupq_n_u8(0x0F);
         const int8x16_t bias8 = vdupq_n_s8(8);
         for (uint32_t r = r_begin; r < r_end; ++r) {
           const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
-          const float* sf32 =
-              mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-          const uint16_t* sf16 =
-              mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+          const size_t base = size_t(r) * n_groups;
           for (uint32_t g = 0; g < n_groups; ++g) {
             uint8x16_t p = vld1q_u8(w_row + g * 16);
             vst1q_s8(w_u + g * 32, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask0f)), bias8));
             vst1q_s8(w_u + g * 32 + 16, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), bias8));
-            ws_u[g] = read_scale(sf32, sf16, g);
+            ws_u[g] = read_scale(mat, base + g);
           }
           uint32_t b = 0;
           for (; b + 3 < N; b += 4) {
@@ -1545,10 +1961,10 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
             const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
 #if defined(SYLM_RUNTIME_DOTPROD)
             out_all[static_cast<size_t>(b) * R + r] =
-                dot_q4_g32_row_dotprod(w_row, sf32, sf16, qb, xs_all[b], C);
+                dot_q4_g32_row_dotprod(w_row, mat, base, qb, xs_all[b], C);
 #else
             out_all[static_cast<size_t>(b) * R + r] = dot_q4_g32_row(
-                w_row, sf32, sf16, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
+                w_row, mat, base, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
 #endif
           }
         }
@@ -1558,21 +1974,18 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
       // Generic row-outer fallback (keeps each weight row hot in L1 across all N vectors).
       for (uint32_t r = r_begin; r < r_end; ++r) {
         const uint8_t* w_row = mat.data + static_cast<size_t>(r) * row_bytes;
-        const float* sf32 =
-            mat.scales ? (mat.scales + static_cast<size_t>(r) * n_groups) : nullptr;
-        const uint16_t* sf16 =
-            mat.scales_f16 ? (mat.scales_f16 + static_cast<size_t>(r) * n_groups) : nullptr;
+        const size_t base = size_t(r) * n_groups;
         for (uint32_t b = 0; b < N; ++b) {
           const int8_t* qb = qx_all + static_cast<size_t>(b) * C;
 #if defined(SYLM_RUNTIME_DOTPROD)
           if (use_dp) {
             out_all[static_cast<size_t>(b) * R + r] =
-                dot_q4_g32_row_dotprod(w_row, sf32, sf16, qb, xs_all[b], C);
+                dot_q4_g32_row_dotprod(w_row, mat, base, qb, xs_all[b], C);
             continue;
           }
 #endif
           out_all[static_cast<size_t>(b) * R + r] =
-              dot_q4_g32_row(w_row, sf32, sf16, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
+              dot_q4_g32_row(w_row, mat, base, qb, xs_all[b], x_all + static_cast<size_t>(b) * C, C);
         }
       }
     } else {
@@ -1672,6 +2085,7 @@ inline void matmul_q_batch_prequant(const QMatrix& mat, const float* x_all, cons
   }
 }
 
+#if !defined(SONGYAN_QUANT_KERNELS_ONLY)
 inline void rms_norm(const float* x, const float* w, float eps, uint32_t dim, float* out) {
   float ss = 0.0f;
 #if defined(__aarch64__)
@@ -1772,8 +2186,345 @@ inline void apply_rope_vec(float* vec, uint32_t n_heads, uint32_t head_dim, cons
   }
 }
 
+#endif
 }  // namespace
 
+template<uint32_t Dim>
+songyan::QuantQuery<Dim>::QuantQuery(const float* src) : values(src) {
+  for (uint32_t g = 0; g < Dim/32; ++g)
+    scale[g] = quantize_act(src+32*g, q+32*g, 32);
+}
+
+template<uint32_t Dim>
+void songyan::Q8G32<Dim>::store(const float* src) {
+  for (uint32_t g = 0; g < Dim/32; ++g)
+    scale[g] = fp32_to_fp16(quantize_act(src+32*g, q+32*g, 32));
+}
+
+template<uint32_t Dim>
+float songyan::Q8G32<Dim>::dot(const QuantQuery<Dim>& query) const {
+  float sum = 0.f;
+  for (uint32_t g = 0; g < Dim/32; ++g) {
+    const uint32_t i = 32*g;
+    sum += dot_q8_row(q+i, fp16_to_fp32(scale[g]), query.q+i, query.scale[g], query.values+i, 32);
+  }
+  return sum;
+}
+
+template<uint32_t Dim>
+void songyan::Q8G32<Dim>::accumulate(float* out, float weight) const {
+  for (uint32_t g = 0; g < Dim/32; ++g) {
+    const float w = weight*fp16_to_fp32(scale[g]);
+    for (uint32_t i = 32*g; i < 32*g+32; ++i) out[i] += q[i]*w;
+  }
+}
+
+template struct songyan::QuantQuery<64>;
+template struct songyan::QuantQuery<128>;
+template struct songyan::Q8G32<64>;
+template struct songyan::Q8G32<128>;
+
+void songyan::SpeechQ4G32::store(const float* src) {
+  for (uint32_t g = 0; g < 2; ++g, src += 32) {
+    // Point the larger side of the signed range at the largest magnitude.
+#if defined(SYLM_SPEECH_ARM64)
+    // Find the first extremum as in the signed scalar scan, including ties.
+    float32x4_t magnitude = {};
+    for (unsigned i = 0; i < 32; i += 4)
+      magnitude = vmaxq_f32(magnitude,vabsq_f32(vld1q_f32(src+i)));
+    const float largest = vmaxvq_f32(magnitude);
+    float peak = 0.f;
+    for (unsigned i = 0; i < 32; ++i) {
+      if (std::abs(src[i]) != largest) continue;
+      peak = src[i];
+      break;
+    }
+    const float inv = peak == 0.f ? 0.f : -8.f/peak;
+    float codes[32];
+    for (unsigned i = 0; i < 32; i += 4) {
+      auto k = vrndiq_f32(vmulq_n_f32(vld1q_f32(src+i),inv));
+      k = vmaxq_f32(vdupq_n_f32(-8.f),vminq_f32(vdupq_n_f32(7.f),k));
+      vst1q_f32(codes+i,k);
+    }
+    // Codes and their squared sum are exact. Preserve the low/high order
+    // for the non-integral product reduction used for the scale.
+    float cross = 0.f, power = 0.f;
+    for (uint32_t i = 0; i < 16; ++i) {
+      const float lo = codes[i], hi = codes[i+16];
+      cross += src[i]*lo;
+      cross += src[i+16]*hi;
+      power += lo*lo+hi*hi;
+      q[16*g+i] = uint8_t((int(lo)+8) | ((int(hi)+8)<<4));
+    }
+#else
+    float peak = 0.f;
+    for (unsigned i = 0; i < 32; ++i)
+      if (std::abs(src[i]) > std::abs(peak)) peak = src[i];
+    const float inv = peak == 0.f ? 0.f : -8.f/peak;
+    float cross = 0.f, power = 0.f;
+    auto code = [&](unsigned i) {
+      const float k = std::clamp(std::nearbyint(src[i]*inv), -8.f, 7.f);
+      cross += src[i]*k;
+      power += k*k;
+      return int(k)+8;
+    };
+    for (uint32_t i = 0; i < 16; ++i) {
+      const int low = code(i);
+      const int high = code(i+16);
+      q[16*g+i] = uint8_t(low | (high << 4));
+    }
+#endif
+    // Least-squares scale for the actual codes, including clipped values.
+    scale[g] = fp32_to_fp16(power ? cross/power : 0.f);
+  }
+}
+
+float songyan::SpeechQ4G32::dot(const QuantQuery<64>& query) const {
+  const QMatrix row{q, {nullptr}, scale, 1, 64, 32, true};
+  float sum = 0.f;
+  for (uint32_t g = 0; g < 2; ++g)
+    sum += dot_q4_g32_row(q+16*g, row, g, query.q+32*g,
+                          query.scale[g], query.values+32*g, 32);
+  return sum;
+}
+
+void songyan::SpeechQ4G32::accumulate(float* out, float weight) const {
+  for (uint32_t g = 0; g < 2; ++g, out += 32) {
+    const float w = weight*fp16_to_fp32(scale[g]);
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint8_t pair = q[16*g+i];
+      out[i] += (int(pair & 15)-8)*w;
+      out[i+16] += (int(pair >> 4)-8)*w;
+    }
+  }
+}
+
+void songyan::QMatrix::unpack_group32_row(uint32_t index, float* dst) const {
+  const size_t base = size_t(index) * (cols / 32);
+  for (uint32_t g = 0; g < cols / 32; ++g, dst += 32) {
+    const float s = read_scale(*this, base + g);
+    const auto* row = data + 16 * (base + g);
+    for (uint32_t i = 0; i < 16; ++i) {
+      dst[i] = (int(row[i] & 15) - 8) * s;
+      dst[16+i] = (int(row[i] >> 4) - 8) * s;
+    }
+  }
+}
+
+void songyan::parallel_chunks(uint32_t count, uint32_t grain, ChunkFn run, void* context) {
+  SylmThreadPool::instance().parallel_for_chunks(count, grain, [=](uint32_t first, uint32_t end) {
+    run(context, first, end);
+  });
+}
+
+// The residual is small enough to read in full at beam width two.
+// Its two projections share the base matrix's quantized activations.
+// Reuse a tile for up to four frames, in the same accumulation order.
+template<unsigned Rank, unsigned Frames>
+static void add_english_rows(const songyan::QMatrix& m, const songyan::QuantScratch& q,
+                            const float* x, float* y, uint32_t first, uint32_t batch) {
+  const auto& update = m.english;
+  float latent[Frames][Rank];
+  for (unsigned j = 0; j < Frames; ++j) {
+    const uint32_t frame = first + j;
+    const auto* input = q.q.data() + size_t(frame)*m.cols;
+    const float scale = batch == 1 ? q.single_scale : q.scales[frame];
+#if defined(SYLM_RUNTIME_DOTPROD)
+    if (cpu_has_dotprod()) {
+      for (unsigned k = 0; k < Rank; k += 2) {
+        dot_q8_2rows_dotprod(update.down+k*m.cols, update.scales[k],
+                            update.down+(k+1)*m.cols, update.scales[k+1],
+                            input, scale, m.cols, &latent[j][k], &latent[j][k+1]);
+      }
+      continue;
+    }
+#endif
+    for (unsigned k = 0; k < Rank; ++k) {
+      latent[j][k] = dot_q8_row(update.down+k*m.cols, update.scales[k], input, scale,
+                                x+size_t(frame)*m.cols, m.cols);
+    }
+  }
+  using Tile = songyan::EnglishDelta::Tile<Rank>;
+  static_assert(sizeof(Tile) == 16*(sizeof(float)+Rank));
+  const auto* tiles = reinterpret_cast<const Tile*>(update.up);
+  for (uint32_t row = 0; row < m.rows; row += 16) {
+    const auto& tile = tiles[row/16];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t sums[Frames][4]{};
+    for (unsigned k = 0; k < Rank; ++k) {
+      const auto block = vld1q_s8(tile.weights[k]);
+      const auto lo = vmovl_s8(vget_low_s8(block)), hi = vmovl_s8(vget_high_s8(block));
+      const float32x4_t weights[4] = {
+        vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))),
+        vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))),
+      };
+      for (unsigned j = 0; j < Frames; ++j)
+        for (unsigned a = 0; a < 4; ++a)
+          sums[j][a] = vfmaq_n_f32(sums[j][a], weights[a], latent[j][k]);
+    }
+    for (unsigned a = 0; a < 4; ++a) {
+      const auto scale = vld1q_f32(tile.scales+a*4);
+      for (unsigned j = 0; j < Frames; ++j) {
+        auto* dst = y+size_t(first+j)*m.rows+row+a*4;
+        vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), sums[j][a], scale));
+      }
+    }
+#else
+    for (unsigned j = 0; j < Frames; ++j) {
+      auto* dst = y+size_t(first+j)*m.rows+row;
+      for (unsigned a = 0; a < 16; ++a) {
+        float sum = 0;
+        for (unsigned k = 0; k < Rank; ++k) sum += latent[j][k]*tile.weights[k][a];
+        dst[a] += sum*tile.scales[a];
+      }
+    }
+#endif
+  }
+}
+
+template<unsigned Rank>
+static void add_english(const songyan::QMatrix& m, const songyan::QuantScratch& q,
+                        const float* x, float* y, uint32_t batch) {
+  uint32_t first = 0;
+  for (; first + 4 <= batch; first += 4) add_english_rows<Rank, 4>(m, q, x, y, first, batch);
+  if (first + 2 <= batch) {
+    add_english_rows<Rank, 2>(m, q, x, y, first, batch);
+    first += 2;
+  }
+  if (first < batch) add_english_rows<Rank, 1>(m, q, x, y, first, batch);
+}
+
+void songyan::QuantScratch::multiply(const QMatrix& m, const float* x, float* y, uint32_t batch) {
+  project(m, x, y, batch);
+  // The projection has several fast paths, including I8MM audio tiles.
+  // All of them leave the same row-wise activations available here.
+  if (!m.english.down) return;
+  if (m.english.rank == 8) add_english<8>(m, *this, x, y, batch);
+  else add_english<16>(m, *this, x, y, batch);
+}
+
+void songyan::QuantScratch::project(const QMatrix& m, const float* x, float* y, uint32_t batch) {
+  size_t count = static_cast<size_t>(batch) * m.cols;
+  if (q.size() < count) q.resize(count);
+  if (batch == 1) {
+    single_scale = matvec_q(m, x, q.data(), y);
+    return;
+  }
+  if (pack.size() < count) pack.resize(count);
+  if (scales.size() < batch) scales.resize(batch);
+#if defined(SYLM_SPEECH_ARM64)
+  // The acoustic tiles have 24 or 96 frames. Keep a six-frame panel
+  // together, using the existing activation scratch.
+  if (batch >= 6 && !(batch % 6) && m.is_int4 && m.scales_f16 &&
+      !(m.rows % 4) && !(m.cols % 128) && m.cols <= kMaxBatchedCols && cpu_has_i8mm()) {
+    quantize_batch(x, batch, m.cols, q.data(), scales.data());
+    for (uint32_t j = 0; j < batch; j += 6) {
+      auto* dst = pack.data()+size_t(j)*m.cols;
+      for (uint32_t g = 0; g < m.cols/16; ++g) {
+        for (unsigned p = 0; p < 3; ++p) {
+          const auto* a = q.data()+size_t(j+2*p)*m.cols+16*g;
+          const auto left = vreinterpretq_s64_s8(vld1q_s8(a));
+          const auto right = vreinterpretq_s64_s8(vld1q_s8(a+m.cols));
+          vst1q_s8(dst+16*(6*g+p),vreinterpretq_s8_s64(vzip1q_s64(left,right)));
+          vst1q_s8(dst+16*(6*g+p+3),vreinterpretq_s8_s64(vzip2q_s64(left,right)));
+        }
+      }
+    }
+    parallel_chunks(m.rows/4, 16, [&](uint32_t first, uint32_t last) {
+      Q4RowPair packed[2];
+      for (uint32_t i = 4*first; i < 4*last; i += 4) {
+        packed[0].unpack<true>(m, i);
+        packed[1].unpack<true>(m, i+2);
+        for (uint32_t j = 0; j < batch; j += 6)
+          project_q4_tile<false, 2, 3>(packed, pack.data()+size_t(j)*m.cols,
+                                       scales.data()+j, m.cols, m.rows, y+size_t(j)*m.rows+i);
+      }
+    });
+    return;
+  }
+#endif
+  quantize_batch(x, batch, m.cols, q.data(), scales.data(), pack.data());
+#if defined(SYLM_SPEECH_ARM64)
+  if ((batch == 2 || batch == 3) && m.is_int4 && m.scales_f16 && !(m.cols % 128) &&
+      m.cols <= kMaxBatchedCols && cpu_has_i8mm()) {
+    const auto project = batch == 2
+        ? (m.has_scale_delta ? project_q4_beam<true, false> : project_q4_beam<false, false>)
+        : (m.has_scale_delta ? project_q4_beam<true, true> : project_q4_beam<false, true>);
+    parallel_chunks(m.rows/2, 32, [&](uint32_t first, uint32_t end) {
+      project(m, q.data(), pack.data(), scales.data(), 2*first, 2*end, y);
+    });
+    // The output table has an odd number of entries. Use the ordinary single
+    // row reduction for just the last one.
+    if (m.rows & 1u)
+      matmul_q4_i8mm_range<false>(m, x, q.data(), pack.data(), scales.data(), batch,
+                                  m.rows-1, m.rows, y);
+    return;
+  }
+#endif
+  matmul_q_batch_prequant(m, x, q.data(), scales.data(), batch, y, pack.data());
+}
+
+void songyan::Rank8Delta::add(const QuantScratch& scratch, const QMatrix& base, const float* x,
+                              float* y, uint32_t batch, uint32_t first) const {
+  // Consume the base projection's quantized input before another projection
+  // reuses its scratch space. The intermediate eight values stay in float.
+  for (uint32_t b = 0; b < batch; ++b) {
+    const size_t start = size_t(b)*base.cols;
+    const float scale = batch == 1 ? scratch.single_scale : scratch.scales[b];
+    float mid[8];
+    for (uint32_t i = 0; i < 8; ++i) {
+      mid[i] = dot_q8_row(down + i*base.cols, fp16_to_fp32(down_scales[i]),
+                          scratch.q.data()+start, scale, x+start, base.cols);
+    }
+    for (uint32_t j = 0; j < base.rows; ++j) {
+      const int8_t* row = up + 8*(first+j);
+      float sum = 0.f;
+      for (uint32_t i = 0; i < 8; ++i) sum += mid[i]*row[i];
+      *y++ += sum*fp16_to_fp32(up_scales[first+j]);
+    }
+  }
+}
+
+void songyan::QuantScratch::prefill(const QMatrix& m, const float* x, float* y, uint32_t batch) {
+#if defined(__ARM_FEATURE_MATMUL_INT8) || defined(SYLM_RUNTIME_I8MM)
+  if (batch > 1 && m.cols <= kMaxBatchedCols && !(m.cols % 8) && cpu_has_i8mm()) {
+    const size_t count = size_t(batch)*m.cols;
+    q.resize(count);
+    pack.resize(count);
+    scales.resize(batch);
+    quantize_batch(x, batch, m.cols, q.data(), scales.data(), pack.data());
+    if (m.is_int4) matmul_q4_i8mm<true>(m, x, q.data(), pack.data(), scales.data(), batch, y);
+    else matmul_q8_i8mm<true>(m, x, q.data(), pack.data(), scales.data(), batch, y);
+    return;
+  }
+#endif
+  uint32_t b = 0;
+#if defined(SYLM_SPEECH_ARM64) && (defined(__ARM_FEATURE_DOTPROD) || defined(SYLM_RUNTIME_DOTPROD))
+  // The dictation prompt and audio tiles must round like individually
+  // generated tokens. Leave the last one to three frames to that same path.
+  bool eligible = batch >= 4 && m.cols <= kMaxBatchedCols && !(m.rows%4) &&
+                  (m.is_int4 ? m.scales_f16 && !(m.cols%128) : !(m.cols%16));
+#if defined(SYLM_RUNTIME_DOTPROD)
+  eligible = eligible && cpu_has_dotprod();
+#endif
+  if (eligible) {
+    b = batch - batch%4;
+    const auto count = size_t(b)*m.cols;
+    if (q.size() < count) q.resize(count);
+    if (scales.size() < b) scales.resize(b);
+    quantize_batch(x, b, m.cols, q.data(), scales.data());
+    parallel_chunks(m.rows/4, 12, [&](uint32_t first, uint32_t last) {
+      if (m.is_int4)
+        project_q4_window<true>(m, q.data(), scales.data(), b, 4*first, 4*last, y);
+      else
+        project_q8_prefill(m, q.data(), scales.data(), b, 4*first, 4*last, y);
+    });
+  }
+#endif
+  for (; b < batch; ++b) multiply(m, x + b*m.cols, y + b*m.rows);
+}
+
+#if !defined(SONGYAN_QUANT_KERNELS_ONLY)
 struct sylm_model {
   void* mmap_ptr = nullptr;
   size_t mmap_size = 0;
@@ -1793,10 +2544,18 @@ struct sylm_model {
   std::vector<float> rope_cos;
   std::vector<float> rope_sin;
 
-  std::vector<std::string> id_to_bytes;
+  // Tokens live in the read-only model mapping for the entire session.
+  std::vector<std::string_view> id_to_bytes;
   std::vector<uint8_t> ime_token_flags;
-  std::unordered_map<std::string, uint32_t> ascii_map;
-  std::unordered_map<std::string, uint32_t> unicode_map;
+  std::unordered_map<std::string_view, uint32_t> ascii_map;
+  // The Chinese vocabulary is read-only. A sorted list of token IDs avoids
+  // a heap allocation per character and keeps lookups on the mapped bytes.
+  std::vector<uint32_t> unicode_ids;
+  uint32_t unicode_id(std::string_view bytes) const {
+    auto it = std::lower_bound(unicode_ids.begin(), unicode_ids.end(), bytes,
+                               [&](uint32_t id, auto value) { return id_to_bytes[id] < value; });
+    return it != unicode_ids.end() && id_to_bytes[*it] == bytes ? *it : 0;
+  }
   size_t max_ascii_len = 1;
 
   ~sylm_model() {
@@ -1826,7 +2585,7 @@ struct sylm_model {
         size_t limit = std::min(max_ascii_len, n - i);
         bool matched = false;
         for (size_t l = limit; l >= 2; --l) {
-          std::string key(reinterpret_cast<const char*>(raw + i), l);
+          std::string_view key(reinterpret_cast<const char*>(raw + i), l);
           auto it = ascii_map.find(key);
           if (it != ascii_map.end()) {
             out.push_back(it->second);
@@ -1846,10 +2605,9 @@ struct sylm_model {
         else if ((b0 & 0xF8) == 0xF0) seq_len = 4;
 
         if (i + seq_len <= n) {
-          std::string key(reinterpret_cast<const char*>(raw + i), seq_len);
-          auto it = unicode_map.find(key);
-          if (it != unicode_map.end()) {
-            out.push_back(it->second);
+          std::string_view key(reinterpret_cast<const char*>(raw + i), seq_len);
+          if (uint32_t id = unicode_id(key)) {
+            out.push_back(id);
             i += seq_len;
             continue;
           }
@@ -1875,12 +2633,11 @@ struct sylm_model {
 struct sylm_session {
   const sylm_model* model = nullptr;
 
-  // FP16 KV and Conv1D caches: halves dirty RAM (critical for iOS Keyboard Extension Jetsam
-  // limits) and lazily allocated on first inference so sylm_session_trim_memory() can release
-  // them back to the OS immediately on memory pressure.
-  std::vector<uint16_t> k_cache;
-  std::vector<uint16_t> v_cache;
-  std::vector<uint16_t> conv_hist;  // [n_layers * max_seq_len * d_model] if use_conv1d
+  // Prefill and trie expansion write every lane of a row before it can be read.
+  // Touch only used rows so unused history and beam slots stay off the dirty-page budget.
+  std::unique_ptr<uint16_t[]> k_cache;
+  std::unique_ptr<uint16_t[]> v_cache;
+  std::unique_ptr<uint16_t[]> conv_hist;  // [n_layers * max_seq_len * d_model] if use_conv1d
   std::vector<uint32_t> cached_ids;
   std::vector<float> last_hidden;
 
@@ -1925,29 +2682,32 @@ struct sylm_session {
   struct BeamPool {
     uint32_t max_nodes = 0;
     std::vector<TrieNode> nodes;
-    std::vector<uint16_t> k_pool;     // [n_layers * max_nodes * kv_dim]
-    std::vector<uint16_t> v_pool;     // [n_layers * max_nodes * kv_dim]
-    std::vector<uint16_t> conv_pool;  // [n_layers * max_nodes * d_model] if use_conv1d
+    std::unique_ptr<uint16_t[]> k_pool;     // [n_layers * max_nodes * kv_dim]
+    std::unique_ptr<uint16_t[]> v_pool;     // [n_layers * max_nodes * kv_dim]
+    std::unique_ptr<uint16_t[]> conv_pool;  // [n_layers * max_nodes * d_model] if use_conv1d
 
     void ensure_capacity(uint32_t need_nodes, uint32_t n_layers, uint32_t kv_dim, uint32_t d_model,
                          bool use_conv1d) {
-      if (max_nodes >= need_nodes && !k_pool.empty()) return;
+      if (max_nodes >= need_nodes && k_pool) return;
       max_nodes = need_nodes;
       nodes.clear();
       nodes.reserve(max_nodes);
-      k_pool.assign(static_cast<size_t>(n_layers) * max_nodes * kv_dim, 0);
-      v_pool.assign(static_cast<size_t>(n_layers) * max_nodes * kv_dim, 0);
+      k_pool = std::make_unique_for_overwrite<uint16_t[]>(
+          static_cast<size_t>(n_layers) * max_nodes * kv_dim);
+      v_pool = std::make_unique_for_overwrite<uint16_t[]>(
+          static_cast<size_t>(n_layers) * max_nodes * kv_dim);
       if (use_conv1d) {
-        conv_pool.assign(static_cast<size_t>(n_layers) * max_nodes * d_model, 0);
+        conv_pool = std::make_unique_for_overwrite<uint16_t[]>(
+            static_cast<size_t>(n_layers) * max_nodes * d_model);
       }
     }
 
     void release() {
       max_nodes = 0;
       std::vector<TrieNode>().swap(nodes);
-      std::vector<uint16_t>().swap(k_pool);
-      std::vector<uint16_t>().swap(v_pool);
-      std::vector<uint16_t>().swap(conv_pool);
+      k_pool.reset();
+      v_pool.reset();
+      conv_pool.reset();
     }
   };
 
@@ -1974,6 +2734,12 @@ struct sylm_session {
 
   void invalidate_ephemeral_caches() {
     cand_pool_valid = false;
+    // Once a phrase is committed, its private branches will never be read
+    // again. Avoid pinning a full trie throughout prediction and idle time.
+    if (cand_pool.nodes.size() > 32) {
+      cand_pool.release();
+      std::vector<float>().swap(cand_hiddens);
+    }
     cand_pool.nodes.clear();
     cand_edge_to_node.clear();
     cand_hiddens.clear();
@@ -2005,13 +2771,14 @@ struct sylm_session {
 
   void ensure_caches() {
     const auto& h = model->hdr;
-    if (k_cache.empty()) {
+    if (!k_cache) {
       size_t kv_total = static_cast<size_t>(h.n_layers) * h.max_seq_len * model->kv_dim;
-      k_cache.assign(kv_total, 0);
-      v_cache.assign(kv_total, 0);
+      k_cache = std::make_unique_for_overwrite<uint16_t[]>(kv_total);
+      v_cache = std::make_unique_for_overwrite<uint16_t[]>(kv_total);
     }
-    if (model->use_conv1d && conv_hist.empty()) {
-      conv_hist.assign(static_cast<size_t>(h.n_layers) * h.max_seq_len * h.d_model, 0);
+    if (model->use_conv1d && !conv_hist) {
+      conv_hist = std::make_unique_for_overwrite<uint16_t[]>(
+          static_cast<size_t>(h.n_layers) * h.max_seq_len * h.d_model);
     }
   }
 
@@ -2043,7 +2810,7 @@ struct sylm_session {
       // Optional Causal Depthwise Conv1d (k=3) residual local n-gram mixer (FP16 history)
       if (model->use_conv1d) {
         size_t conv_layer_off = static_cast<size_t>(l) * h.max_seq_len * D;
-        uint16_t* cur_c = conv_hist.data() + conv_layer_off + static_cast<size_t>(pos) * D;
+        uint16_t* cur_c = conv_hist.get() + conv_layer_off + static_cast<size_t>(pos) * D;
         for (uint32_t d = 0; d < D; ++d) cur_c[d] = fp32_to_fp16(xb[d]);
         const uint16_t* prev1 = (pos >= 1) ? (cur_c - D) : nullptr;
         const uint16_t* prev2 = (pos >= 2) ? (cur_c - 2 * D) : nullptr;
@@ -2093,16 +2860,16 @@ struct sylm_session {
       const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
       for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
         const size_t off = layer_off + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(pos) * HD;
-        fp32_to_fp16_vec(k.data() + static_cast<size_t>(kvh) * HD, k_cache.data() + off, HD);
-        fp32_to_fp16_vec(v.data() + static_cast<size_t>(kvh) * HD, v_cache.data() + off, HD);
+        fp32_to_fp16_vec(k.data() + static_cast<size_t>(kvh) * HD, k_cache.get() + off, HD);
+        fp32_to_fp16_vec(v.data() + static_cast<size_t>(kvh) * HD, v_cache.get() + off, HD);
       }
 
       std::fill(attn_out.begin(), attn_out.end(), 0.0f);
       for (uint32_t head = 0; head < H; ++head) {
         const float* qh = q.data() + head * HD;
         uint32_t kvh = head / n_rep;
-        const uint16_t* k_head = k_cache.data() + layer_off + static_cast<size_t>(kvh) * head_stride;
-        const uint16_t* v_head = v_cache.data() + layer_off + static_cast<size_t>(kvh) * head_stride;
+        const uint16_t* k_head = k_cache.get() + layer_off + static_cast<size_t>(kvh) * head_stride;
+        const uint16_t* v_head = v_cache.get() + layer_off + static_cast<size_t>(kvh) * head_stride;
         float max_s = -1e30f;
         for (uint32_t t = 0; t <= pos; ++t) {
           float sc = dot_f32_f16(qh, k_head + static_cast<size_t>(t) * HD, HD) * inv_sqrt_hd;
@@ -2206,13 +2973,13 @@ struct sylm_session {
 
       if (model->use_conv1d) {
         size_t conv_layer_off = static_cast<size_t>(l) * h.max_seq_len * D;
-        const uint16_t* hist_base = conv_hist.data() + conv_layer_off;
+        const uint16_t* hist_base = conv_hist.get() + conv_layer_off;
         for (uint32_t u = 0; u < N; ++u) {
           const float* raw_xb = b_xb.data() + static_cast<size_t>(u) * D;
           uint16_t* cur_c = b_conv.data() + static_cast<size_t>(u) * D;
           for (uint32_t d = 0; d < D; ++d) cur_c[d] = fp32_to_fp16(raw_xb[d]);
           if (commit_to_cache) {
-            std::memcpy(conv_hist.data() + conv_layer_off + static_cast<size_t>(nodes[u].pos) * D,
+            std::memcpy(conv_hist.get() + conv_layer_off + static_cast<size_t>(nodes[u].pos) * D,
                         cur_c, D * sizeof(uint16_t));
           }
         }
@@ -2292,9 +3059,9 @@ struct sylm_session {
           for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
             const size_t off =
                 layer_off + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(pos) * HD;
-            std::memcpy(k_cache.data() + off, k16_dst + static_cast<size_t>(kvh) * HD,
+            std::memcpy(k_cache.get() + off, k16_dst + static_cast<size_t>(kvh) * HD,
                         HD * sizeof(uint16_t));
-            std::memcpy(v_cache.data() + off, v16_dst + static_cast<size_t>(kvh) * HD,
+            std::memcpy(v_cache.get() + off, v16_dst + static_cast<size_t>(kvh) * HD,
                         HD * sizeof(uint16_t));
           }
         }
@@ -2302,8 +3069,8 @@ struct sylm_session {
 
       // Causal GQA attention per trie node over cached context [0..base_pos-1] + ancestor chain
       std::fill(b_attn.begin(), b_attn.begin() + static_cast<size_t>(N) * D, 0.0f);
-      const uint16_t* kc_base = k_cache.data() + layer_off;
-      const uint16_t* vc_base = v_cache.data() + layer_off;
+      const uint16_t* kc_base = k_cache.get() + layer_off;
+      const uint16_t* vc_base = v_cache.get() + layer_off;
       for (uint32_t u = 0; u < N; ++u) {
         anc_nodes.clear();
         for (int32_t cur = static_cast<int32_t>(u); cur >= 0; cur = nodes[cur].parent) {
@@ -2384,7 +3151,19 @@ struct sylm_session {
     }
   }
 
+  // Parents always precede children, so processing consecutive groups
+  // bounds transient projection buffers without discarding shared prefixes.
+  static constexpr uint32_t kBatchRows = 32;
+
   void step_pool_batch(BeamPool& pool, uint32_t start_idx, uint32_t N, uint32_t base_pos,
+                       float* out_hiddens) {
+    for (uint32_t off = 0; off < N; off += kBatchRows) {
+      step_pool_chunk(pool, start_idx + off, std::min(kBatchRows, N - off), base_pos,
+                      out_hiddens + static_cast<size_t>(off) * model->hdr.d_model);
+    }
+  }
+
+  void step_pool_chunk(BeamPool& pool, uint32_t start_idx, uint32_t N, uint32_t base_pos,
                        float* out_hiddens) {
     if (N == 0) return;
     ensure_caches();
@@ -2438,8 +3217,8 @@ struct sylm_session {
       if (model->use_conv1d) {
         const size_t hist_off = static_cast<size_t>(l) * h.max_seq_len * D;
         const size_t pool_conv_off = static_cast<size_t>(l) * pool.max_nodes * D;
-        const uint16_t* hist_base = conv_hist.data() + hist_off;
-        uint16_t* pconv_base = pool.conv_pool.data() + pool_conv_off;
+        const uint16_t* hist_base = conv_hist.get() + hist_off;
+        uint16_t* pconv_base = pool.conv_pool.get() + pool_conv_off;
         for (uint32_t u = 0; u < N; ++u) {
           const float* raw_xb = b_xb.data() + static_cast<size_t>(u) * D;
           uint16_t* cur_c = pconv_base + static_cast<size_t>(start_idx + u) * D;
@@ -2494,8 +3273,8 @@ struct sylm_session {
       }
 
       const size_t pool_kv_off = static_cast<size_t>(l) * pool.max_nodes * KVD;
-      uint16_t* pk_base = pool.k_pool.data() + pool_kv_off;
-      uint16_t* pv_base = pool.v_pool.data() + pool_kv_off;
+      uint16_t* pk_base = pool.k_pool.get() + pool_kv_off;
+      uint16_t* pv_base = pool.v_pool.get() + pool_kv_off;
       for (uint32_t u = 0; u < N; ++u) {
         float* qu = b_q.data() + static_cast<size_t>(u) * D;
         float* ku = b_k.data() + static_cast<size_t>(u) * KVD;
@@ -2523,8 +3302,8 @@ struct sylm_session {
       std::fill(b_attn.begin(), b_attn.begin() + static_cast<size_t>(N) * D, 0.0f);
       const size_t head_stride = static_cast<size_t>(h.max_seq_len) * HD;
       const size_t layer_off = static_cast<size_t>(l) * KVH * head_stride;
-      const uint16_t* kc_base = k_cache.data() + layer_off;
-      const uint16_t* vc_base = v_cache.data() + layer_off;
+      const uint16_t* kc_base = k_cache.get() + layer_off;
+      const uint16_t* vc_base = v_cache.get() + layer_off;
       for (uint32_t u = 0; u < N; ++u) {
         anc_nodes.clear();
         for (int32_t cur = static_cast<int32_t>(start_idx + u); cur >= 0;
@@ -2649,7 +3428,26 @@ struct sylm_session {
   }
 };
 
+static sylm_model_t* sylm_model_from_mmap_ptr(void* ptr, size_t fsize);
+
 extern "C" {
+
+SYLM_API sylm_model_t* sylm_model_load_fd(int fd) {
+#if defined(_WIN32)
+  (void)fd;
+  return nullptr;
+#else
+  if (fd < 0) return nullptr;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || static_cast<size_t>(st.st_size) < kHeaderSize) {
+    return nullptr;
+  }
+  const size_t fsize = static_cast<size_t>(st.st_size);
+  void* ptr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (ptr == MAP_FAILED) return nullptr;
+  return sylm_model_from_mmap_ptr(ptr, fsize);
+#endif
+}
 
 SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   if (!path) return nullptr;
@@ -2688,7 +3486,12 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   close(fd);
   if (ptr == MAP_FAILED) return nullptr;
 #endif
+  return sylm_model_from_mmap_ptr(ptr, fsize);
+}
 
+}  // extern "C"
+
+static sylm_model_t* sylm_model_from_mmap_ptr(void* ptr, size_t fsize) {
   auto model = std::make_unique<sylm_model>();
   model->mmap_ptr = ptr;
   model->mmap_size = fsize;
@@ -2724,7 +3527,7 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   model->ime_token_flags.resize(h.vocab_size);
   for (uint32_t i = 0; i < h.vocab_size; ++i) {
     if (cur + lens[i] > h.tok_size) return nullptr;
-    std::string tok(reinterpret_cast<const char*>(tok_ptr + cur), lens[i]);
+    std::string_view tok(reinterpret_cast<const char*>(tok_ptr + cur), lens[i]);
     cur += lens[i];
     if (i >= kBaseVocabStart && !tok.empty()) {
       bool all_ascii = true;
@@ -2738,12 +3541,16 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
         model->ascii_map[tok] = i;
         if (tok.size() > model->max_ascii_len) model->max_ascii_len = tok.size();
       } else {
-        model->unicode_map[tok] = i;
+        model->unicode_ids.push_back(i);
       }
     }
     model->ime_token_flags[i] = compute_ime_token_flags(i, tok);
-    model->id_to_bytes[i] = std::move(tok);
+    model->id_to_bytes[i] = tok;
   }
+  std::sort(model->unicode_ids.begin(), model->unicode_ids.end(), [&](uint32_t a, uint32_t b) {
+    auto x = model->id_to_bytes[a], y = model->id_to_bytes[b];
+    return x != y ? x < y : a > b;
+  });
 
   size_t woff = h.weights_offset;
   auto take_bytes = [&](size_t bytes) -> const uint8_t* {
@@ -2840,6 +3647,8 @@ SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path) {
   return model.release();
 }
 
+extern "C" {
+
 SYLM_API void sylm_model_free(sylm_model_t* model) { delete model; }
 
 SYLM_API sylm_session_t* sylm_session_create(const sylm_model_t* model) {
@@ -2852,9 +3661,9 @@ SYLM_API void sylm_session_free(sylm_session_t* session) { delete session; }
 SYLM_API void sylm_session_trim_memory(sylm_session_t* session) {
   if (!session) return;
   session->cached_ids.clear();
-  std::vector<uint16_t>().swap(session->k_cache);
-  std::vector<uint16_t>().swap(session->v_cache);
-  std::vector<uint16_t>().swap(session->conv_hist);
+  session->k_cache.reset();
+  session->v_cache.reset();
+  session->conv_hist.reset();
   std::vector<float>().swap(session->b_x);
   std::vector<float>().swap(session->b_xb);
   std::vector<float>().swap(session->b_q);
@@ -2932,19 +3741,19 @@ SYLM_API int sylm_session_set_context(sylm_session_t* session, const char* utf8_
         for (uint32_t kvh = 0; kvh < KVH; ++kvh) {
           const size_t dst_kv =
               layer_kv + static_cast<size_t>(kvh) * head_stride + static_cast<size_t>(u) * HD;
-          std::memcpy(session->k_cache.data() + dst_kv,
-                      session->cand_pool.k_pool.data() + src_kv + static_cast<size_t>(kvh) * HD,
+          std::memcpy(session->k_cache.get() + dst_kv,
+                      session->cand_pool.k_pool.get() + src_kv + static_cast<size_t>(kvh) * HD,
                       static_cast<size_t>(HD) * sizeof(uint16_t));
-          std::memcpy(session->v_cache.data() + dst_kv,
-                      session->cand_pool.v_pool.data() + src_kv + static_cast<size_t>(kvh) * HD,
+          std::memcpy(session->v_cache.get() + dst_kv,
+                      session->cand_pool.v_pool.get() + src_kv + static_cast<size_t>(kvh) * HD,
                       static_cast<size_t>(HD) * sizeof(uint16_t));
         }
         if (session->model->use_conv1d) {
           const size_t dst_c = (static_cast<size_t>(l) * h.max_seq_len + u) * D;
           const size_t src_c =
               (static_cast<size_t>(l) * max_nodes + static_cast<size_t>(nid)) * D;
-          std::memcpy(session->conv_hist.data() + dst_c,
-                      session->cand_pool.conv_pool.data() + src_c,
+          std::memcpy(session->conv_hist.get() + dst_c,
+                      session->cand_pool.conv_pool.get() + src_c,
                       static_cast<size_t>(D) * sizeof(uint16_t));
         }
       }
@@ -3210,7 +4019,7 @@ int predict_next_impl(sylm_session_t* session, int beam_width, int max_steps, in
   if (!allow_ascii_word_continuation && !session->cached_ids.empty()) {
     uint32_t last_tid = session->cached_ids.back();
     if (last_tid < session->model->id_to_bytes.size()) {
-      const std::string& last_s = session->model->id_to_bytes[last_tid];
+      const std::string_view last_s = session->model->id_to_bytes[last_tid];
       if (!last_s.empty() && is_ascii_word_char(static_cast<unsigned char>(last_s.back()))) {
         block_step0_ascii_word = true;
       }
@@ -3450,9 +4259,7 @@ SYLM_API int sylm_generate_from_pinyin(sylm_session_t* session, const char* cons
       else if ((b0 & 0xF0) == 0xE0) clen = 3;
       else if ((b0 & 0xF8) == 0xF0) clen = 4;
       if (i + clen <= n) {
-        std::string ch(raw + i, clen);
-        auto uit = m->unicode_map.find(ch);
-        if (uit != m->unicode_map.end()) dst.push_back(uit->second);
+        if (uint32_t id = m->unicode_id(std::string_view(raw + i, clen))) dst.push_back(id);
       }
       i += clen;
     }
@@ -3476,7 +4283,7 @@ SYLM_API int sylm_generate_from_pinyin(sylm_session_t* session, const char* cons
   const uint32_t max_nodes = P + static_cast<uint32_t>(syllable_count) * static_cast<uint32_t>(beam_width);
 
   auto& pool = session->tier3_pool;
-  bool reallocated = (pool.max_nodes < max_nodes || pool.k_pool.empty());
+  bool reallocated = (pool.max_nodes < max_nodes || !pool.k_pool);
   if (reallocated) {
     pool.ensure_capacity(std::max<uint32_t>(max_nodes, 160), L, KVD, D, m->use_conv1d);
     session->tier3_cached_prompt_ids.clear();
@@ -3629,7 +4436,7 @@ SYLM_API int sylm_score_token_profile(sylm_session_t* session, const char* candi
       size_t limit = std::min(m->max_ascii_len, nbytes - i);
       bool matched = false;
       for (size_t l = limit; l >= 2; --l) {
-        std::string key(reinterpret_cast<const char*>(raw + i), l);
+        std::string_view key(reinterpret_cast<const char*>(raw + i), l);
         auto it = m->ascii_map.find(key);
         if (it != m->ascii_map.end()) {
           tokens.push_back(it->second);
@@ -3653,10 +4460,9 @@ SYLM_API int sylm_score_token_profile(sylm_session_t* session, const char* candi
       else if ((b0 & 0xF0) == 0xE0) seq_len = 3;
       else if ((b0 & 0xF8) == 0xF0) seq_len = 4;
       if (i + seq_len <= nbytes) {
-        std::string key(reinterpret_cast<const char*>(raw + i), seq_len);
-        auto it = m->unicode_map.find(key);
-        if (it != m->unicode_map.end()) {
-          tokens.push_back(it->second);
+        std::string_view key(reinterpret_cast<const char*>(raw + i), seq_len);
+        if (uint32_t id = m->unicode_id(key)) {
+          tokens.push_back(id);
           char_tok_counts.push_back(1);
           i += seq_len;
           continue;
@@ -3804,13 +4610,11 @@ SYLM_API int sylm_patch_span(sylm_session_t* session, const char* prefix_utf8,
       else if ((b0 & 0xF0) == 0xE0) clen = 3;
       else if ((b0 & 0xF8) == 0xF0) clen = 4;
       if (i + clen <= n) {
-        std::string ch(raw + i, clen);
-        auto uit = m->unicode_map.find(ch);
-        if (uit != m->unicode_map.end()) {
+        if (uint32_t id = m->unicode_id(std::string_view(raw + i, clen))) {
           float pen = pens ? pens[cp_idx] : 0.0f;
-          auto bit = best_pen.find(uit->second);
+          auto bit = best_pen.find(id);
           if (bit == best_pen.end() || pen > bit->second) {
-            best_pen[uit->second] = pen;
+            best_pen[id] = pen;
           }
         }
       }
@@ -3996,3 +4800,4 @@ SYLM_API int sylm_patch_span(sylm_session_t* session, const char* prefix_utf8,
 }
 
 }  // extern "C"
+#endif  // !SONGYAN_QUANT_KERNELS_ONLY

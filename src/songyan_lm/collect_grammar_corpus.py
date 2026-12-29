@@ -23,7 +23,7 @@ import re
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Iterator
+from collections.abc import Iterator
 
 from datasets import load_dataset
 
