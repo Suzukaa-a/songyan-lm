@@ -163,6 +163,8 @@ struct GlobalLmState {
   sylm_model_t* model = nullptr;
   sylm_session_t* session = nullptr;
   SygrModel* grammar = nullptr;
+  sylm_load_status_t last_model_status = SYLM_LOAD_NOT_CONFIGURED;
+  sylm_load_status_t last_grammar_status = SYLM_LOAD_NOT_CONFIGURED;
 #ifdef RB_WITH_GRAMMAR
   std::unique_ptr<rime::OctagramComponent> octagram_factory;
 #endif
@@ -429,19 +431,30 @@ void MaybeAutoLoadFromSchema(const rime::Ticket& ticket) {
   std::error_code ec;
   fs::path p(model_spec);
   if (p.is_absolute() && fs::is_regular_file(p, ec)) {
-    sylm_rime_load_model(p.string().c_str());
+    const int rc = sylm_rime_load_model(p.string().c_str());
+    if (rc != 0 && state().last_model_status == SYLM_LOAD_OK) {
+      state().last_model_status = SYLM_LOAD_IO_OR_MMAP_FAILED;
+    }
     return;
   }
   auto& deployer = rime::Service::instance().deployer();
   fs::path user_candidate = deployer.user_data_dir / p;
   if (fs::is_regular_file(user_candidate, ec)) {
-    sylm_rime_load_model(user_candidate.string().c_str());
+    const int rc = sylm_rime_load_model(user_candidate.string().c_str());
+    if (rc != 0 && state().last_model_status == SYLM_LOAD_OK) {
+      state().last_model_status = SYLM_LOAD_IO_OR_MMAP_FAILED;
+    }
     return;
   }
   fs::path shared_candidate = deployer.shared_data_dir / p;
   if (fs::is_regular_file(shared_candidate, ec)) {
-    sylm_rime_load_model(shared_candidate.string().c_str());
+    const int rc = sylm_rime_load_model(shared_candidate.string().c_str());
+    if (rc != 0 && state().last_model_status == SYLM_LOAD_OK) {
+      state().last_model_status = SYLM_LOAD_IO_OR_MMAP_FAILED;
+    }
+    return;
   }
+  state().last_model_status = SYLM_LOAD_FILE_NOT_FOUND;
 }
 
 class RerankedTranslation : public rime::Translation {
@@ -2920,16 +2933,25 @@ SYLM_API void sylm_rime_register_module(void) {
 
 SYLM_API int sylm_rime_load_model(const char* sylm_path) {
   sylm_rime_unload_model();
-  if (!sylm_path || sylm_path[0] == '\0') return -1;
-  sylm_model_t* m = sylm_model_load_mmap(sylm_path);
-  if (!m) return -2;
-  sylm_session_t* s = sylm_session_create(m);
+  if (!sylm_path || sylm_path[0] == '\0') {
+    state().last_model_status = SYLM_LOAD_NOT_CONFIGURED;
+    return -1;
+  }
+  sylm_load_status_t status = SYLM_LOAD_IO_OR_MMAP_FAILED;
+  sylm_model_t* m = sylm_model_load_mmap_ex(sylm_path, &status);
+  if (!m) {
+    state().last_model_status = status;
+    return -2;
+  }
+  sylm_session_t* s = sylm_session_create_ex(m, &status);
   if (!s) {
     sylm_model_free(m);
+    state().last_model_status = status;
     return -3;
   }
   state().model = m;
   state().session = s;
+  state().last_model_status = SYLM_LOAD_OK;
   return 0;
 }
 
@@ -2947,10 +2969,15 @@ SYLM_API void sylm_rime_unload_model(void) {
     sylm_model_free(st.model);
     st.model = nullptr;
   }
+  st.last_model_status = SYLM_LOAD_NOT_CONFIGURED;
 }
 
 SYLM_API int sylm_rime_is_loaded(void) {
   return (state().model != nullptr && state().session != nullptr) ? 1 : 0;
+}
+
+SYLM_API sylm_load_status_t sylm_rime_last_model_status(void) {
+  return state().last_model_status;
 }
 
 SYLM_API void sylm_rime_set_enabled(int enabled) {
@@ -3108,10 +3135,18 @@ SYLM_API int sylm_rime_complete_prefix(const char* prefix_utf8, size_t prefix_le
 
 SYLM_API int sylm_rime_load_grammar(const char* sygr_path) {
   sylm_rime_unload_grammar();
-  if (!sygr_path || sygr_path[0] == '\0') return -1;
-  SygrModel* g = sygr_model_load_mmap(sygr_path);
-  if (!g) return -2;
+  if (!sygr_path || sygr_path[0] == '\0') {
+    state().last_grammar_status = SYLM_LOAD_NOT_CONFIGURED;
+    return -1;
+  }
+  sylm_load_status_t status = SYLM_LOAD_IO_OR_MMAP_FAILED;
+  SygrModel* g = sygr_model_load_mmap_ex(sygr_path, &status);
+  if (!g) {
+    state().last_grammar_status = status;
+    return -2;
+  }
   state().grammar = g;
+  state().last_grammar_status = SYLM_LOAD_OK;
   return 0;
 }
 
@@ -3121,6 +3156,11 @@ SYLM_API void sylm_rime_unload_grammar(void) {
     sygr_model_free(st.grammar);
     st.grammar = nullptr;
   }
+  st.last_grammar_status = SYLM_LOAD_NOT_CONFIGURED;
+}
+
+SYLM_API sylm_load_status_t sylm_rime_last_grammar_status(void) {
+  return state().last_grammar_status;
 }
 
 }  // extern "C"

@@ -14,6 +14,19 @@ extern "C" {
 #define SYLM_API
 #endif
 
+#ifndef SYLM_LOAD_STATUS_DEFINED
+#define SYLM_LOAD_STATUS_DEFINED
+typedef enum sylm_load_status {
+  SYLM_LOAD_OK = 0,
+  SYLM_LOAD_NOT_CONFIGURED = 1,
+  SYLM_LOAD_FILE_NOT_FOUND = 2,
+  SYLM_LOAD_IO_OR_MMAP_FAILED = 3,
+  SYLM_LOAD_INVALID_HEADER_OR_CORRUPT = 4,
+  SYLM_LOAD_UNSUPPORTED_VERSION = 5,
+  SYLM_LOAD_OUT_OF_MEMORY = 6,
+} sylm_load_status_t;
+#endif
+
 typedef struct sylm_model sylm_model_t;
 typedef struct sylm_session sylm_session_t;
 
@@ -27,12 +40,16 @@ typedef struct sylm_hypothesis {
   float score;
 } sylm_hypothesis_t;
 
-/* Load an INT8 .sylm model via read-only mmap. Returns NULL on error. */
+/* Load an INT8/INT4 .sylm model via read-only mmap. Returns NULL on error. */
 SYLM_API sylm_model_t* sylm_model_load_mmap(const char* path);
+SYLM_API sylm_model_t* sylm_model_load_mmap_ex(const char* path, sylm_load_status_t* out_status);
 SYLM_API void sylm_model_free(sylm_model_t* model);
 
 /* Create/destroy a per-engine-thread inference session holding the KV-cache. */
 SYLM_API sylm_session_t* sylm_session_create(const sylm_model_t* model);
+SYLM_API sylm_session_t* sylm_session_create_ex(
+    const sylm_model_t* model,
+    sylm_load_status_t* out_status);
 SYLM_API void sylm_session_free(sylm_session_t* session);
 
 /* Release KV-cache state on memory pressure (iOS memory warning / Android onTrimMemory). */

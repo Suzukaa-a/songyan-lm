@@ -8,11 +8,25 @@
 extern "C" {
 #endif
 
+#ifndef SYLM_LOAD_STATUS_DEFINED
+#define SYLM_LOAD_STATUS_DEFINED
+typedef enum sylm_load_status {
+  SYLM_LOAD_OK = 0,
+  SYLM_LOAD_NOT_CONFIGURED = 1,
+  SYLM_LOAD_FILE_NOT_FOUND = 2,
+  SYLM_LOAD_IO_OR_MMAP_FAILED = 3,
+  SYLM_LOAD_INVALID_HEADER_OR_CORRUPT = 4,
+  SYLM_LOAD_UNSUPPORTED_VERSION = 5,
+  SYLM_LOAD_OUT_OF_MEMORY = 6,
+} sylm_load_status_t;
+#endif
+
 typedef struct SygrModel SygrModel;
 
 /* Open a read-only mmap'd .sygr (Songyan Grammar v1) binary file.
  * Returns NULL on failure. Zero heap allocation for N-gram tables. */
 SygrModel* sygr_model_load_mmap(const char* path);
+SygrModel* sygr_model_load_mmap_ex(const char* path, sylm_load_status_t* out_status);
 
 /* Free model and unmap memory. */
 void sygr_model_free(SygrModel* model);

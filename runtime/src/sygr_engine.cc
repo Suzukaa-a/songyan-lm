@@ -1,9 +1,11 @@
 #include "songyan_grammar.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 #ifdef _WIN32
@@ -238,69 +240,124 @@ float mkn_char_logp(const SygrModel* m, const uint32_t* seq, size_t pos) {
 extern "C" {
 
 SygrModel* sygr_model_load_mmap(const char* path) {
-  if (!path || !*path) return nullptr;
-  auto* m = new SygrModel();
+  return sygr_model_load_mmap_ex(path, nullptr);
+}
+
+SygrModel* sygr_model_load_mmap_ex(const char* path, sylm_load_status_t* out_status) {
+  auto fail = [&](sylm_load_status_t st) -> SygrModel* {
+    if (out_status) *out_status = st;
+    return nullptr;
+  };
+  if (!path || !*path) return fail(SYLM_LOAD_NOT_CONFIGURED);
+  auto* m = new (std::nothrow) SygrModel();
+  if (!m) return fail(SYLM_LOAD_OUT_OF_MEMORY);
 
 #ifdef _WIN32
   int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
-  if (wlen <= 0) { delete m; return nullptr; }
+  if (wlen <= 0) { delete m; return fail(SYLM_LOAD_IO_OR_MMAP_FAILED); }
   std::wstring wpath(static_cast<size_t>(wlen), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wlen);
   m->file_handle = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (m->file_handle == INVALID_HANDLE_VALUE) { delete m; return nullptr; }
+  if (m->file_handle == INVALID_HANDLE_VALUE) {
+    DWORD err = GetLastError();
+    delete m;
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return fail(SYLM_LOAD_FILE_NOT_FOUND);
+    }
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
   LARGE_INTEGER sz;
-  if (!GetFileSizeEx(m->file_handle, &sz) ||
-      sz.QuadPart < static_cast<LONGLONG>(sizeof(SygrHeader)) ||
+  if (!GetFileSizeEx(m->file_handle, &sz)) {
+    sygr_model_free(m);
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
+  if (sz.QuadPart < static_cast<LONGLONG>(sizeof(SygrHeader)) ||
       static_cast<uint64_t>(sz.QuadPart) > kMaxFileBytes) {
-    sygr_model_free(m); return nullptr;
+    sygr_model_free(m);
+    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
   }
   m->file_size = static_cast<size_t>(sz.QuadPart);
   m->map_handle = CreateFileMappingW(m->file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
-  if (!m->map_handle) { sygr_model_free(m); return nullptr; }
+  if (!m->map_handle) {
+    DWORD err = GetLastError();
+    sygr_model_free(m);
+    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
+      return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    }
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
   void* ptr = MapViewOfFile(m->map_handle, FILE_MAP_READ, 0, 0, 0);
-  if (!ptr) { sygr_model_free(m); return nullptr; }
+  if (!ptr) {
+    DWORD err = GetLastError();
+    sygr_model_free(m);
+    if (err == ERROR_NOT_ENOUGH_MEMORY || err == ERROR_OUTOFMEMORY) {
+      return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    }
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
   m->data = static_cast<const uint8_t*>(ptr);
 #else
   m->fd = ::open(path, O_RDONLY);
-  if (m->fd < 0) { delete m; return nullptr; }
+  if (m->fd < 0) {
+    int err = errno;
+    delete m;
+    if (err == ENOENT || err == ENOTDIR) return fail(SYLM_LOAD_FILE_NOT_FOUND);
+    if (err == ENOMEM) return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
   struct stat st {};
-  if (::fstat(m->fd, &st) != 0 ||
-      !S_ISREG(st.st_mode) ||
-      st.st_size < static_cast<off_t>(sizeof(SygrHeader)) ||
+  if (::fstat(m->fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    sygr_model_free(m);
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
+  if (st.st_size < static_cast<off_t>(sizeof(SygrHeader)) ||
       static_cast<uint64_t>(st.st_size) > kMaxFileBytes) {
-    sygr_model_free(m); return nullptr;
+    sygr_model_free(m);
+    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
   }
   m->file_size = static_cast<size_t>(st.st_size);
   void* ptr = ::mmap(nullptr, m->file_size, PROT_READ, MAP_PRIVATE, m->fd, 0);
-  if (ptr == MAP_FAILED) { sygr_model_free(m); return nullptr; }
+  if (ptr == MAP_FAILED) {
+    int err = errno;
+    sygr_model_free(m);
+    if (err == ENOMEM) return fail(SYLM_LOAD_OUT_OF_MEMORY);
+    return fail(SYLM_LOAD_IO_OR_MMAP_FAILED);
+  }
   m->data = static_cast<const uint8_t*>(ptr);
 #endif
 
   std::memcpy(&m->hdr, m->data, sizeof(SygrHeader));
-  if (m->hdr.magic != kSygrMagic ||
-      m->hdr.version != kSygrVersion ||
-      m->hdr.max_order != kMaxOrder ||
+  if (m->hdr.magic != kSygrMagic) {
+    sygr_model_free(m);
+    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
+  }
+  if (m->hdr.version != kSygrVersion) {
+    sygr_model_free(m);
+    return fail(SYLM_LOAD_UNSUPPORTED_VERSION);
+  }
+  if (m->hdr.max_order != kMaxOrder ||
       !std::isfinite(m->hdr.default_unigram_lp) ||
       m->hdr.default_unigram_lp > 0.0f || m->hdr.default_unigram_lp < -50.0f ||
       !std::isfinite(m->hdr.rear_penalty) ||
       std::fabs(m->hdr.rear_penalty) > 50.0f) {
     sygr_model_free(m);
-    return nullptr;
+    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
   }
 
   for (int i = 0; i < 3; ++i) {
     if (!m->orders[i].bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[i], m->hdr.counts[i])) {
       sygr_model_free(m);
-      return nullptr;
+      return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
     }
   }
   if (!m->order4.bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[3], m->hdr.counts[3]) ||
       !m->typos.bind_and_validate(m->data, m->file_size, m->hdr.table_offsets[4], m->hdr.typo_count)) {
     sygr_model_free(m);
-    return nullptr;
+    return fail(SYLM_LOAD_INVALID_HEADER_OR_CORRUPT);
   }
 
+  if (out_status) *out_status = SYLM_LOAD_OK;
   return m;
 }
 
