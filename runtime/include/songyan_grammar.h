@@ -18,10 +18,20 @@ SygrModel* sygr_model_load_fd(int fd);
 /* Free model and unmap memory. */
 void sygr_model_free(SygrModel* model);
 
+/* Distinct for every model loaded, even when a new one reuses the old address. */
+uint64_t sygr_model_serial(const SygrModel* model);
+
 /* Score `word` given preceding `context` (both UTF-8, NUL-terminated) using
  * true Modified Kneser-Ney backoff + signed negative typo penalties.
  * Compatible with librime::Grammar::Query(context, word, is_rear). */
 double sygr_query(const SygrModel* model, const char* context, const char* word, int is_rear);
+
+#ifdef __ANDROID__
+/* Best-effort read-ahead for sentence-initial and contextual prefix scores.
+ * The mapped file and candidate strings stay read-only. */
+void sygr_prefetch_prefix(const SygrModel* model, const char* context,
+                          const char* const* words, size_t count);
+#endif
 
 /* Model stats for diagnostics. */
 typedef struct SygrStats {
@@ -36,6 +46,16 @@ void sygr_model_stats(const SygrModel* model, SygrStats* out_stats);
 
 #ifdef __cplusplus
 }
+#if defined(__APPLE__) || defined(__ANDROID__)
+#include <string>
+#include <vector>
+
+// Called only from the serial Rime thread. Input strings are borrowed for one
+// graph node and must never be retained with the mapped grammar.
+bool sygr_wants_graph_prefetch(const SygrModel* model);
+void sygr_prefetch_graph(const SygrModel* model, const std::vector<std::string>& contexts,
+                         const std::vector<const std::string*>& words);
+#endif
 #endif
 
 #endif  /* SONGYAN_GRAMMAR_H_ */

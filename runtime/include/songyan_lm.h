@@ -36,6 +36,12 @@ SYLM_API void sylm_model_free(sylm_model_t* model);
 SYLM_API sylm_session_t* sylm_session_create(const sylm_model_t* model);
 SYLM_API void sylm_session_free(sylm_session_t* session);
 
+/* Optional v9 cancellation for context, candidate scoring and next-word prediction.
+ * Set and clear on the inference thread. A request stays cancelled until cleared. */
+typedef int (*sylm_cancel_fn)(const void* user_data);
+SYLM_API void sylm_session_set_cancel_callback(
+    sylm_session_t* session, sylm_cancel_fn should_cancel, const void* user_data);
+
 /* Release KV-cache state on memory pressure (iOS memory warning / Android onTrimMemory). */
 SYLM_API void sylm_session_trim_memory(sylm_session_t* session);
 
