@@ -68,6 +68,7 @@ struct SyllableLattice {
   std::vector<bool> strict_can_reach_end;       // Reachability without mid-word abbrev/typo.
   std::vector<bool> separator_after;            // True if raw_input[pos] is '\''.
   bool is_jianpin_abbrev = false;
+  size_t opening_initial = 0;  // Keys of a lone initial before fully spelled syllables, or 0.
 };
 
 struct FrontendOptions {

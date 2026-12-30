@@ -371,6 +371,13 @@ void AddLatticeEdge(std::vector<LatticeEdge>& bucket, const LatticeEdge& edge) {
   bucket.push_back(edge);
 }
 
+// Width of the consonant initial at the start of `raw`, or 0.
+size_t InitialKeys(std::string_view raw) {
+  if (raw.empty() ||
+      std::string_view("bpmfdtnlgkhjqxzcsryw").find(raw[0]) == std::string_view::npos) return 0;
+  return raw.size() > 1 && raw[1] == 'h' && (raw[0] == 'z' || raw[0] == 'c' || raw[0] == 's') ? 2 : 1;
+}
+
 bool LookupTouch(const std::vector<TouchOffset>& trace, size_t pos, char ch,
                  float& dx, float& dy) {
   for (auto it = trace.rbegin(); it != trace.rend(); ++it) {
@@ -983,6 +990,16 @@ SyllableLattice BuildSyllableLattice(
     return n1 && !n1->abbrev_ids.empty() && n2 && !n2->abbrev_ids.empty();
   }();
 
+  // One initial in front of complete syllables (`h yong de ya`) abbreviates a word of
+  // its own. Dropping it as a stray key would lose something the user typed on purpose.
+  if (!is_jp && opts.enable_abbrev && !strict_reach[0] && lock_at_pos[0] < 0) {
+    const size_t width = InitialKeys(lower);
+    const auto* head = trie.Walk(std::string_view(lower.data(), width));
+    if (width < n && strict_reach[width] && InitialKeys(std::string_view(lower).substr(width)) &&
+        lower[width] != lower[0] && head && !head->abbrev_ids.empty())
+      lat.opening_initial = width;
+  }
+
   // Emit 1-letter / digraph-initial abbreviations ONLY when strict exact/fuzzy parsing
   // fails. For full-pinyin sentences with a localized typo (`!looks_like_abbrev`), only
   // emit abbreviations at the live segment end (e.g. `niyoutubezhangh`) or for a clean
@@ -996,7 +1013,8 @@ SyllableLattice BuildSyllableLattice(
         if (span_touches_lock(i, i + len) || span_has_sep(i, i + len)) break;
         const bool at_seg_end = (i + len == n) || (lower[i + len] == '\'');
         const bool at_tail2_first = (is_trailing_two_abbrev && len == 1 && i == n - 2);
-        if (!looks_like_abbrev && !at_seg_end && !at_tail2_first) continue;
+        const bool opening = i == 0 && len == lat.opening_initial;
+        if (!looks_like_abbrev && !at_seg_end && !at_tail2_first && !opening) continue;
         const auto* node = trie.Walk(std::string_view(lower.data() + i, len));
         if (!node || node->abbrev_ids.empty()) continue;
         const size_t cap =
@@ -1195,7 +1213,8 @@ SyllableLattice BuildSyllableLattice(
             const auto* node = trie.Walk(buf);
             if (!node || node->exact_ids.empty()) continue;
             const bool is_graze =
-                !is_dup && ((k > 0 && is_qwerty_neighbor(slice[k], slice[k - 1])) ||
+                !is_dup && (!lat.opening_initial || i + k > lat.opening_initial) &&
+                ((k > 0 && is_qwerty_neighbor(slice[k], slice[k - 1])) ||
                             (k + 1 < len && is_qwerty_neighbor(slice[k], slice[k + 1])));
             const float del_pen = is_dup ? kPenaltyTypoDoubleTap : (is_graze ? 2.20f : 3.60f);
             for (uint16_t id : node->exact_ids) {
