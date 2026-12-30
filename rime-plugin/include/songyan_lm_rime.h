@@ -81,6 +81,12 @@ SYLM_API void sylm_rime_set_pending_keys(int pending_keys);
 
 /* Update bounded UTF-8 text before cursor (called on focus/selection/commit on engine thread). */
 SYLM_API int sylm_rime_set_context(const char* utf8_before_cursor, size_t byte_len);
+/* Native decoding already resolved host echoes. Prefill the same window the scorer will use. */
+SYLM_API int sylm_rime_set_native_context(const char* context);
+
+/* Yield the typing workspace without forgetting recent word choices. The
+ * next cursor update rebuilds the context, even if the text did not change. */
+SYLM_API void sylm_rime_pause_for_dictation(void);
 
 /* Clear KV-cache and in-memory personalization on memory warning (iOS memory warning /
  * Android onTrimMemory). Mutates session state: engine serial thread only. */
@@ -100,6 +106,15 @@ SYLM_API int sylm_rime_complete_prefix(
     int max_steps,
     int top_k,
     sylm_prediction_t* out_preds);
+
+/* Returns the active process-wide sylm_session_t* (engine serial thread only), or NULL. */
+SYLM_API sylm_session_t* sylm_rime_current_session(void);
+
+/* Shares the loaded weights. Use and free on the engine thread before returning. */
+SYLM_API sylm_session_t* sylm_rime_create_review_session(void);
+
+/* Borrow for one engine-thread operation. Loading or unloading invalidates the pointer. */
+SYLM_API const SygrModel* sylm_rime_current_grammar(void);
 
 /* Load or hot-swap a .sygr (Songyan Grammar v1) model via read-only mmap. */
 SYLM_API int sylm_rime_load_grammar(const char* sygr_path);
