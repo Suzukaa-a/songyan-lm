@@ -9,7 +9,7 @@ option(SONGYAN_LM_ENABLE_AVX2 "Enable x86_64 AVX2/FMA SIMD kernels" ON)
 find_package(Threads REQUIRED)
 
 add_library(songyan_keyboard_objects OBJECT
-    src/sylm_engine.cc
+    src/quantized.cc
     src/key_encoder.cc
     src/songyan_mobile.cc
     src/mobile_spelling.cc
@@ -23,7 +23,7 @@ set_target_properties(songyan_keyboard_shared PROPERTIES OUTPUT_NAME "songyan_ke
 
 # Dictation can ship without the keyboard loader, grammar engine or typing weights.
 add_library(songyan_speech_objects OBJECT
-    src/sylm_engine.cc
+    src/quantized.cc
     src/mobile_aed.cc
     src/mobile_audio.cc
     src/mobile_dictation.cc
@@ -36,7 +36,7 @@ add_library(songyan_speech STATIC $<TARGET_OBJECTS:songyan_speech_objects>)
 add_library(songyan_speech_shared SHARED $<TARGET_OBJECTS:songyan_speech_objects>)
 set_target_properties(songyan_speech_shared PROPERTIES OUTPUT_NAME "songyan_speech")
 add_library(songyan_dictation_shared SHARED
-    src/sylm_engine.cc
+    src/quantized.cc
     src/mobile_audio.cc
     src/mobile_dictation.cc
 )
@@ -50,6 +50,7 @@ foreach(target songyan_speech songyan_speech_shared songyan_keyboard songyan_key
 endforeach()
 
 set(SONGYAN_MOBILE_SOURCES
+    src/quantized.cc
     src/sylm_engine.cc
     src/key_encoder.cc
     src/songyan_mobile.cc

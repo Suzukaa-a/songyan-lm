@@ -58,15 +58,18 @@ set(SONGYAN_LM_SOURCES
   "${SONGYAN_LM_ROOT}/runtime/src/sylm_engine.cc"
   "${SONGYAN_LM_ROOT}/runtime/src/sygr_engine.cc"
   "${CMAKE_CURRENT_LIST_DIR}/src/songyan_lm_rime.cc"
+  "${CMAKE_CURRENT_LIST_DIR}/songyan_ime/songyan_ime_lattice.cc"
+  "${CMAKE_CURRENT_LIST_DIR}/songyan_ime/songyan_ime_lexicon.cc"
 )
 
+# The engine is C++20; the rest of the plugin follows librime's C++17.
 if(MSVC)
-  set(_sylm_opts /O2)
+  set(_sylm_opts /O2 /std:c++20)
   if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
     list(APPEND _sylm_opts /arch:AVX2)
   endif()
 else()
-  set(_sylm_opts -O3)
+  set(_sylm_opts -O3 -std=c++20)
   if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     list(APPEND _sylm_opts -mavx2 -mfma)
   endif()

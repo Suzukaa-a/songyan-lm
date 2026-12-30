@@ -114,7 +114,9 @@ if(_lib_rime MATCHES "\\.a$|\\.lib$")
        Opencc_BUILT_AS_STATIC YAML_CPP_STATIC_DEFINE)
 endif()
 
-add_library(e2e_plugin OBJECT "${_pl}/src/songyan_lm_rime.cc")
+# Checkouts older than the shared spelling index have no songyan_ime directory.
+file(GLOB _ime "${_pl}/songyan_ime/*.cc")
+add_library(e2e_plugin OBJECT "${_pl}/src/songyan_lm_rime.cc" ${_ime})
 target_include_directories(e2e_plugin PRIVATE "${_rt}/include" "${_pl}/include")
 target_include_directories(e2e_plugin SYSTEM PRIVATE ${_rime_includes})
 target_compile_definitions(e2e_plugin PRIVATE ${_rime_defs})
