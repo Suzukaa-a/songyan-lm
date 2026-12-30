@@ -8,11 +8,22 @@
 extern "C" {
 #endif
 
+#ifndef SYLM_LOAD_STATUS_DEFINED
+#define SYLM_LOAD_STATUS_DEFINED
+typedef enum sylm_load_status {
+  SYLM_LOAD_OK = 0,
+  SYLM_LOAD_UNREADABLE = 1,
+  SYLM_LOAD_CORRUPT_OR_INCOMPATIBLE = 2,
+  SYLM_LOAD_OUT_OF_MEMORY = 3,
+} sylm_load_status_t;
+#endif
+
 typedef struct SygrModel SygrModel;
 
 /* Open a read-only mmap'd .sygr (Songyan Grammar v1) binary file (by path or open POSIX fd).
  * Returns NULL on failure. Zero heap allocation for N-gram tables. */
 SygrModel* sygr_model_load_mmap(const char* path);
+SygrModel* sygr_model_load_mmap_ex(const char* path, sylm_load_status_t* out_status);
 SygrModel* sygr_model_load_fd(int fd);
 
 /* Free model and unmap memory. */

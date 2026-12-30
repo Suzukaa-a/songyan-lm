@@ -45,10 +45,12 @@ extern "C" {
 SYLM_API void sylm_rime_register_module(void);
 
 /* Load or hot-swap a .sylm model via read-only mmap on the engine serial thread.
- * Returns 0 on success, non-zero on error (fail-closed: filter becomes pass-through). */
+ * Returns 0 on success, non-zero on error (fail-closed: filter becomes pass-through).
+ * Inspect sylm_rime_last_model_status() on the engine serial thread for structured details. */
 SYLM_API int sylm_rime_load_model(const char* sylm_path);
 SYLM_API void sylm_rime_unload_model(void);
 SYLM_API int sylm_rime_is_loaded(void);
+SYLM_API sylm_load_status_t sylm_rime_last_model_status(void);
 
 /* Enable/disable neural reranking & prediction (e.g. set 0 for password fields or
  * IME_FLAG_NO_PERSONALIZED_LEARNING). Fail-closed when 0. */
@@ -116,9 +118,11 @@ SYLM_API sylm_session_t* sylm_rime_create_review_session(void);
 /* Borrow for one engine-thread operation. Loading or unloading invalidates the pointer. */
 SYLM_API const SygrModel* sylm_rime_current_grammar(void);
 
-/* Load or hot-swap a .sygr (Songyan Grammar v1) model via read-only mmap. */
+/* Load or hot-swap a .sygr (Songyan Grammar v1) model via read-only mmap.
+ * Inspect sylm_rime_last_grammar_status() on the engine serial thread for structured details. */
 SYLM_API int sylm_rime_load_grammar(const char* sygr_path);
 SYLM_API void sylm_rime_unload_grammar(void);
+SYLM_API sylm_load_status_t sylm_rime_last_grammar_status(void);
 
 #ifdef __cplusplus
 }

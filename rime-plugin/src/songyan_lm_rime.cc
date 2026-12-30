@@ -166,6 +166,8 @@ struct GlobalLmState {
   sylm_model_t* model = nullptr;
   sylm_session_t* session = nullptr;
   SygrModel* grammar = nullptr;
+  sylm_load_status_t last_model_status = SYLM_LOAD_OK;
+  sylm_load_status_t last_grammar_status = SYLM_LOAD_OK;
 #ifdef RB_WITH_GRAMMAR
   std::unique_ptr<rime::OctagramComponent> octagram_factory;
 #endif
@@ -462,7 +464,9 @@ void MaybeAutoLoadFromSchema(const rime::Ticket& ticket) {
   fs::path shared_candidate = deployer.shared_data_dir / p;
   if (fs::is_regular_file(shared_candidate, ec)) {
     sylm_rime_load_model(shared_candidate.string().c_str());
+    return;
   }
+  state().last_model_status = SYLM_LOAD_UNREADABLE;
 }
 
 class RerankedTranslation : public rime::Translation {
@@ -3191,16 +3195,25 @@ SYLM_API void sylm_rime_register_module(void) {
 
 SYLM_API int sylm_rime_load_model(const char* sylm_path) {
   sylm_rime_unload_model();
-  if (!sylm_path || sylm_path[0] == '\0') return -1;
-  sylm_model_t* m = sylm_model_load_mmap(sylm_path);
-  if (!m) return -2;
-  sylm_session_t* s = sylm_session_create(m);
+  if (!sylm_path || sylm_path[0] == '\0') {
+    state().last_model_status = SYLM_LOAD_UNREADABLE;
+    return -1;
+  }
+  sylm_load_status_t status = SYLM_LOAD_UNREADABLE;
+  sylm_model_t* m = sylm_model_load_mmap_ex(sylm_path, &status);
+  if (!m) {
+    state().last_model_status = status;
+    return -2;
+  }
+  sylm_session_t* s = sylm_session_create_ex(m, &status);
   if (!s) {
     sylm_model_free(m);
+    state().last_model_status = status;
     return -3;
   }
   state().model = m;
   state().session = s;
+  state().last_model_status = SYLM_LOAD_OK;
   return 0;
 }
 
@@ -3218,10 +3231,15 @@ SYLM_API void sylm_rime_unload_model(void) {
     sylm_model_free(st.model);
     st.model = nullptr;
   }
+  st.last_model_status = SYLM_LOAD_OK;
 }
 
 SYLM_API int sylm_rime_is_loaded(void) {
   return (state().model != nullptr && state().session != nullptr) ? 1 : 0;
+}
+
+SYLM_API sylm_load_status_t sylm_rime_last_model_status(void) {
+  return state().last_model_status;
 }
 
 SYLM_API sylm_session_t* sylm_rime_create_review_session(void) {
@@ -3401,10 +3419,18 @@ SYLM_API const SygrModel* sylm_rime_current_grammar(void) {
 
 SYLM_API int sylm_rime_load_grammar(const char* sygr_path) {
   sylm_rime_unload_grammar();
-  if (!sygr_path || sygr_path[0] == '\0') return -1;
-  SygrModel* g = sygr_model_load_mmap(sygr_path);
-  if (!g) return -2;
+  if (!sygr_path || sygr_path[0] == '\0') {
+    state().last_grammar_status = SYLM_LOAD_UNREADABLE;
+    return -1;
+  }
+  sylm_load_status_t status = SYLM_LOAD_UNREADABLE;
+  SygrModel* g = sygr_model_load_mmap_ex(sygr_path, &status);
+  if (!g) {
+    state().last_grammar_status = status;
+    return -2;
+  }
   state().grammar = g;
+  state().last_grammar_status = SYLM_LOAD_OK;
   return 0;
 }
 
@@ -3414,6 +3440,11 @@ SYLM_API void sylm_rime_unload_grammar(void) {
     sygr_model_free(st.grammar);
     st.grammar = nullptr;
   }
+  st.last_grammar_status = SYLM_LOAD_OK;
+}
+
+SYLM_API sylm_load_status_t sylm_rime_last_grammar_status(void) {
+  return state().last_grammar_status;
 }
 
 }  // extern "C"

@@ -119,6 +119,14 @@ else()
   target_compile_options(test_grammar PRIVATE -O3 -Wall -Wextra)
 endif()
 
+add_executable(test_load_status tests/test_load_status.cc)
+target_link_libraries(test_load_status PRIVATE songyan_lm)
+if(MSVC)
+  target_compile_options(test_load_status PRIVATE /O2 /W4)
+else()
+  target_compile_options(test_load_status PRIVATE -O3 -Wall -Wextra)
+endif()
+
 # Model-driven tests run only when a .sylm / .sygr path is supplied, e.g.
 #   cmake -B build -S . -DSONGYAN_LM_TEST_MODEL=/path/model.sylm \
 #                       -DSONGYAN_LM_TEST_GRAMMAR=/path/model.sygr
@@ -126,6 +134,7 @@ set(SONGYAN_LM_TEST_MODEL "" CACHE FILEPATH "Path to a .sylm model used by the r
 set(SONGYAN_LM_TEST_GRAMMAR "" CACHE FILEPATH "Path to a .sygr model used by the grammar tests")
 
 enable_testing()
+add_test(NAME load_status COMMAND test_load_status)
 if(SONGYAN_LM_TEST_MODEL)
   add_test(NAME runtime COMMAND test_runtime "${SONGYAN_LM_TEST_MODEL}")
   add_test(NAME runtime_edge COMMAND test_runtime_edge "${SONGYAN_LM_TEST_MODEL}")
