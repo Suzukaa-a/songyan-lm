@@ -81,7 +81,6 @@ def add_proposals(row, lex, fly):
 
 
 def run(opts):
-    import torch
     tok = SongyanUnifiedTokenizer.load(opts.tokenizer)
     if opts.aligned:
         from songyan_omni.aligned import AlignedModel

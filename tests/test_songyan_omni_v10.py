@@ -23,7 +23,6 @@ from songyan_omni.model import (
     EngramPackTable,
     GlobalBatchBalanceAccumulator,
     QuESTLinear,
-    SinkhornMHC,
     SongyanOmniV10,
     _make_hadamard_matrix,
     sinkhorn_knopp,

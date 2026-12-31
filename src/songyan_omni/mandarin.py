@@ -8,8 +8,8 @@ import torch
 from torch import nn
 
 from .aligned import AlignedModel, NativeTranscriptControl
-from .data_utils import caption_units
-from .tokenizer import BYTE_OFFSET, PHONETIC_START, VOCAB_SIZE, EOS_ID, _gpt2_unicode_to_bytes
+from .data_utils import caption_units as caption_units
+from .tokenizer import BYTE_OFFSET, PHONETIC_START, EOS_ID, _gpt2_unicode_to_bytes
 
 
 # Speech row IDs are 32-bit. Only the paths back to keyboard IDs use uint16.

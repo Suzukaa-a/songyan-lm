@@ -214,7 +214,7 @@ if __name__ == "__main__":
     if args.base and args.tokenizer.name != "tokenizer.json":
         p.error("--base uses the keyboard directory containing tokenizer.json")
     if args.native_search:
-        import ctc_training_search
+        import ctc_training_search  # noqa: F401
     with mp.get_context("fork").Pool(args.processes, prepare_worker, (args.tokenizer, args.native_search)) as pool:
         if args.experiment:
             torch.set_num_threads(2)

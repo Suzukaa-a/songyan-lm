@@ -28,7 +28,6 @@ import io
 import json
 from pathlib import Path
 import random
-import re
 import sys
 import tarfile
 import time
@@ -43,7 +42,6 @@ if str(ROOT / "src") not in sys.path:
 
 from songyan_omni.data_utils import (
     check_audio_hygiene,
-    compute_normalized_mer,
     decode_audio_bytes_16k,
     encode_opus_16k,
     filter_teacher_agreement,

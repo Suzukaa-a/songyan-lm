@@ -161,8 +161,6 @@ def _build_jyutping_inventory(max_count: int = 675) -> tuple[str, ...]:
 
     # Disallowed labial-coda finals after labial/labiovelar onsets (dissimilation)
     labial_coda = {"aam", "aap", "am", "ap", "em", "ep", "im", "ip"}
-    rounded_finals = {"o", "oi", "ou", "on", "ong", "ot", "ok", "u", "ui", "un", "ung", "ut", "uk",
-                      "oe", "oeng", "oek", "oet", "eoi", "eon", "eot", "yu", "yun", "yut"}
     high_front = {"i", "iu", "im", "in", "ing", "ip", "it", "ik", "yu", "yun", "yut"}
 
     for onset in _JYUTPING_ONSETS:

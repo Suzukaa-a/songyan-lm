@@ -13,7 +13,6 @@ import random
 import re
 from time import monotonic
 
-import numpy as np
 import torch
 
 from audit_speech_pairs import reference, hypothesis_scores

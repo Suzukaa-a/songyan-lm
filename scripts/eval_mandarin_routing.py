@@ -5,7 +5,6 @@ Usage: python scripts/eval_mandarin_routing.py --experiment lectureTransfer --da
     --fleurs fleurs --golden public_eval --panel devNativeM.json --scores styleDev.npy --readers bilingualDev.json
 """
 from argparse import ArgumentParser
-from collections import defaultdict
 import json
 from pathlib import Path
 import re

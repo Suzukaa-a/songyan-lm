@@ -14,7 +14,6 @@ from time import monotonic
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from songyan_omni.keystrokes import PhraseScorer
 from songyan_omni.train_utils import cosine_warmup_lr_scale

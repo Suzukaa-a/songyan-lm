@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 from .qwen3_unified_teacher import build_24k_embedding_from_qwen3
 from .tokenizer import (
-    AUDIO_START_ID, AUDIO_END_ID, BOS_ID, EOS_ID, BYTE_OFFSET, LANG_CMN_ID, LANG_EN_ID,
+    AUDIO_START_ID, AUDIO_END_ID, EOS_ID, BYTE_OFFSET, LANG_CMN_ID, LANG_EN_ID,
     LANG_YUE_ID, PHONETIC_START, VOCAB_SIZE, SongyanUnifiedTokenizer,
 )
 from .train_utils import MelExtractor

@@ -53,7 +53,6 @@ import queue
 import random
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import threading
@@ -2746,7 +2745,6 @@ def main() -> None:
             clean_anc_acc_t.add_(clean_anchor_loss.detach().float())
 
         # Auxiliary pure-English text-only next-token LM step (updates ONLY speech_text_ffn + attn_lora; 0% IME drift)
-        en_lm_ce_val = 0.0
         if en_text_pool and float(args.en_text_lm_weight) > 0.0:
             en_b = max(1, int(args.en_text_lm_batch))
             en_l = max(32, int(args.en_text_lm_seq_len))
@@ -2781,11 +2779,8 @@ def main() -> None:
                 )
                 en_lm_loss = float(args.en_text_lm_weight) * en_lm_ce
             en_lm_loss.backward()
-            en_lm_ce_val = float(en_lm_ce.detach().item())
 
         # E2E Unified Typing+ASR replay step (CE + Z-loss + Frozen-Stage1B KL anchor so typing never regresses!)
-        typing_ce_val = 0.0
-        typing_kl_val = 0.0
         if e2e_mode and float(args.typing_replay_weight) > 0.0 and any(typing_pools.values()):
             avail_bks = [bk for bk in ("cmn", "en", "yue") if typing_pools[bk]]
             # Sample language bucket (50% cmn, 35% en, 15% yue when all available)
@@ -2834,9 +2829,7 @@ def main() -> None:
                     ref_p = F.softmax(ref_logits, dim=-1)
                     kl = F.kl_div(stu_lp, ref_p, reduction="batchmean") / float(tp_inp.size(1))
                     tp_loss = tp_loss + float(args.typing_kl_weight) * kl
-                    typing_kl_val = float(kl.detach().item())
             tp_loss.backward()
-            typing_ce_val = float(tp_ce.detach().item())
 
         # Compute L2-SP ONCE per optimizer step (legacy full-FT mode only; skipped under Encoder LoRA)
         if enc_unfrozen and (not use_encoder_lora) and enc_ref is not None and args.l2_sp_weight > 0.0:

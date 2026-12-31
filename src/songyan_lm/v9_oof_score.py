@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 from .config import ModelConfig
 from .model import SongyanLM
-from .tokenizer import BOS_ID, EOS_ID, SongyanTokenizer
+from .tokenizer import SongyanTokenizer
 
 
 @torch.no_grad()
