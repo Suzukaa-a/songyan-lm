@@ -55,6 +55,7 @@ option(SONGYAN_LM_ENABLE_AVX2 "Enable x86_64 AVX2/FMA SIMD kernels" ON)
 set(SONGYAN_LM_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 
 set(SONGYAN_LM_SOURCES
+  "${SONGYAN_LM_ROOT}/runtime/src/quantized_core.cc"
   "${SONGYAN_LM_ROOT}/runtime/src/sylm_engine.cc"
   "${SONGYAN_LM_ROOT}/runtime/src/sygr_engine.cc"
   "${CMAKE_CURRENT_LIST_DIR}/src/songyan_lm_rime.cc"
@@ -76,6 +77,7 @@ else()
 endif()
 
 set_source_files_properties(
+  "${SONGYAN_LM_ROOT}/runtime/src/quantized_core.cc"
   "${SONGYAN_LM_ROOT}/runtime/src/sylm_engine.cc"
   PROPERTIES COMPILE_OPTIONS "${_sylm_opts}"
 )

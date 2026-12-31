@@ -88,7 +88,11 @@ set(_rt "${SONGYAN_LM_SOURCE_ROOT}/runtime")
 set(_pl "${SONGYAN_LM_SOURCE_ROOT}/rime-plugin")
 
 # Runtime kernels build as C++20 with SIMD flags; the plugin itself is C++17.
-add_library(e2e_runtime OBJECT "${_rt}/src/sylm_engine.cc" "${_rt}/src/sygr_engine.cc")
+set(_e2e_runtime_sources "${_rt}/src/sylm_engine.cc" "${_rt}/src/sygr_engine.cc")
+if(EXISTS "${_rt}/src/quantized_core.cc")
+  list(PREPEND _e2e_runtime_sources "${_rt}/src/quantized_core.cc")
+endif()
+add_library(e2e_runtime OBJECT ${_e2e_runtime_sources})
 target_include_directories(e2e_runtime PRIVATE "${_rt}/include")
 target_compile_features(e2e_runtime PRIVATE cxx_std_20)
 if(MSVC)

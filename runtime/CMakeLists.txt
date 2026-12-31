@@ -8,6 +8,12 @@ option(SONGYAN_LM_ENABLE_AVX2 "Enable x86_64 AVX2/FMA SIMD kernels" ON)
 
 find_package(Threads REQUIRED)
 
+add_library(songyan_quantized_core OBJECT
+    src/quantized_core.cc
+)
+target_include_directories(songyan_quantized_core PRIVATE include)
+set_target_properties(songyan_quantized_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 add_library(songyan_keyboard_objects OBJECT
     src/quantized.cc
     src/key_encoder.cc
@@ -17,8 +23,14 @@ add_library(songyan_keyboard_objects OBJECT
 target_compile_definitions(songyan_keyboard_objects PRIVATE SONGYAN_QUANT_KERNELS_ONLY SONGYAN_KEYBOARD_ONLY)
 target_include_directories(songyan_keyboard_objects PRIVATE include)
 set_target_properties(songyan_keyboard_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_library(songyan_keyboard STATIC $<TARGET_OBJECTS:songyan_keyboard_objects>)
-add_library(songyan_keyboard_shared SHARED $<TARGET_OBJECTS:songyan_keyboard_objects>)
+add_library(songyan_keyboard STATIC
+    $<TARGET_OBJECTS:songyan_keyboard_objects>
+    $<TARGET_OBJECTS:songyan_quantized_core>
+)
+add_library(songyan_keyboard_shared SHARED
+    $<TARGET_OBJECTS:songyan_keyboard_objects>
+    $<TARGET_OBJECTS:songyan_quantized_core>
+)
 set_target_properties(songyan_keyboard_shared PROPERTIES OUTPUT_NAME "songyan_keyboard")
 
 # Dictation can ship without the keyboard loader, grammar engine or typing weights.
@@ -32,13 +44,20 @@ add_library(songyan_speech_objects OBJECT
 target_compile_definitions(songyan_speech_objects PRIVATE SONGYAN_QUANT_KERNELS_ONLY)
 target_include_directories(songyan_speech_objects PRIVATE include)
 set_target_properties(songyan_speech_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_library(songyan_speech STATIC $<TARGET_OBJECTS:songyan_speech_objects>)
-add_library(songyan_speech_shared SHARED $<TARGET_OBJECTS:songyan_speech_objects>)
+add_library(songyan_speech STATIC
+    $<TARGET_OBJECTS:songyan_speech_objects>
+    $<TARGET_OBJECTS:songyan_quantized_core>
+)
+add_library(songyan_speech_shared SHARED
+    $<TARGET_OBJECTS:songyan_speech_objects>
+    $<TARGET_OBJECTS:songyan_quantized_core>
+)
 set_target_properties(songyan_speech_shared PROPERTIES OUTPUT_NAME "songyan_speech")
 add_library(songyan_dictation_shared SHARED
     src/quantized.cc
     src/mobile_audio.cc
     src/mobile_dictation.cc
+    $<TARGET_OBJECTS:songyan_quantized_core>
 )
 target_compile_definitions(songyan_dictation_shared PRIVATE SONGYAN_QUANT_KERNELS_ONLY)
 target_include_directories(songyan_dictation_shared PUBLIC include)
@@ -65,11 +84,11 @@ set(SONGYAN_MOBILE_SOURCES
     src/mobile_phrase_index.cc
     src/sygr_engine.cc
 )
-add_library(songyan_lm STATIC ${SONGYAN_MOBILE_SOURCES})
+add_library(songyan_lm STATIC ${SONGYAN_MOBILE_SOURCES} $<TARGET_OBJECTS:songyan_quantized_core>)
 target_include_directories(songyan_lm PUBLIC include)
 target_link_libraries(songyan_lm PUBLIC Threads::Threads)
 
-add_library(songyan_mobile_shared SHARED ${SONGYAN_MOBILE_SOURCES})
+add_library(songyan_mobile_shared SHARED ${SONGYAN_MOBILE_SOURCES} $<TARGET_OBJECTS:songyan_quantized_core>)
 set_target_properties(songyan_mobile_shared PROPERTIES OUTPUT_NAME "songyan_mobile")
 target_include_directories(songyan_mobile_shared PUBLIC include)
 target_link_libraries(songyan_mobile_shared PUBLIC Threads::Threads)
@@ -78,7 +97,7 @@ if(SONGYAN_SPELLING_TRAINING)
   target_compile_definitions(songyan_mobile_shared PRIVATE SONGYAN_SPELLING_TRAINING)
 endif()
 
-foreach(target songyan_lm songyan_mobile_shared songyan_speech_objects songyan_keyboard_objects songyan_dictation_shared)
+foreach(target songyan_quantized_core songyan_lm songyan_mobile_shared songyan_speech_objects songyan_keyboard_objects songyan_dictation_shared)
   if(MSVC)
     target_compile_options(${target} PRIVATE /O2 /W4)
     if(SONGYAN_LM_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
