@@ -8,6 +8,12 @@ import torch
 from songyan_lm.export import quantize_group32_int4_packed
 from songyan_omni.mobile_qat import TrainableGroups, cache8, row8
 
+TOKENIZER_V10 = Path(__file__).resolve().parents[1] / "artifacts" / "v10" / "tokenizer_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER_V10.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
+
 
 def test_packed_cache_uses_independent_half_scales_and_keeps_zero_groups():
     x = torch.zeros(2, 128, requires_grad=True)
@@ -157,6 +163,7 @@ def test_calibration_respects_training_ids_across_sources(tmp_path):
     finally:
         stream.close()
 
+@requires_tokenizer_v10
 def test_keyboard_gate_update_preserves_quantized_typing_and_speech_scores():
     from copy import deepcopy
     from songyan_omni.ctc_ranking import gate_updates, merge_keyboard
@@ -196,6 +203,7 @@ def test_keyboard_gate_update_preserves_quantized_typing_and_speech_scores():
 
 
 
+@requires_tokenizer_v10
 @pytest.mark.parametrize("objective", ["typing_choices", "typing_text"])
 def test_typing_step_matches_reloaded_q8_keyboard_after_folding(objective):
     from copy import deepcopy
@@ -288,6 +296,7 @@ def test_prefix_pruning_counts_unique_live_strings_and_retains_finished_scores()
     assert grad[-1] > 0
 
 
+@requires_tokenizer_v10
 def test_text_training_scores_each_character_from_its_committed_prefix_only():
     from songyan_omni.mobile import MobileModel
     from songyan_omni.tokenizer import BOS_ID, SongyanUnifiedTokenizer
@@ -309,6 +318,7 @@ def test_text_training_scores_each_character_from_its_committed_prefix_only():
             torch.testing.assert_close(logits[i], expected[0], atol=1e-5, rtol=1e-5)
 
 
+@requires_tokenizer_v10
 def test_keyboard_epoch_covers_all_rows_across_batch_boundary_and_resume(tmp_path):
     import json
     from songyan_omni.ctc_ranking import KeyRankingBatch
@@ -328,6 +338,7 @@ def test_keyboard_epoch_covers_all_rows_across_batch_boundary_and_resume(tmp_pat
     assert resumed.shuffled_batch(3, 3) == batches[2]
 
 
+@requires_tokenizer_v10
 def test_key_competition_uses_only_bos_and_the_visible_character_scores(tmp_path):
     import json
 
@@ -437,6 +448,7 @@ def test_hard_negatives_come_from_the_actual_keyboard(tmp_path):
 
 
 
+@requires_tokenizer_v10
 def test_mobile_ranking_can_use_the_complete_long_typing_prompt():
     from prepare_key_ranking import key_row
     from songyan_omni.tokenizer import LAYOUT_TOKEN, SongyanUnifiedTokenizer
@@ -452,6 +464,7 @@ def test_mobile_ranking_can_use_the_complete_long_typing_prompt():
     assert key_row(too_long + tok.encode(text),len(too_long),tok,extended=True) is None
 
 
+@requires_tokenizer_v10
 def test_competing_spellings_use_observed_keys_and_leave_ambiguous_rows_out():
     from train_prompt_ranking import observed_prompts, path_batch
     from songyan_omni.tokenizer import LAYOUT_TOKEN, SongyanUnifiedTokenizer

@@ -5,11 +5,23 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+import pytest
 import torch
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+
+TOKENIZER_V10 = ROOT / "artifacts" / "v10" / "tokenizer_v10.json"
+EVAL_ISOLATOR_V10 = ROOT / "artifacts" / "v10" / "eval_isolator_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER_V10.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
+requires_eval_isolator_v10 = pytest.mark.skipif(
+    not EVAL_ISOLATOR_V10.exists(),
+    reason="requires gitignored artifacts/v10/eval_isolator_v10.json",
+)
 
 from songyan_omni.config import SongyanOmniConfig, preset_v10_l, preset_v10_m, preset_v10_s
 from songyan_omni.data_utils import (
@@ -458,6 +470,7 @@ def test_zero_nc_blacklist_and_asr_hygiene() -> None:
     print("[PASS] Zero-NC blacklist (incl. WenetSpeech-Formal & AISHELL-4) + Cantonese-safe MER + audio hygiene")
 
 
+@requires_eval_isolator_v10
 def test_stage3_v4_specaug_gating_and_soft_source_cap() -> None:
     import io
     import json
@@ -545,6 +558,7 @@ def test_stage3_v4_specaug_gating_and_soft_source_cap() -> None:
     print("[PASS] Stage 3 v4 SpecAugment clean/anneal gating + real-source 0.25x soft floor (1.0x anneal unmute)")
 
 
+@requires_eval_isolator_v10
 def test_stage3_v45_corpus_and_short_clip_guards() -> None:
     import io
     import json
@@ -821,6 +835,7 @@ def test_e2e_unified_moe_differential_lr() -> None:
     print("[PASS] E2E Unified MoE: differential lr_mult_fn verified on Muon + AdamW param groups")
 
 
+@requires_tokenizer_v10
 def test_qwen3_24k_teacher_and_mobile_unified_moe() -> None:
     """Verify 24k vocab surgery, Qwen3-ASR LLM ban, greedy KV decode, and Mobile M/S UnifiedMoE presets."""
     from songyan_omni.qwen3_unified_teacher import SongyanQwen3UnifiedTeacher, build_24k_embedding_from_qwen3

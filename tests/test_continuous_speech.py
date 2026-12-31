@@ -106,12 +106,17 @@ def test_spoken_english_short_examples_never_overlap_a_selected_long_passage():
 
 def test_decoding_only_selected_english_windows_preserves_the_source_timebase(tmp_path):
     import io
+    from shutil import which
     import subprocess
     import tarfile
 
     import numpy as np
+    import pytest
 
     from pack_spoken_english import read_windows
+
+    if not which("ffmpeg"):
+        pytest.skip("requires ffmpeg with libopus")
 
     raw = (np.random.default_rng(47).normal(0, 400, 32*16000)).astype("<i2")
     payload = subprocess.run(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "pipe:0",
