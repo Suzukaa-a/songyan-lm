@@ -590,7 +590,110 @@ static bool check_speech_route() {
          !RecordingChoice().accept(2,2,SYM_EOS,"");
 }
 
+static bool check_audio_kernels() {
+  constexpr uint32_t D = 896, FF = 3584;
+  std::mt19937 gen(2026);
+  std::uniform_real_distribution<float> dist(-3.f, 3.f);
+
+  // 1. LayerNorm: out-of-place and in-place on n=104, n=39, and small n=7.
+  std::vector<float> ln_w(D), ln_b(D);
+  for (uint32_t j = 0; j < D; ++j) {
+    ln_w[j] = 0.5f + 0.25f * dist(gen);
+    ln_b[j] = 0.1f * dist(gen);
+  }
+  for (uint32_t n : {104u, 39u, 7u}) {
+    std::vector<float> x(n * D), ref(n * D), got(n * D);
+    for (auto& v : x) v = dist(gen);
+    for (uint32_t t = 0; t < n; ++t) {
+      const float* src = x.data() + t * D;
+      float* dst = ref.data() + t * D;
+      float mean = 0.f;
+      for (uint32_t j = 0; j < D; ++j) mean += src[j];
+      mean /= D;
+      float var = 0.f;
+      for (uint32_t j = 0; j < D; ++j) var += (src[j] - mean) * (src[j] - mean);
+      const float inv = 1.f / std::sqrt(var / D + 1.e-5f);
+      for (uint32_t j = 0; j < D; ++j) dst[j] = (src[j] - mean) * inv * ln_w[j] + ln_b[j];
+    }
+    mobile::audio_layer_norm(x.data(), ln_w.data(), ln_b.data(), got.data(), n);
+    float max_err = 0.f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      if (!std::isfinite(got[i])) return false;
+      max_err = std::max(max_err, std::abs(got[i] - ref[i]));
+    }
+    if (max_err > 1e-5f) return false;
+    // In-place check (post.run(input, input, n)).
+    std::vector<float> inplace = x;
+    mobile::audio_layer_norm(inplace.data(), ln_w.data(), ln_b.data(), inplace.data(), n);
+    for (size_t i = 0; i < ref.size(); ++i)
+      if (std::abs(inplace[i] - ref[i]) > 1e-5f) return false;
+  }
+
+  // 2. Multi-head attention (mix_heads) on n=104 and n=39 frames, D=896 (14 heads).
+  for (uint32_t n : {104u, 39u}) {
+    std::vector<float> q(n * D), k(n * D), v(n * D), ref(n * D), got(n * D), p(n);
+    for (auto& x : q) x = 0.5f * dist(gen);
+    for (auto& x : k) x = 0.5f * dist(gen);
+    for (auto& x : v) x = 0.5f * dist(gen);
+    for (uint32_t t = 0; t < n; ++t) {
+      for (uint32_t a = 0; a < D; a += mobile::HD) {
+        for (uint32_t j = 0; j < n; ++j)
+          p[j] = mobile::dot(q.data() + t * D + a, k.data() + j * D + a, mobile::HD) * 0.125f;
+        mobile::softmax(p.data(), n);
+        std::fill_n(ref.data() + t * D + a, mobile::HD, 0.f);
+        for (uint32_t j = 0; j < n; ++j)
+          mobile::add(ref.data() + t * D + a, v.data() + j * D + a, p[j], mobile::HD);
+      }
+    }
+    mobile::audio_mix_heads(q.data(), k.data(), v.data(), got.data(), n, D);
+    float max_err = 0.f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      if (!std::isfinite(got[i])) return false;
+      max_err = std::max(max_err, std::abs(got[i] - ref[i]));
+    }
+    if (max_err > 1e-5f) return false;
+  }
+
+  // 3. GELU on n=104*FF, n=39*FF, plus dense sweep over [-10, 10] and extremes.
+  auto gelu_ref = [](float x) {
+    return 0.5f * x * (1.f + std::erf(0.7071067811865475f * x));
+  };
+  for (uint32_t n : {104u, 39u}) {
+    std::vector<float> buf(n * FF), ref(n * FF);
+    std::uniform_real_distribution<float> gelu_dist(-10.f, 10.f);
+    for (size_t i = 0; i < buf.size(); ++i) {
+      buf[i] = gelu_dist(gen);
+      ref[i] = gelu_ref(buf[i]);
+    }
+    mobile::audio_gelu(buf.data(), static_cast<uint32_t>(buf.size()));
+    float max_err = 0.f;
+    for (size_t i = 0; i < buf.size(); ++i) {
+      if (!std::isfinite(buf[i])) return false;
+      max_err = std::max(max_err, std::abs(buf[i] - ref[i]));
+    }
+    if (max_err > 1e-5f) return false;
+  }
+  {
+    std::vector<float> grid;
+    grid.reserve(20001 + 8);
+    for (int i = -10000; i <= 10000; ++i) grid.push_back(i * 1e-3f);
+    for (float extreme : {-100.f, -20.f, -10.f, -0.f, 0.f, 10.f, 20.f, 100.f})
+      grid.push_back(extreme);
+    std::vector<float> got = grid;
+    mobile::audio_gelu(got.data(), static_cast<uint32_t>(got.size()));
+    for (size_t i = 0; i < grid.size(); ++i) {
+      if (!std::isfinite(got[i])) return false;
+      if (std::abs(got[i] - gelu_ref(grid[i])) > 1e-5f) return false;
+    }
+  }
+  return true;
+}
+
 int main() {
+  if (!check_audio_kernels()) {
+    std::fprintf(stderr, "Audio encoder kernels diverged from scalar reference\n");
+    return 1;
+  }
   if (!check_repeat_recovery()) return 1;
   if (!check_english_projection<8>() || !check_english_projection<16>()) return 1;
   if (!check_projection_delta<32>() || !check_projection_delta<5120>()) return 1;

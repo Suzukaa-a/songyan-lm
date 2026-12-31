@@ -29,15 +29,7 @@ struct LayerNorm {
     b = r.take<float>(D);
   }
   void run(const float* x, float* y, uint32_t n) const {
-    for (uint32_t t = 0; t < n; ++t, x += D, y += D) {
-      float mean = 0;
-      for (uint32_t j = 0; j < D; ++j) mean += x[j];
-      mean /= D;
-      float var = 0;
-      for (uint32_t j = 0; j < D; ++j) var += (x[j]-mean)*(x[j]-mean);
-      const float inv = 1.f/std::sqrt(var/D + 1.e-5f);
-      for (uint32_t j = 0; j < D; ++j) y[j] = (x[j]-mean)*inv*w[j]+b[j];
-    }
+    audio_layer_norm(x, w, b, y, n);
   }
 };
 
@@ -102,6 +94,7 @@ struct Audio final : Acoustic {
   uint32_t frames = 0;
   QuantScratch scratch;
   Floats x, q, y, p;
+  Floats win_a, win_b, win_c, win_tmp, win_accum;
 
   int load(const Header& keyboard, const char* path) {
     int status = file.open_file(path);
@@ -171,9 +164,17 @@ struct Audio final : Acoustic {
   void encode_window(float* in, uint32_t n, float* output, uint32_t first_layer = 0,
                      uint32_t stop_layer = UINT32_MAX);
   int prepare(const float* pcm, uint32_t samples, SpeechInterrupt interrupt) override;
+  void release_window_scratch() {
+    Floats().swap(win_a);
+    Floats().swap(win_b);
+    Floats().swap(win_c);
+    Floats().swap(win_tmp);
+    Floats().swap(win_accum);
+  }
   void clear() override {
     Floats().swap(tokens);
     for (auto& reader : readers) Floats().swap(reader.memory);
+    release_window_scratch();
     frames = 0;
   }
   const float* projected(uint32_t& count) const noexcept override {
@@ -292,8 +293,19 @@ void Audio::subsample_chunk(const float* mel, uint32_t count, uint32_t valid, fl
 void Audio::encode_window(float* input, uint32_t n, float* output,
                           uint32_t first_layer, uint32_t stop_layer) {
   const uint32_t d = h.d;
-  Floats a(n*D), b(n*D), c(n*D), tmp(n*FF), accum(n*D);
-  float attn[WINDOW];
+  win_a.resize(n*D);
+  win_b.resize(n*D);
+  win_c.resize(n*D);
+  win_tmp.resize(n*FF);
+  if (!h.aligned()) {
+    win_accum.resize(n*D);
+    if (first_layer == 0) std::fill_n(win_accum.data(), n*D, 0.f);
+  }
+  auto& a = win_a;
+  auto& b = win_b;
+  auto& c = win_c;
+  auto& tmp = win_tmp;
+  auto& accum = win_accum;
   uint32_t tap = 0;
   for (uint32_t l = first_layer; l < std::min(h.enc_layers,stop_layer); ++l) {
     auto& e = layers[l];
@@ -301,21 +313,25 @@ void Audio::encode_window(float* input, uint32_t n, float* output,
     e.q.run(scratch, tmp.data(), a.data(), n);
     e.k.run(scratch, tmp.data(), b.data(), n);
     e.v.run(scratch, tmp.data(), c.data(), n);
-    for (uint32_t t = 0; t < n; ++t)
-      mix_heads(a.data()+t*D, b.data(), c.data(), n, D, tmp.data()+t*D, attn, D);
+    audio_mix_heads(a.data(), b.data(), c.data(), tmp.data(), n, D);
     e.o.run(scratch, tmp.data(), a.data(), n);
     add(input, a.data(), 1.f, n*D);
     e.ln2.run(input, a.data(), n);
     e.ff1.run(scratch, a.data(), tmp.data(), n);
-    for (float& v : tmp) v = gelu(v);
+    audio_gelu(tmp.data(), n*FF);
     e.ff2.run(scratch, tmp.data(), a.data(), n);
     add(input, a.data(), 1.f, n*D);
     if (!h.aligned() && l == h.taps[tap]) {
       if (tap == 3) post.run(input, input, n);
-      for (uint32_t t = 0; t < n; ++t) {
-        norm(input+t*D, tap_norm[tap], a.data(), D, h.eps);
-        add(accum.data()+t*D, a.data(), weights[tap], D);
-      }
+      const float* tap_w = tap_norm[tap];
+      const float weight = weights[tap];
+      const float eps = h.eps;
+      songyan::parallel_chunks(n, 8, [&](uint32_t first, uint32_t end) {
+        for (uint32_t t = first; t < end; ++t) {
+          norm(input+t*D, tap_w, a.data()+t*D, D, eps);
+          add(accum.data()+t*D, a.data()+t*D, weight, D);
+        }
+      });
       ++tap;
     }
   }
@@ -324,34 +340,41 @@ void Audio::encode_window(float* input, uint32_t n, float* output,
   if (h.aligned()) {
     post.run(input, a.data(), n);
     first.run(scratch, a.data(), b.data(), n);
-    for (float& v : b) v = gelu(v);
+    audio_gelu(b.data(), n*D);
     second.run(scratch, b.data(), output, n);
     return;
   }
   scratch.multiply(proj_in, accum.data(), tmp.data(), n);
-  for (uint32_t t = 0; t < n; ++t) {
-    float* row = tmp.data()+2*t*d;
-    swiglu(row, row+d, d);
-    std::copy_n(row, d, a.data()+t*d);
-  }
+  songyan::parallel_chunks(n, 8, [&](uint32_t first, uint32_t end) {
+    for (uint32_t t = first; t < end; ++t) {
+      float* row = tmp.data()+2*t*d;
+      swiglu(row, row+d, d);
+      std::copy_n(row, d, a.data()+t*d);
+    }
+  });
   scratch.multiply(proj_out, a.data(), output, n);
   if (expert_width) {
     // Reuse the acoustic block's FFN scratch after the shared projection.
     const auto w = expert_width;
     scratch.multiply(expert_in, accum.data(), tmp.data(), n);
-    for (uint32_t t = 0; t < n; ++t) {
-      float p[3];
-      for (uint32_t i = 0; i < 3; ++i) p[i] = dot(accum.data()+t*D, language+i*D, D);
-      softmax(p, 3);
-      float* row = tmp.data()+t*6*w;
-      swiglu(row, row+3*w, 3*w);
-      for (uint32_t i = 0; i < 3; ++i)
-        for (uint32_t j = 0; j < w; ++j) a[(t*3+i)*w+j] = p[i]*row[i*w+j];
-    }
+    songyan::parallel_chunks(n, 8, [&](uint32_t first, uint32_t end) {
+      for (uint32_t t = first; t < end; ++t) {
+        float p[3];
+        for (uint32_t i = 0; i < 3; ++i) p[i] = dot(accum.data()+t*D, language+i*D, D);
+        softmax(p, 3);
+        float* row = tmp.data()+t*6*w;
+        swiglu(row, row+3*w, 3*w);
+        for (uint32_t i = 0; i < 3; ++i)
+          for (uint32_t j = 0; j < w; ++j) a[(t*3+i)*w+j] = p[i]*row[i*w+j];
+      }
+    });
     scratch.multiply(expert_out, a.data(), b.data(), n);
     add(output, b.data(), 1.f, n*d);
   }
-  for (uint32_t t = 0; t < n; ++t) norm(output+t*d, outnorm, output+t*d, d, h.eps);
+  const float eps = h.eps;
+  songyan::parallel_chunks(n, 8, [&](uint32_t first, uint32_t end) {
+    for (uint32_t t = first; t < end; ++t) norm(output+t*d, outnorm, output+t*d, d, eps);
+  });
 }
 
 // Only SYDR has a window-independent output projection. Keep the single
@@ -498,6 +521,7 @@ int Audio::complete(const float* pcm, uint32_t samples, SpeechInterrupt interrup
       encode_window(acoustic.data(), count, encoded.data()+start*d, reusable ? prefix->layer : 0);
     }
   }
+  release_window_scratch();
   if (h.aligned()) {
     tokens.swap(encoded);
     return SYM_OK;
@@ -538,6 +562,43 @@ void Audio::cross(uint32_t i, float* hidden) {
 }
 
 }  // namespace
+
+void audio_layer_norm(const float* x, const float* w, const float* b, float* y, uint32_t n) {
+  songyan::parallel_chunks(n, 8, [&](uint32_t first, uint32_t end) {
+    for (uint32_t t = first; t < end; ++t) {
+      const float* src = x + t*D;
+      float* dst = y + t*D;
+      float mean = 0;
+      for (uint32_t j = 0; j < D; ++j) mean += src[j];
+      mean /= D;
+      float var = 0;
+      for (uint32_t j = 0; j < D; ++j) var += (src[j]-mean)*(src[j]-mean);
+      const float inv = 1.f/std::sqrt(var/D + 1.e-5f);
+      for (uint32_t j = 0; j < D; ++j) dst[j] = (src[j]-mean)*inv*w[j]+b[j];
+    }
+  });
+}
+
+void audio_gelu(float* data, uint32_t count) {
+  songyan::parallel_chunks(count, 8192, [&](uint32_t begin, uint32_t end) {
+    for (uint32_t i = begin; i < end; ++i) data[i] = gelu(data[i]);
+  });
+}
+
+void audio_mix_heads(const float* q, const float* k, const float* v, float* y, uint32_t n,
+                     uint32_t d) {
+  songyan::parallel_chunks(n, 4, [&](uint32_t first, uint32_t end) {
+    float stack_attn[WINDOW];
+    std::vector<float> heap_attn;
+    float* attn = stack_attn;
+    if (n > WINDOW) {
+      heap_attn.resize(n);
+      attn = heap_attn.data();
+    }
+    for (uint32_t t = first; t < end; ++t)
+      mix_heads(q+t*d, k, v, n, d, y+t*d, attn, d);
+  });
+}
 
 int open_acoustic(const Header& keyboard, const char* path, std::unique_ptr<Acoustic>& out) {
 #if !defined(SONGYAN_QUANT_KERNELS_ONLY)

@@ -267,6 +267,10 @@ struct SpeechResult {
 
 void acoustic_attention(const float* queries, const float* kv, float* context, float* probs,
                         uint32_t n, uint32_t count);
+void audio_layer_norm(const float* x, const float* w, const float* b, float* y, uint32_t n);
+void audio_gelu(float* data, uint32_t count);
+void audio_mix_heads(const float* q, const float* k, const float* v, float* y, uint32_t n,
+                     uint32_t d);
 
 struct FrameDecoder;
 struct Acoustic {
