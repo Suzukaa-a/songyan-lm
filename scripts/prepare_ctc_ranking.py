@@ -7,6 +7,7 @@ Usage: PYTHONPATH=src python scripts/prepare_ctc_ranking.py --speech DIR \
 import argparse
 from collections import Counter, deque
 from contextlib import contextmanager
+import importlib
 import json
 import multiprocessing as mp
 from pathlib import Path
@@ -214,7 +215,7 @@ if __name__ == "__main__":
     if args.base and args.tokenizer.name != "tokenizer.json":
         p.error("--base uses the keyboard directory containing tokenizer.json")
     if args.native_search:
-        import ctc_training_search
+        importlib.import_module("ctc_training_search")
     with mp.get_context("fork").Pool(args.processes, prepare_worker, (args.tokenizer, args.native_search)) as pool:
         if args.experiment:
             torch.set_num_threads(2)

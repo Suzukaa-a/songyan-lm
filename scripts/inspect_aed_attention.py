@@ -5,10 +5,8 @@ Usage: python scripts/inspect_aed_attention.py --speech pairedR4 --teacher exper
 """
 import argparse
 import json
-from collections import Counter
 from pathlib import Path
 import torch
-from torch.nn import functional as F
 from songyan_omni.aed_transfer import AedGuide, aed_labels
 from songyan_omni.unified_batches import SpeechStream
 

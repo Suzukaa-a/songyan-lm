@@ -383,7 +383,6 @@ def _pack_pack_tensors(
     engram_proj_dtype: str = "f16",
     bits_override: Optional[int] = None,
 ) -> None:
-    cfg = model.cfg
     for l_idx, layer in enumerate(model.layers):
         if pack_name not in layer.pack_ffns:
             raise KeyError(f"Language pack '{pack_name}' not found in layer {l_idx}")

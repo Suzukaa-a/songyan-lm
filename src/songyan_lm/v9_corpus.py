@@ -37,7 +37,7 @@ import random
 import re
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 from collections.abc import Iterator
 
@@ -53,12 +53,7 @@ from .data import (
 )
 from .kfold_mine import doc_fold_id
 from .tokenizer import (
-    BOS_ID,
-    EOS_ID,
-    HZ_TOKEN,
     MANDARIN_SYLLABLES_413,
-    PINYIN_PREFIX,
-    PY_TOKEN,
     SongyanTokenizer,
 )
 

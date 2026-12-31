@@ -29,8 +29,6 @@ import argparse
 import ctypes as C
 import json
 import math
-import os
-import shutil
 import statistics
 import sys
 import time

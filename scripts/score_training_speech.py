@@ -5,7 +5,7 @@ Usage: PYTHONPATH=src:experts/FireRedASR2S python scripts/score_training_speech.
     --experiment lectureTransfer --teacher experts/FireRed2 --out lectureReliability
 """
 from argparse import ArgumentParser, Namespace
-from collections import Counter, defaultdict
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import json

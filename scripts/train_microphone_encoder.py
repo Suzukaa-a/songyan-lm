@@ -15,7 +15,6 @@ import json
 from pathlib import Path
 from time import monotonic
 
-import numpy as np
 import torch
 from torch.nn import functional as F
 

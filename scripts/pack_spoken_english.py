@@ -7,7 +7,6 @@ Usage: python scripts/pack_spoken_english.py --labels englishTrial --asr /dev/sh
 from argparse import ArgumentParser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-import json
 import os
 import subprocess
 from pathlib import Path

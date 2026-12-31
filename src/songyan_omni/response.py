@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import partial
-import torch
 from torch import nn
 
 from .tokenizer import BYTE_OFFSET, EOS_ID, IME_CTX_ID, IME_HZ_ID, PHONETIC_START, RESERVED_START

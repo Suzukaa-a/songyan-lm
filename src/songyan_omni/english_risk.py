@@ -3,7 +3,6 @@
 from collections import Counter
 from itertools import chain
 import json
-from pathlib import Path
 from random import Random
 
 import torch

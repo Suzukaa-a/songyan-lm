@@ -26,13 +26,13 @@ import torch
 import torch.nn.functional as F
 
 from .config import ModelConfig
-from .data import EvalIsolator, iter_mixed_corpus
+from .data import iter_mixed_corpus
 from .eval_ime import evaluate_ime
 from .export import export_sylm
 from .kfold_mine import load_oof_samples
 from .model import SongyanLM
 from .rerank_losses import char_match_ratio, compute_rerank_loss
-from .tokenizer import BOS_ID, SongyanTokenizer
+from .tokenizer import SongyanTokenizer
 
 def _build_fold_table(groups: list[str]) -> dict[int, str]:
     table: dict[int, str] = {}
