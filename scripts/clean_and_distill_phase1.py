@@ -32,7 +32,8 @@ import re
 import sys
 import tarfile
 import time
-from typing import Any, Callable, Sequence
+from typing import Any
+from collections.abc import Callable, Sequence
 import urllib.request
 
 import numpy as np

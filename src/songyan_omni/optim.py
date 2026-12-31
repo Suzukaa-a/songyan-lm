@@ -12,7 +12,7 @@ Strict v3.1 partitioning invariant:
 from __future__ import annotations
 
 import math
-from typing import Callable, Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 from torch.optim import AdamW, Optimizer

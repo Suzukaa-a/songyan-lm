@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 import re
 import unicodedata
-from typing import Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
 # Upstream license penetration audit blacklist (NEVER allowed in any training or distillation split)
 TRAINING_BLACKLIST_SUBSTRINGS: tuple[str, ...] = (
@@ -165,7 +165,7 @@ class EvalIsolator:
         p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "EvalIsolator":
+    def load(cls, path: str | Path) -> EvalIsolator:
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls(
             exact_hashes=d.get("exact_hashes", ()),

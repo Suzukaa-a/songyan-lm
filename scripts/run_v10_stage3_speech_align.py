@@ -59,7 +59,8 @@ import sys
 import threading
 import time
 import unicodedata
-from typing import Any, Iterator, Sequence
+from typing import Any
+from collections.abc import Iterator, Sequence
 
 import numpy as np
 import torch
