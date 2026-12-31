@@ -352,20 +352,22 @@ static bool check_non_multiple_of_6_batches() {
   for (const auto& mat : {plain, compact}) {
     for (uint32_t i = 0; i < max_batch; ++i)
       scratch.multiply(mat, x.data()+size_t(i)*cols, single.data()+size_t(i)*rows, 1);
-    for (uint32_t batch : {7u, 8u, 9u, 10u, 11u, 13u, 25u, 504u, 505u}) {
+    for (uint32_t batch : {7u, 8u, 9u, 10u, 11u, 13u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 504u, 505u}) {
       scratch.multiply(mat, x.data(), batched.data(), batch);
-      // ARM64 dotprod single-frame uses even/odd partial sums while batched I8MM
-      // uses a single sequential sum (BlockSum<false>), so verify tight numeric
-      // agreement against batch=1 and bit-exact parity against 6-frame split.
+      // ARM64 dotprod single-frame uses even/odd partial sums while batched
+      // kernels use sequential accumulation, so verify tight numeric agreement
+      // against batch=1 and bit-exact parity against 24-frame (lcm(6, 8)) tiles.
       for (size_t i = 0; i < size_t(batch)*rows; ++i) {
         const float tol = 1e-5f * std::max(1.f, std::abs(single[i]));
         if (std::abs(batched[i] - single[i]) > tol) return false;
       }
-      const uint32_t full = batch - (batch % 6);
-      const uint32_t rem = batch - full;
-      scratch.multiply(mat, x.data(), split.data(), full);
-      if (rem) scratch.multiply(mat, x.data()+size_t(full)*cols, split.data()+size_t(full)*rows, rem);
-      if (std::memcmp(batched.data(), split.data(), size_t(batch)*rows*sizeof(float))) return false;
+      if (batch > 24) {
+        for (uint32_t i = 0; i < batch; i += 24) {
+          const uint32_t step = std::min(24u, batch - i);
+          scratch.multiply(mat, x.data()+size_t(i)*cols, split.data()+size_t(i)*rows, step);
+        }
+        if (std::memcmp(batched.data(), split.data(), size_t(batch)*rows*sizeof(float))) return false;
+      }
     }
   }
   return true;
