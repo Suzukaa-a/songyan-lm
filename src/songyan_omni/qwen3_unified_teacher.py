@@ -13,7 +13,8 @@ Why this exists:
 from __future__ import annotations
 
 import math
-from typing import Any, Optional, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
@@ -56,7 +57,7 @@ class TeacherAudioFrontEnd(nn.Module):
         embed_weight: torch.Tensor,
         *,
         compute_aux_ctc: bool = False,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         w = F.softmax(self.tap_logits.float(), dim=0)
         fused = sum(w[i].type_as(taps[i]) * self.tap_norms[i](taps[i]) for i in range(len(taps)))
         g, u = self.proj_in(fused).chunk(2, dim=-1)
@@ -167,7 +168,7 @@ class SongyanQwen3UnifiedTeacher(nn.Module):
         audio_in_dim: int = 1024,
         audio_fusion_layers: tuple[int, ...] = (5, 11, 17, 23),
         smoke: bool = False,
-    ) -> tuple["SongyanQwen3UnifiedTeacher", dict[str, int]]:
+    ) -> tuple[SongyanQwen3UnifiedTeacher, dict[str, int]]:
         low = model_id.lower()
         if "qwen3-asr" in low or "qwen3_asr" in low:
             raise ValueError(f"Forbidden ASR LLM backbone '{model_id}': use a pure text base like Qwen/Qwen3-1.7B-Base.")
@@ -242,9 +243,9 @@ class SongyanQwen3UnifiedTeacher(nn.Module):
     def forward_hidden(
         self,
         *,
-        input_ids: Optional[torch.Tensor] = None,
-        inputs_embeds: Optional[torch.Tensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         past_key_values: Any = None,
         use_cache: bool = False,
     ) -> tuple[torch.Tensor, Any]:

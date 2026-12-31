@@ -36,7 +36,8 @@ import random
 import subprocess
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 import numpy as np
 import torch

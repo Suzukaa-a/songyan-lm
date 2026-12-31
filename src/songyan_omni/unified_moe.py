@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
-from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -258,8 +257,8 @@ class GQAAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor] | StaticKV] = None,
-        key_mask: Optional[torch.Tensor] = None,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | StaticKV | None = None,
+        key_mask: torch.Tensor | None = None,
         *,
         bidirectional: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
@@ -324,7 +323,7 @@ class UnifiedMoEBlock(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor] | StaticKV] = None,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | StaticKV | None = None,
         router_group_targets: torch.Tensor | RoutingLabels | NextLanguage | None = None,
         key_mask=None, valid=None, cross=None, memory=None, bidirectional=False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
@@ -501,9 +500,9 @@ class SongyanUnifiedMoE(nn.Module):
 
     def forward(
         self,
-        input_ids: Optional[torch.Tensor] = None,
-        inputs_embeds: Optional[torch.Tensor] = None,
-        kv_caches: Optional[list[tuple[torch.Tensor, torch.Tensor] | StaticKV]] = None,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor] | StaticKV] | None = None,
         return_logits: bool = True,
         router_group_targets: torch.Tensor | list[RoutingLabels] | NextLanguage | None = None,
         key_mask=None, valid=None, audio_memory=None, forecast_layer: int | None = None,
