@@ -3,6 +3,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from prepare_competing_readings import contextual_rivals
@@ -13,6 +14,12 @@ from songyan_omni.mobile_qat import prepare_keyboard
 from songyan_omni.tokenizer import SongyanUnifiedTokenizer
 from songyan_omni.unified_moe import UnifiedMoEConfig
 from train_homophone_pairs import context_pair, contrast, objective, paired_loss, tune
+
+TOKENIZER_V10 = Path(__file__).parents[1] / "artifacts" / "v10" / "tokenizer_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER_V10.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
 
 
 def test_pairing_requires_matching_tone_distinct_glyph_and_distinct_context():
@@ -35,6 +42,7 @@ def test_rivals_have_one_attested_neighbor_and_a_different_context():
     assert {tuple(pair) for pair in pairs} == {(1, 4), (1, 7)}
 
 
+@requires_tokenizer_v10
 def test_polyphones_depend_on_context_and_disputed_segments_are_skipped():
     tok = SongyanUnifiedTokenizer.load(Path(__file__).parents[1]/"artifacts/v10/tokenizer_v10.json")
     examples = ["银行职员办理贷款", "开始行走准备运动", "这趟航班晚上到达", "仔细看清窗外行人"]
@@ -49,6 +57,7 @@ def test_polyphones_depend_on_context_and_disputed_segments_are_skipped():
     assert seq[first:] == words[3].tolist()
 
 
+@requires_tokenizer_v10
 def test_joint_qat_can_change_context_choices_and_export_the_same_logits():
     torch.manual_seed(834)
     tok = SongyanUnifiedTokenizer.load(Path(__file__).parents[1]/"artifacts/v10/tokenizer_v10.json")

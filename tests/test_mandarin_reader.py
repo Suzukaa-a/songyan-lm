@@ -1,7 +1,15 @@
 from pathlib import Path
 
+import pytest
+
 from songyan_omni.mandarin import emission_path, keep_words, mandarin_units, usable
 from songyan_omni.tokenizer import SongyanUnifiedTokenizer
+
+TOKENIZER_V10 = Path(__file__).resolve().parents[1] / "artifacts" / "v10" / "tokenizer_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER_V10.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
 
 
 def test_unequal_microbatches_keep_the_full_gradient_of_reference_and_edit_losses():
@@ -93,6 +101,7 @@ def test_two_spoken_turns_from_one_parent_get_their_own_hypotheses(tmp_path):
     assert [options.lookup(clips) for _, clips in rows] == [[[[999], 1]], [[[873], 2]]]
 
 
+@requires_tokenizer_v10
 def test_reader_risk_counts_insertion_deletion_and_homophone_against_written_labels():
     from prepare_mandarin_risk import risk_examples
 
@@ -107,6 +116,7 @@ def test_reader_risk_counts_insertion_deletion_and_homophone_against_written_lab
     ]
 
 
+@requires_tokenizer_v10
 def test_rare_names_survive_split_utf8_inside_a_speech_unit():
     root = Path(__file__).resolve().parents[1]
     tok = SongyanUnifiedTokenizer.load(root/"artifacts/v10/tokenizer_v10.json")
