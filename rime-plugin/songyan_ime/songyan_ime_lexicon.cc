@@ -948,20 +948,35 @@ class RimeTableLexicon final : public IImeLexicon {
       return;
     }
 
-    const std::string lower = ToLowerAscii(key);
+    bool has_upper = false;
+    for (char c : key) {
+      if (c >= 'A' && c <= 'Z') {
+        has_upper = true;
+        break;
+      }
+    }
+    if (has_upper) {
+      en_lower_buf_.resize(key.size());
+      for (size_t i = 0; i < key.size(); ++i) {
+        char c = key[i];
+        en_lower_buf_[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+      }
+    } else {
+      en_lower_buf_.assign(key.data(), key.size());
+    }
     // O(len) zero-allocation Prism double-array fast-reject for exact CSW span checks.
     if (exact_only && en_dict_->prism()) {
       int prism_val = -1;
-      if (!en_dict_->prism()->GetValue(lower, &prism_val) || prism_val < 0) return;
+      if (!en_dict_->prism()->GetValue(en_lower_buf_, &prism_val) || prism_val < 0) return;
     }
     rime::DictEntryIterator dit;
-    en_dict_->LookupWords(&dit, lower, /*predictive=*/!exact_only, max_results * 4);
+    en_dict_->LookupWords(&dit, en_lower_buf_, /*predictive=*/!exact_only, max_results * 4);
     std::unordered_set<std::string> seen;
     while (!dit.exhausted() && out.size() < max_results * 2) {
       if (auto e = dit.Peek()) {
         if (!e->text.empty() && seen.insert(e->text).second) {
           const std::string elow = ToLowerAscii(e->text);
-          const bool exact = (elow == lower);
+          const bool exact = (elow == en_lower_buf_);
           if (!exact_only || exact) {
             // `Dictionary::LookupWords` returns normalized negative log-probabilities
             // (`log(freq / total)` ~ -6..-14), whereas `Table::QueryWords` returns positive
@@ -1701,6 +1716,7 @@ class RimeTableLexicon final : public IImeLexicon {
   mutable std::vector<bool> empty_user_prefix_;
   mutable std::unordered_map<const rime::Table*, PhraseCursor> phrase_cursors_;
   mutable std::unordered_map<std::string, std::string> script_cache_;
+  mutable std::string en_lower_buf_;
   mutable std::unique_ptr<TailScores> tail_scores_;
   mutable std::unordered_map<uint16_t, std::vector<CachedCharacter>> single_char_cache_;
   mutable std::unordered_map<std::string, std::vector<LexiconEntry>> user_lookup_cache_;
