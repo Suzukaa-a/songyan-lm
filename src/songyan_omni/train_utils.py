@@ -21,8 +21,8 @@ import shutil
 import sys
 import tarfile
 import threading
-from collections.abc import Callable, Sequence
 from typing import Any
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import torch
