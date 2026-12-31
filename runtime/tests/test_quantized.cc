@@ -310,6 +310,61 @@ static bool check_spoken_attention() {
   return true;
 }
 
+static bool check_spoken_attention_utterance() {
+  // Full 30s utterance (n = 504, count = 504) must match single-query execution
+  // bit for bit across single-threaded and multi-threaded worker pools.
+  constexpr uint32_t n = 504, width = 512;
+  std::mt19937 gen(504);
+  std::uniform_real_distribution<float> unit(-1.f, 1.f);
+  std::vector<float> query(size_t(width)*n), kv(size_t(2)*width*n);
+  std::vector<float> batched(size_t(width)*n), single(width), scratch(4*n);
+  for (auto& x : query) x = unit(gen);
+  for (auto& x : kv) x = unit(gen);
+  mobile::acoustic_attention(query.data(), kv.data(), batched.data(), scratch.data(), n, n);
+  for (uint32_t k = 0; k < n; ++k) {
+    mobile::acoustic_attention(query.data()+size_t(k)*width, kv.data(), single.data(), scratch.data(), n, 1);
+    if (std::memcmp(single.data(), batched.data()+size_t(k)*width, width*sizeof(float))) return false;
+  }
+  return true;
+}
+
+static bool check_non_multiple_of_6_batches() {
+  constexpr uint32_t rows = 36, cols = 512, max_batch = 505;
+  std::mt19937 gen(505);
+  std::vector<uint8_t> data(rows*cols/2);
+  std::vector<uint16_t> base(rows*cols/32), mixed(base.size());
+  std::vector<int8_t> deltas(base.size());
+  std::vector<float> x(size_t(max_batch)*cols);
+  std::vector<float> batched(size_t(max_batch)*rows), split(size_t(max_batch)*rows), single(size_t(max_batch)*rows);
+  for (auto& v : data) v = uint8_t(gen());
+  for (auto& v : x) v = float(int(gen()%2001)-1000)/1000.f;
+  for (size_t i = 0; i < mixed.size(); ++i) {
+    base[i] = 0x1800 + gen()%0x1800;
+    deltas[i] = int(i%256)-128;
+    mixed[i] = uint16_t(base[i]+deltas[i]);
+  }
+  QMatrix plain{data.data(), {nullptr}, mixed.data(), rows, cols, 32, true};
+  QMatrix compact = plain;
+  compact.scales_f16 = base.data();
+  compact.scale_delta = deltas.data();
+  compact.has_scale_delta = true;
+  QuantScratch scratch;
+  for (const auto& mat : {plain, compact}) {
+    for (uint32_t i = 0; i < max_batch; ++i)
+      scratch.multiply(mat, x.data()+size_t(i)*cols, single.data()+size_t(i)*rows, 1);
+    for (uint32_t batch : {7u, 13u, 25u, 504u, 505u}) {
+      scratch.multiply(mat, x.data(), batched.data(), batch);
+      if (std::memcmp(batched.data(), single.data(), size_t(batch)*rows*sizeof(float))) return false;
+      const uint32_t full = batch - (batch % 6);
+      const uint32_t rem = batch - full;
+      scratch.multiply(mat, x.data(), split.data(), full);
+      if (rem) scratch.multiply(mat, x.data()+size_t(full)*cols, split.data()+size_t(full)*rows, rem);
+      if (std::memcmp(batched.data(), split.data(), size_t(batch)*rows*sizeof(float))) return false;
+    }
+  }
+  return true;
+}
+
 static bool check_utf8_fragments() {
   std::string text;
   for (const auto part : {"明", "天", "用", "WiFi", "6", "开会", "", "。"})
@@ -609,8 +664,12 @@ int main() {
     std::fprintf(stderr, "Grouped attention changed a cached value sum\n");
     return 1;
   }
-  if (!check_spoken_attention()) {
+  if (!check_spoken_attention() || !check_spoken_attention_utterance()) {
     std::fprintf(stderr, "Parallel queries changed the acoustic attention result\n");
+    return 1;
+  }
+  if (!check_non_multiple_of_6_batches()) {
+    std::fprintf(stderr, "Non-multiple-of-6 INT4 batch projection changed result\n");
     return 1;
   }
   if (!check_kv<64>() || !check_kv<128>() || !check_speech_kv()) {

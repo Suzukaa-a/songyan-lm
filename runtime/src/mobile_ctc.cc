@@ -13,7 +13,7 @@ namespace songyan::mobile {
 namespace {
 
 constexpr uint32_t D = 512, BANDS = 80, INPUT = BANDS*7, FF = 2048, HEAD = 128;
-constexpr uint32_t FFT = 512, WIN = 400, STRIDE = 160, LAYERS = 70, TILE = 16;
+constexpr uint32_t FFT = 512, WIN = 400, STRIDE = 160, LAYERS = 70, TILE = 16, FF_TILE = 96;
 
 using features::Normalization;
 using features::Linear;
@@ -34,27 +34,11 @@ struct Block {
   }
 };
 
-QMatrix select_rows(QMatrix m, uint32_t first, uint32_t count) {
-  m.rows = count;
-  if (m.is_int4) {
-    m.data += first*m.cols/2;
-    m.scales_f16 += first*m.cols/m.group_size;
-  } else {
-    m.data += first*m.cols;
-    m.scales += first;
-  }
-  return m;
-}
-
 struct ConversationUpdate {
   QMatrix a, b;
   void read(Reader& r, const QMatrix& base, uint32_t rank) {
     a = r.matrix(rank, base.cols);
     b = r.matrix(base.rows, rank);
-  }
-
-  ConversationUpdate rows(uint32_t first, uint32_t count) const {
-    return {a, select_rows(b, first, count)};
   }
 
   void apply(QuantScratch& scratch, const float* src, float* dst, uint32_t count, float* work,
@@ -746,73 +730,88 @@ int Recognizer::analyze(const float* pcm, uint32_t samples, const float* first_p
 // This avoids changing a low-margin word at a language transition.
 void acoustic_attention(const float* queries, const float* kv, float* context, float* probs,
                         uint32_t n, uint32_t count) {
-  std::fill_n(context, count*D, 0.f);
-  uint32_t first = 0;
+  if (!count) return;
+  const uint32_t groups = (count + 3) / 4;
+  parallel_chunks(groups, 1, [&](uint32_t g_begin, uint32_t g_end) {
+    const uint32_t q_begin = g_begin * 4;
+    const uint32_t q_end = std::min(g_end * 4, count);
+    std::fill_n(context + size_t(q_begin) * D, size_t(q_end - q_begin) * D, 0.f);
+    Floats local;
+    float* p = probs;
+    if (!p || g_begin > 0) {
+      local.resize(size_t(4) * n);
+      p = local.data();
+    }
+    uint32_t first = q_begin;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-  for (; first+4 <= count; first += 4) {
-    for (uint32_t h = 0; h < D; h += HEAD) {
-      const float* q = queries + first*D+h;
-      alignas(16) float columns[4*HEAD];
-      for (uint32_t d = 0; d < HEAD; d += 4) {
-        float32x4x4_t packed;
-        for (uint32_t b = 0; b < 4; ++b) packed.val[b] = vld1q_f32(q+b*D+d);
-        vst4q_f32(columns+4*d, packed);
-      }
-      const float* keys = kv+h;
-      uint32_t j = 0;
-      for (; j+4 <= n; j += 4) {
-        auto* k = keys+j*2*D;
-        // The scalar dot rounds each product before summing. A fused
-        // multiply-add here can change low-margin paths on long recordings.
-        float32x4_t acc[4]{};
-        for (uint32_t d = 0; d < HEAD; ++d) {
-          auto a = vld1q_f32(columns+4*d);
-          for (uint32_t t = 0; t < 4; ++t)
-            acc[t] = vaddq_f32(acc[t], vmulq_n_f32(a, k[t*2*D+d]));
-        }
-        alignas(16) float tmp[16];
-        for (uint32_t t = 0; t < 4; ++t) vst1q_f32(tmp+4*t, acc[t]);
-        auto block = vld4q_f32(tmp);
-        for (uint32_t b = 0; b < 4; ++b)
-          vst1q_f32(probs+b*n+j, vdivq_f32(block.val[b], vdupq_n_f32(std::sqrt(float(HEAD)))));
-      }
-      for (uint32_t b = 0; b < 4; ++b) {
-        for (uint32_t t = j; t < n; ++t)
-          probs[b*n+t] = dot(q+b*D, keys+t*2*D, HEAD)/std::sqrt(float(HEAD));
-        softmax(probs+b*n, n);
-      }
-      float* dest = context+first*D+h;
-      for (uint32_t t = 0; t < n; ++t) {
-        auto* v = kv+t*2*D+D+h;
+    for (; first+4 <= q_end; first += 4) {
+      for (uint32_t h = 0; h < D; h += HEAD) {
+        const float* q = queries + size_t(first)*D+h;
+        alignas(16) float columns[4*HEAD];
         for (uint32_t d = 0; d < HEAD; d += 4) {
-          auto value = vld1q_f32(v+d);
-          for (uint32_t b = 0; b < 4; ++b) {
-            auto* out = dest+b*D+d;
-            vst1q_f32(out, vfmaq_n_f32(vld1q_f32(out), value, probs[b*n+t]));
+          float32x4x4_t packed;
+          for (uint32_t b = 0; b < 4; ++b) packed.val[b] = vld1q_f32(q+b*D+d);
+          vst4q_f32(columns+4*d, packed);
+        }
+        const float* keys = kv+h;
+        uint32_t j = 0;
+        for (; j+4 <= n; j += 4) {
+          auto* k = keys+size_t(j)*2*D;
+          // The scalar dot rounds each product before summing. A fused
+          // multiply-add here can change low-margin paths on long recordings.
+          float32x4_t acc[4]{};
+          for (uint32_t d = 0; d < HEAD; ++d) {
+            auto a = vld1q_f32(columns+4*d);
+            for (uint32_t t = 0; t < 4; ++t)
+              acc[t] = vaddq_f32(acc[t], vmulq_n_f32(a, k[t*2*D+d]));
+          }
+          alignas(16) float tmp[16];
+          for (uint32_t t = 0; t < 4; ++t) vst1q_f32(tmp+4*t, acc[t]);
+          auto block = vld4q_f32(tmp);
+          for (uint32_t b = 0; b < 4; ++b)
+            vst1q_f32(p+b*n+j, vdivq_f32(block.val[b], vdupq_n_f32(std::sqrt(float(HEAD)))));
+        }
+        for (uint32_t b = 0; b < 4; ++b) {
+          for (uint32_t t = j; t < n; ++t)
+            p[b*n+t] = dot(q+b*D, keys+size_t(t)*2*D, HEAD)/std::sqrt(float(HEAD));
+          softmax(p+b*n, n);
+        }
+        float* dest = context+size_t(first)*D+h;
+        for (uint32_t t = 0; t < n; ++t) {
+          auto* v = kv+size_t(t)*2*D+D+h;
+          for (uint32_t d = 0; d < HEAD; d += 4) {
+            auto value = vld1q_f32(v+d);
+            for (uint32_t b = 0; b < 4; ++b) {
+              auto* out = dest+b*D+d;
+              vst1q_f32(out, vfmaq_n_f32(vld1q_f32(out), value, p[b*n+t]));
+            }
           }
         }
       }
     }
-  }
 #endif
-  for (; first < count; ++first) {
-    for (uint32_t head = 0; head < D; head += HEAD) {
-      const float* q = queries+first*D+head;
-      for (uint32_t j = 0; j < n; ++j)
-        probs[j] = dot(q, kv+j*2*D+head, HEAD)/std::sqrt(float(HEAD));
-      softmax(probs, n);
-      float* out = context+first*D+head;
-      for (uint32_t j = 0; j < n; ++j)
-        add(out, kv+j*2*D+D+head, probs[j], HEAD);
+    for (; first < q_end; ++first) {
+      for (uint32_t head = 0; head < D; head += HEAD) {
+        const float* q = queries+size_t(first)*D+head;
+        for (uint32_t j = 0; j < n; ++j)
+          p[j] = dot(q, kv+size_t(j)*2*D+head, HEAD)/std::sqrt(float(HEAD));
+        softmax(p, n);
+        float* out = context+size_t(first)*D+head;
+        for (uint32_t j = 0; j < n; ++j)
+          add(out, kv+size_t(j)*2*D+D+head, p[j], HEAD);
+      }
     }
-  }
+  });
 }
 
 namespace {
 
 void Recognizer::encode(Floats& x, uint32_t n, bool brief, bool test_reading) {
   QuantScratch scratch;
-  Floats taps, kv(n*2*D), tmp(TILE*INPUT), context(TILE*D), ff(TILE*FF), probs(4*n);
+  const uint32_t ff_tile = std::min(std::max(n, TILE), FF_TILE);
+  // qkv holds [n, 3*D] during projection; after in-place compaction its first
+  // [n, 2*D] holds K/V and its upper [n, D] holds the attention context.
+  Floats taps, qkv(size_t(n)*3*D), norm(size_t(std::max(n, TILE))*INPUT), ff(size_t(ff_tile)*FF), probs(size_t(4)*n);
   Floats work, probabilities;
   using Weights = ConversationExpert::Weights;
   const Weights* active = nullptr;
@@ -865,73 +864,73 @@ void Recognizer::encode(Floats& x, uint32_t n, bool brief, bool test_reading) {
       } else {
         active = conversation.choose(x.data(), n);
       }
-      if (active) work.resize(TILE*(FF+conversation.rank));
+      if (active) work.resize(size_t(std::min(n, FF_TILE))*(FF+conversation.rank));
     }
     const auto* change = active ? active+(layer-conversation.depth) : nullptr;
     auto adapt = [&](ConversationUpdate Weights::*part, const float* src, float* dst,
                      uint32_t start, uint32_t count) {
       if (!change) return;
-      const float* scale = probabilities.empty() ? nullptr : probabilities.data()+start;
-      (change->*part).apply(scratch, src, dst, count, work.data(), scale);
-      if (duration_gain > 0.f) {
-        // Both low-rank branches reuse the same tile scratch and original input.
-        const auto& extra = conversation.duration[layer-conversation.depth];
-        (extra.*part).apply(scratch, src, dst, count, work.data(), nullptr, duration_gain);
-      }
-    };
-    // Only keys and values span the utterance. The feed-forward tile is
-    // idle until after attention, so it can hold the current queries.
-    auto project = [&](uint32_t first, uint32_t rows, uint32_t start, uint32_t count, float* dst) {
-      block.first.apply(x.data()+start*block.first.dim, tmp.data(), count);
-      const Linear part{select_rows(block.qkv.w, first, rows), block.qkv.bias+first};
-      part.apply(scratch, tmp.data(), dst, count);
-      if (!change) return;
-      const float* scale = probabilities.empty() ? nullptr : probabilities.data()+start;
-      change->qkv.rows(first, rows).apply(scratch, tmp.data(), dst, count, work.data(), scale);
-      if (duration_gain > 0.f) {
-        const auto& extra = conversation.duration[layer-conversation.depth];
-        extra.qkv.rows(first, rows).apply(scratch, tmp.data(), dst, count, work.data(), nullptr, duration_gain);
-      }
-    };
-    for (uint32_t start = 0; start < n; start += TILE)
-      project(D, 2*D, start, std::min(n-start, TILE), kv.data()+start*2*D);
-    for (uint32_t start = 0; start < n; start += TILE) {
-      const uint32_t count = std::min(n-start, TILE);
-      float* dest = x.data()+start*D;
-      project(0, D, start, count, ff.data());
-      // First-layer input is wider than its output. Clear only the rows
-      // consumed above, leaving the next input tile available for projection.
-      if (layer == 0) std::fill_n(dest, count*D, 0.f);
-      acoustic_attention(ff.data(), kv.data(), context.data(), probs.data(), n, count);
-      for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t t = start+i;
-        float* y = dest+i*D;
-        add(y, kv.data()+t*2*D+D, 1.f, D);
-        for (int k = 0; k < 11; ++k) {
-          int j = int(t)+k-5;
-          if (j < 0 || j >= int(n)) continue;
-          const float* v = kv.data()+j*2*D+D;
-          for (uint32_t d = 0; d < D; ++d) y[d] += v[d]*block.kernel[k*D+d];
+      const auto& main_part = change->*part;
+      const uint32_t in_cols = main_part.a.cols, out_rows = main_part.b.rows;
+      for (uint32_t offset = 0; offset < count; offset += FF_TILE) {
+        const uint32_t chunk = std::min(count-offset, FF_TILE);
+        const float* s = src + size_t(offset)*in_cols;
+        float* d = dst + size_t(offset)*out_rows;
+        const float* scale = probabilities.empty() ? nullptr : probabilities.data()+start+offset;
+        main_part.apply(scratch, s, d, chunk, work.data(), scale);
+        if (duration_gain > 0.f) {
+          // Both low-rank branches reuse the same tile scratch and original input.
+          const auto& extra = conversation.duration[layer-conversation.depth];
+          (extra.*part).apply(scratch, s, d, chunk, work.data(), nullptr, duration_gain);
         }
       }
-      block.attention.apply(scratch, context.data(), tmp.data(), count);
-      adapt(&Weights::attention, context.data(), tmp.data(), start, count);
-      add(dest, tmp.data(), 1.f, count*D);
-      block.second.apply(dest, tmp.data(), count);
-      block.up.apply(scratch, tmp.data(), ff.data(), count);
-      adapt(&Weights::up, tmp.data(), ff.data(), start, count);
+    };
+    block.first.apply(x.data(), norm.data(), n);
+    block.qkv.apply(scratch, norm.data(), qkv.data(), n);
+    adapt(&Weights::qkv, norm.data(), qkv.data(), 0, n);
+    // First-layer input is wider than its output. Now that all n*INPUT floats
+    // have been consumed above, clear x to n*D zeros for the residual stream.
+    if (layer == 0) std::fill_n(x.data(), size_t(n)*D, 0.f);
+    float* queries = norm.data();
+    float* kv = qkv.data();
+    for (uint32_t t = 0; t < n; ++t) {
+      const float* row = qkv.data() + size_t(t)*3*D;
+      std::copy_n(row, D, queries + size_t(t)*D);
+      std::copy(row+D, row+3*D, kv + size_t(t)*2*D);
+    }
+    float* context = qkv.data() + size_t(n)*2*D;
+    acoustic_attention(queries, kv, context, probs.data(), n, n);
+    for (uint32_t t = 0; t < n; ++t) {
+      float* y = x.data() + size_t(t)*D;
+      add(y, kv + size_t(t)*2*D+D, 1.f, D);
+      for (int k = 0; k < 11; ++k) {
+        int j = int(t)+k-5;
+        if (j < 0 || j >= int(n)) continue;
+        const float* v = kv + size_t(j)*2*D+D;
+        for (uint32_t d = 0; d < D; ++d) y[d] += v[d]*block.kernel[k*D+d];
+      }
+    }
+    block.attention.apply(scratch, context, norm.data(), n);
+    adapt(&Weights::attention, context, norm.data(), 0, n);
+    add(x.data(), norm.data(), 1.f, n*D);
+    for (uint32_t start = 0; start < n; start += FF_TILE) {
+      const uint32_t count = std::min(n-start, FF_TILE);
+      float* dest = x.data() + size_t(start)*D;
+      block.second.apply(dest, norm.data(), count);
+      block.up.apply(scratch, norm.data(), ff.data(), count);
+      adapt(&Weights::up, norm.data(), ff.data(), start, count);
       for (uint32_t i = 0; i < count*FF; ++i) ff[i] = std::max(ff[i], 0.f);
-      block.down.apply(scratch, ff.data(), tmp.data(), count);
-      adapt(&Weights::down, ff.data(), tmp.data(), start, count);
-      add(dest, tmp.data(), 1.f, count*D);
+      block.down.apply(scratch, ff.data(), norm.data(), count);
+      adapt(&Weights::down, ff.data(), norm.data(), start, count);
+      add(dest, norm.data(), 1.f, count*D);
     }
     if (updates[layer].gate)
-      updates[layer].apply(scratch, x.data()+4*D, n-4, tmp.data(), ff.data());
+      updates[layer].apply(scratch, x.data()+4*D, n-4, norm.data(), ff.data());
     if ((mode & 32) && (layer == 15 || layer == 31 || layer == 49)) {
       const uint32_t id = layer == 15 ? 0 : layer == 31 ? 1 : 2;
       if (english && english->shared && other.states.empty())
         intermediate[id].assign(x.data()+4*D, x.data()+n*D);
-      route.collect(id, x.data()+4*D, frames, taps, scratch, tmp.data(), context.data());
+      route.collect(id, x.data()+4*D, frames, taps, scratch, norm.data(), context);
       if (id == 2) route.finish(taps, frames, scratch, ff.data());
     }
     if (layer == 49) main_norm.apply(x.data(), x.data(), n);

@@ -2145,13 +2145,20 @@ void songyan::QuantScratch::project(const QMatrix& m, const float* x, float* y, 
   }
   if (pack.size() < count) pack.resize(count);
   if (scales.size() < batch) scales.resize(batch);
+  const float* rx = x;
+  float* ry = y;
+  int8_t* rq = q.data();
+  int8_t* rpack = pack.data();
+  float* rscales = scales.data();
+  uint32_t rem = batch;
 #if defined(SYLM_SPEECH_ARM64)
-  // The acoustic tiles have 24 or 96 frames. Keep a six-frame panel
-  // together, using the existing activation scratch.
-  if (batch >= 6 && !(batch % 6) && m.is_int4 && m.scales_f16 &&
+  // The acoustic tiles have 24 or 96 frames. Keep six-frame panels
+  // together, using the existing activation scratch, and peel any tail.
+  if (batch >= 6 && m.is_int4 && m.scales_f16 &&
       !(m.rows % 4) && !(m.cols % 128) && m.cols <= kMaxBatchedCols && cpu_has_i8mm()) {
-    quantize_batch(x, batch, m.cols, q.data(), scales.data());
-    for (uint32_t j = 0; j < batch; j += 6) {
+    const uint32_t full = batch - (batch % 6);
+    quantize_batch(x, full, m.cols, q.data(), scales.data());
+    for (uint32_t j = 0; j < full; j += 6) {
       auto* dst = pack.data()+size_t(j)*m.cols;
       for (uint32_t g = 0; g < m.cols/16; ++g) {
         for (unsigned p = 0; p < 3; ++p) {
@@ -2168,33 +2175,43 @@ void songyan::QuantScratch::project(const QMatrix& m, const float* x, float* y, 
       for (uint32_t i = 4*first; i < 4*last; i += 4) {
         packed[0].unpack<true>(m, i);
         packed[1].unpack<true>(m, i+2);
-        for (uint32_t j = 0; j < batch; j += 6)
+        for (uint32_t j = 0; j < full; j += 6)
           project_q4_tile<false, 2, 3>(packed, pack.data()+size_t(j)*m.cols,
                                        scales.data()+j, m.cols, m.rows, y+size_t(j)*m.rows+i);
       }
     });
-    return;
+    rem = batch - full;
+    if (!rem) return;
+    rx += size_t(full)*m.cols;
+    ry += size_t(full)*m.rows;
+    rq += size_t(full)*m.cols;
+    rpack += size_t(full)*m.cols;
+    rscales += full;
+    if (rem == 1) {
+      rscales[0] = matvec_q(m, rx, rq, ry);
+      return;
+    }
   }
 #endif
-  quantize_batch(x, batch, m.cols, q.data(), scales.data(), pack.data());
+  quantize_batch(rx, rem, m.cols, rq, rscales, rpack);
 #if defined(SYLM_SPEECH_ARM64)
-  if ((batch == 2 || batch == 3) && m.is_int4 && m.scales_f16 && !(m.cols % 128) &&
+  if ((rem == 2 || rem == 3) && m.is_int4 && m.scales_f16 && !(m.cols % 128) &&
       m.cols <= kMaxBatchedCols && cpu_has_i8mm()) {
-    const auto project = batch == 2
+    const auto project = rem == 2
         ? (m.has_scale_delta ? project_q4_beam<true, false> : project_q4_beam<false, false>)
         : (m.has_scale_delta ? project_q4_beam<true, true> : project_q4_beam<false, true>);
     parallel_chunks(m.rows/2, 32, [&](uint32_t first, uint32_t end) {
-      project(m, q.data(), pack.data(), scales.data(), 2*first, 2*end, y);
+      project(m, rq, rpack, rscales, 2*first, 2*end, ry);
     });
     // The output table has an odd number of entries. Use the ordinary single
     // row reduction for just the last one.
     if (m.rows & 1u)
-      matmul_q4_i8mm_range<false>(m, x, q.data(), pack.data(), scales.data(), batch,
-                                  m.rows-1, m.rows, y);
+      matmul_q4_i8mm_range<false>(m, rx, rq, rpack, rscales, rem,
+                                  m.rows-1, m.rows, ry);
     return;
   }
 #endif
-  matmul_q_batch_prequant(m, x, q.data(), scales.data(), batch, y, pack.data());
+  matmul_q_batch_prequant(m, rx, rq, rscales, rem, ry, rpack);
 }
 
 void songyan::Rank8Delta::add(const QuantScratch& scratch, const QMatrix& base, const float* x,
