@@ -20,7 +20,8 @@ Core architectural invariants (locked v3.1):
 from __future__ import annotations
 
 import math
-from typing import Any, Optional, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
@@ -112,7 +113,7 @@ class QuESTLinear(nn.Module):
         self.weight = nn.Parameter(torch.empty(out_features, in_features))
         # Learnable ParetoQ clip ratio in (0.5, 1.0); sigmoid(2.2) ~= 0.90 initial clip
         self.clip_logit = nn.Parameter(torch.tensor(2.2, dtype=torch.float32))
-        self._frozen_dq_cache: Optional[torch.Tensor] = None
+        self._frozen_dq_cache: torch.Tensor | None = None
         nn.init.normal_(self.weight, mean=0.0, std=1.0 / math.sqrt(in_features))
 
     def invalidate_qat_cache(self) -> None:
@@ -194,7 +195,7 @@ class QuESTLinear(nn.Module):
 
 
 def precompute_rope_freqs(
-    head_dim: int, max_seq_len: int, theta: float = 10000.0, device: Optional[torch.device] = None
+    head_dim: int, max_seq_len: int, theta: float = 10000.0, device: torch.device | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
     t = torch.arange(max_seq_len, device=device).float()
@@ -338,8 +339,8 @@ class BoundaryCausalConv1d(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        reset_mask: Optional[torch.Tensor] = None,
-        conv_state: Optional[torch.Tensor] = None,
+        reset_mask: torch.Tensor | None = None,
+        conv_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply causal depthwise conv with boundary reset.
 
@@ -434,7 +435,7 @@ class EngramPackTable(nn.Module):
     def _hash_indices(
         self,
         token_ids: torch.Tensor,
-        prev_token_ids: Optional[torch.Tensor] = None,
+        prev_token_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute deterministic multi-head 2-gram & 3-gram bucket indices with strict namespace isolation.
 
@@ -481,7 +482,7 @@ class EngramPackTable(nn.Module):
         self,
         h: torch.Tensor,
         token_ids: torch.Tensor,
-        prev_token_ids: Optional[torch.Tensor] = None,
+        prev_token_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return gated Engram delta [B, T, D] (zeros out invalid/phonetic/audio positions)."""
         idx_2g, idx_3g, mask_2g, mask_3g = self._hash_indices(token_ids, prev_token_ids=prev_token_ids)
@@ -731,7 +732,7 @@ class BaseGQAAttention(nn.Module):
         self.wk = QuESTLinear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, cfg.qat_group_size, cfg.qat_bits, cfg.qat_hadamard, cfg.qat_trust_mult)
         self.wv = QuESTLinear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, cfg.qat_group_size, cfg.qat_bits, cfg.qat_hadamard, cfg.qat_trust_mult)
         self.wo = QuESTLinear(cfg.n_heads * cfg.head_dim, cfg.d_model, cfg.qat_group_size, cfg.qat_bits, cfg.qat_hadamard, cfg.qat_trust_mult)
-        self.speech_lora: Optional[ASRAttentionLoRA] = None
+        self.speech_lora: ASRAttentionLoRA | None = None
 
         if self.use_qk_norm:
             self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
@@ -754,11 +755,11 @@ class BaseGQAAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
-        v0: Optional[torch.Tensor] = None,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        v0: torch.Tensor | None = None,
         asr_mode: bool = False,
-        position_ids: Optional[torch.Tensor] = None,
-        key_padding_mask: Optional[torch.Tensor] = None,
+        position_ids: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         B, T, _ = x.shape
         use_lora = asr_mode and (self.speech_lora is not None)
@@ -889,8 +890,8 @@ class TwoTierFP32Router(nn.Module):
     def forward(
         self,
         h: torch.Tensor,
-        allowed_packs: Optional[Sequence[str]] = None,
-        prior_bias: Optional[dict[str, float] | Sequence[dict[str, float]]] = None,
+        allowed_packs: Sequence[str] | None = None,
+        prior_bias: dict[str, float] | Sequence[dict[str, float]] | None = None,
     ) -> tuple[list[str], torch.Tensor, torch.Tensor]:
         """Compute FP32 router logits and probabilities over active packs.
 
@@ -976,11 +977,11 @@ class SongyanOmniBlock(nn.Module):
                 )
 
         # Audio-only modality FFN (.syae pack_speech); lazily populated when speech adapter is enabled
-        self.speech_ffn: Optional[SwiGLUFFN] = None
+        self.speech_ffn: SwiGLUFFN | None = None
         # Text-position ASR-only LoRA on shared_ffn (strictly gated by asr_mode & ~audio_frame_mask)
-        self.speech_ffn_lora: Optional[ASRSharedFFNLoRA] = None
+        self.speech_ffn_lora: ASRSharedFFNLoRA | None = None
         # Teacher-only high-capacity ASR text-position FFN (0 on mobile v10-M/S; strictly gated by asr_mode & ~audio_frame_mask)
-        self.speech_text_ffn: Optional[SwiGLUFFN] = None
+        self.speech_text_ffn: SwiGLUFFN | None = None
 
     def add_language_pack(self, name: str, init_router_bias: float = -1.5) -> None:
         if name not in self.pack_ffns:
@@ -1052,23 +1053,23 @@ class SongyanOmniBlock(nn.Module):
         x_streams: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        token_ids: Optional[torch.Tensor] = None,
-        engram_prev_ids: Optional[torch.Tensor] = None,
-        boundary_reset_mask: Optional[torch.Tensor] = None,
-        audio_frame_mask: Optional[torch.Tensor] = None,
-        allowed_packs: Optional[Sequence[str]] = None,
-        router_prior_bias: Optional[dict[str, float] | Sequence[dict[str, float]]] = None,
-        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
-        conv_state: Optional[torch.Tensor] = None,
-        v0: Optional[torch.Tensor] = None,
+        token_ids: torch.Tensor | None = None,
+        engram_prev_ids: torch.Tensor | None = None,
+        boundary_reset_mask: torch.Tensor | None = None,
+        audio_frame_mask: torch.Tensor | None = None,
+        allowed_packs: Sequence[str] | None = None,
+        router_prior_bias: dict[str, float] | Sequence[dict[str, float]] | None = None,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        conv_state: torch.Tensor | None = None,
+        v0: torch.Tensor | None = None,
         top_k: int = 1,
         asr_mode: bool = False,
-        position_ids: Optional[torch.Tensor] = None,
-        key_padding_mask: Optional[torch.Tensor] = None,
+        position_ids: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor],
-        Optional[torch.Tensor],
+        torch.Tensor | None,
         torch.Tensor,
         dict[str, torch.Tensor],
     ]:
@@ -1266,7 +1267,7 @@ class StreamingMultiLayerAudioAdapter(nn.Module):
         tap_features: Sequence[torch.Tensor],
         tied_embed_weight: torch.Tensor,
         compute_aux_ctc: bool = True,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Project multi-layer audio taps to LM space and optionally emit 25Hz Aux-CTC logits.
 
         Returns:
@@ -1314,10 +1315,10 @@ class GlobalBatchBalanceAccumulator:
 
     def __init__(self, ema_decay: float = 0.9) -> None:
         self.ema_decay = ema_decay
-        self.global_frac_ema: Optional[torch.Tensor] = None
-        self.sum_fracs: Optional[torch.Tensor] = None
-        self.sum_probs_detached: Optional[torch.Tensor] = None
-        self._n_tok_t: Optional[torch.Tensor] = None
+        self.global_frac_ema: torch.Tensor | None = None
+        self.sum_fracs: torch.Tensor | None = None
+        self.sum_probs_detached: torch.Tensor | None = None
+        self._n_tok_t: torch.Tensor | None = None
 
     def reset(self) -> None:
         if self.sum_fracs is not None and self._n_tok_t is not None:
@@ -1336,7 +1337,7 @@ class GlobalBatchBalanceAccumulator:
     def micro_loss_and_accumulate(
         self,
         router_stats_list: Sequence[dict[str, torch.Tensor]],
-        valid_mask: Optional[torch.Tensor] = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute differentiable global-weighted balance loss for one micro-batch and update global stats."""
         losses = []
@@ -1383,7 +1384,7 @@ class GlobalBatchBalanceAccumulator:
     def accumulate(
         self,
         router_stats_list: Sequence[dict[str, torch.Tensor]],
-        valid_mask: Optional[torch.Tensor] = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> None:
         self._last_loss = self.micro_loss_and_accumulate(router_stats_list, valid_mask=valid_mask)
 
@@ -1410,18 +1411,18 @@ class SongyanOmniV10(nn.Module):
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
 
-        self.speech_adapter: Optional[StreamingMultiLayerAudioAdapter] = None
+        self.speech_adapter: StreamingMultiLayerAudioAdapter | None = None
         self.grad_checkpointing: bool = False
         if with_speech_adapter:
             self.enable_speech_adapter()
 
     def enable_speech_adapter(
         self,
-        attn_lora_rank: Optional[int] = None,
-        attn_lora_alpha: Optional[float] = None,
-        ffn_lora_rank: Optional[int] = None,
-        ffn_lora_alpha: Optional[float] = None,
-        speech_text_ffn_dim: Optional[int] = None,
+        attn_lora_rank: int | None = None,
+        attn_lora_alpha: float | None = None,
+        ffn_lora_rank: int | None = None,
+        ffn_lora_alpha: float | None = None,
+        speech_text_ffn_dim: int | None = None,
     ) -> None:
         rank = int(self.cfg.speech_attn_lora_rank if attn_lora_rank is None else attn_lora_rank)
         alpha = float(
@@ -1494,7 +1495,7 @@ class SongyanOmniV10(nn.Module):
             if isinstance(m, QuESTLinear):
                 m.invalidate_qat_cache()
 
-    def set_qat(self, enabled: bool, bits: Optional[int] = None) -> None:
+    def set_qat(self, enabled: bool, bits: int | None = None) -> None:
         """Toggle progressive QuEST QAT across all QuESTLinear layers."""
         for m in self.modules():
             if isinstance(m, QuESTLinear):
@@ -1544,21 +1545,21 @@ class SongyanOmniV10(nn.Module):
 
     def forward(
         self,
-        input_ids: Optional[torch.Tensor] = None,
-        inputs_embeds: Optional[torch.Tensor] = None,
-        token_ids_for_engram: Optional[torch.Tensor] = None,
-        engram_prev_ids: Optional[torch.Tensor] = None,
-        boundary_reset_mask: Optional[torch.Tensor] = None,
-        audio_frame_mask: Optional[torch.Tensor] = None,
-        allowed_packs: Optional[Sequence[str]] = None,
-        router_prior_bias: Optional[dict[str, float] | Sequence[dict[str, float]]] = None,
-        kv_caches: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
-        conv_states: Optional[list[Optional[torch.Tensor]]] = None,
-        top_k: Optional[int] = None,
+        input_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        token_ids_for_engram: torch.Tensor | None = None,
+        engram_prev_ids: torch.Tensor | None = None,
+        boundary_reset_mask: torch.Tensor | None = None,
+        audio_frame_mask: torch.Tensor | None = None,
+        allowed_packs: Sequence[str] | None = None,
+        router_prior_bias: dict[str, float] | Sequence[dict[str, float]] | None = None,
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        conv_states: list[torch.Tensor | None] | None = None,
+        top_k: int | None = None,
         return_logits: bool = True,
-        asr_mode: Optional[bool] = None,
-        position_ids: Optional[torch.Tensor] = None,
-        key_padding_mask: Optional[torch.Tensor] = None,
+        asr_mode: bool | None = None,
+        position_ids: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
     ) -> dict[str, object]:
         """Unified forward pass for both IME text-only and multimodal ASR sequences."""
         eff_asr_mode = (audio_frame_mask is not None) if asr_mode is None else bool(asr_mode)
@@ -1580,9 +1581,9 @@ class SongyanOmniV10(nn.Module):
 
         eff_top_k = self.cfg.router_top_k if top_k is None else top_k
         new_kvs: list[tuple[torch.Tensor, torch.Tensor]] = []
-        new_convs: list[Optional[torch.Tensor]] = []
+        new_convs: list[torch.Tensor | None] = []
         router_stats_all: list[dict[str, torch.Tensor]] = []
-        v0: Optional[torch.Tensor] = None
+        v0: torch.Tensor | None = None
 
         use_ckpt = self.grad_checkpointing and self.training and kv_caches is None and conv_states is None
         for i, layer in enumerate(self.layers):
@@ -1761,7 +1762,7 @@ class SongyanOmniV10(nn.Module):
         return True
 
     @staticmethod
-    def compute_z_loss(logits: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def compute_z_loss(logits: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         """Self-normalizing log(Z)^2 penalty for O(1) IME candidate log-prob scoring."""
         lse = torch.logsumexp(logits.float(), dim=-1)
         sq = lse.pow(2)

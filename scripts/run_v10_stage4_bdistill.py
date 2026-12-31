@@ -55,7 +55,8 @@ from pathlib import Path
 import random
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any
+from collections.abc import Iterator
 
 import numpy as np
 import torch
