@@ -95,7 +95,7 @@ ctest --test-dir build/rime-plugin --output-on-failure
 # Syntax and lint checks (matches CI python-lint)
 python3 -m pip install ruff==0.17.6
 find src scripts tests -name '*.py' -print0 | xargs -0 python3 -m py_compile
-ruff check --select E9,F63,F7,F82 src scripts tests
+ruff check src scripts tests
 
 # CPU unit tests (matches CI python-test)
 python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch

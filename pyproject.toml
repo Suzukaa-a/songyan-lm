@@ -32,5 +32,11 @@ test = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E9", "F", "B033"]
+
 [tool.pytest.ini_options]
 pythonpath = [".", "src", "scripts"]
