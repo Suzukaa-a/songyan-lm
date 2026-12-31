@@ -1,4 +1,6 @@
 #include "../src/quantized.h"
+#include "../src/ctc_prefix.h"
+#include "../src/mobile_features.h"
 #include "../src/mobile_internal.h"
 #include "../src/speech_utf8.h"
 #include "../src/english_numerals.h"
@@ -590,7 +592,171 @@ static bool check_speech_route() {
          !RecordingChoice().accept(2,2,SYM_EOS,"");
 }
 
+static bool check_ctc_prepare_if_needed() {
+  constexpr uint32_t dim = 64, vocab = 37, tile_size = 24, frames = 55;
+  constexpr uint32_t expected_tiles = (frames + tile_size - 1) / tile_size;
+
+  // Reference two-pass implementation matching original CtcGuide::needs_retry + prepare.
+  auto reference_two_pass = [&](uint32_t n, size_t words, auto&& project,
+                                std::vector<float>& ref_norm, std::vector<float>& ref_blank) {
+    std::vector<float> tile(size_t(tile_size) * vocab);
+    uint32_t last = 0;
+    size_t count = 0;
+    bool retry = false;
+    for (uint32_t i = 0; i < n && !retry; i += tile_size) {
+      const uint32_t width = std::min(n - i, tile_size);
+      project(i, tile.data(), width);
+      for (uint32_t j = 0; j < width; ++j) {
+        const auto* row = tile.data() + size_t(j) * vocab;
+        const auto word = uint32_t(std::max_element(row, row + vocab) - row);
+        if (word && word != last && 5 * words < 4 * (++count)) {
+          retry = true;
+          break;
+        }
+        last = word;
+      }
+    }
+    ref_norm.resize(n);
+    ref_blank.resize(n);
+    for (uint32_t i = 0; i < n; i += tile_size) {
+      const uint32_t width = std::min(n - i, tile_size);
+      project(i, tile.data(), width);
+      for (uint32_t j = 0; j < width; ++j) {
+        const auto* row = tile.data() + size_t(j) * vocab;
+        const float peak = *std::max_element(row, row + vocab);
+        float sum = 0.f;
+        for (uint32_t z = 0; z < vocab; ++z) sum += std::exp(row[z] - peak);
+        ref_norm[i + j] = peak + std::log(sum);
+        ref_blank[i + j] = row[0] - ref_norm[i + j];
+      }
+    }
+    return retry;
+  };
+
+  // 1. Real quantized int4 Linear::apply across multiple tiles (including partial tail).
+  {
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<float> unit(-1.f, 1.f);
+    std::vector<uint8_t> data(vocab * dim / 2);
+    std::vector<uint16_t> scales(vocab * dim / 32);
+    std::vector<float> bias(vocab), memory(frames * dim);
+    for (auto& v : data) v = uint8_t(gen());
+    for (auto& s : scales) s = 0x2000 + gen() % 0x1800;
+    for (auto& b : bias) b = unit(gen);
+    for (auto& x : memory) x = unit(gen);
+
+    mobile::features::Linear head{
+        QMatrix{data.data(), {nullptr}, scales.data(), vocab, dim, 32, true},
+        bias.data(),
+    };
+    QuantScratch scratch;
+    auto run_linear = [&](uint32_t offset, float* dst, uint32_t width) {
+      head.apply(scratch, memory.data() + size_t(offset) * dim, dst, width);
+    };
+
+    for (size_t words : {size_t(0), size_t(5), size_t(40), size_t(100)}) {
+      std::vector<float> ref_norm, ref_blank;
+      const bool expected_retry = reference_two_pass(frames, words, run_linear, ref_norm, ref_blank);
+
+      std::vector<float> tile(size_t(tile_size) * vocab), norm(frames), blank(frames);
+      uint32_t proj_calls = 0, interrupt_calls = 0;
+      const bool got_retry = mobile::ctc::prepare_if_needed(
+          frames, tile_size, vocab, words,
+          [&] { ++interrupt_calls; },
+          [&](uint32_t offset, float* dst, uint32_t width) {
+            ++proj_calls;
+            run_linear(offset, dst, width);
+          },
+          tile.data(), norm.data(), blank.data());
+      if (got_retry != expected_retry) return false;
+      if (proj_calls != expected_tiles || interrupt_calls != expected_tiles) return false;
+      if (!std::equal(ref_norm.begin(), ref_norm.end(), norm.begin())) return false;
+      if (!std::equal(ref_blank.begin(), ref_blank.end(), blank.begin())) return false;
+    }
+  }
+
+  // 2. Cross-tile CTC collapsing: same label across tile boundary vs separated by blank.
+  {
+    std::vector<uint32_t> peaks(frames, 0);
+    // Tile 0: tokens 5, 6, and 7 continuing across tile 0->1 boundary (frames 23, 24).
+    peaks[0] = 5;
+    peaks[1] = 5;
+    peaks[5] = 6;
+    peaks[23] = 7;
+    peaks[24] = 7;  // Must collapse with frame 23 -> still count 3.
+    peaks[25] = 0;  // Blank resets last.
+    peaks[26] = 7;  // Repeat after blank -> count 4.
+    // Blank at end of tile 1 (frame 47 = 0) followed by token at start of tile 2 (frame 48 = 7).
+    peaks[47] = 0;
+    peaks[48] = 7;  // Count 5.
+    // Total collapsed non-blank tokens = 5.
+    // 5 * words < 4 * 5 = 20 => retry iff words <= 3; words == 4 gives 20 < 20 (false).
+    auto synth = [&](uint32_t offset, float* dst, uint32_t width) {
+      for (uint32_t j = 0; j < width; ++j) {
+        auto* row = dst + size_t(j) * vocab;
+        for (uint32_t z = 0; z < vocab; ++z) row[z] = -2.f + 0.01f * float((offset + j + z) % 13);
+        row[peaks[offset + j]] = 3.5f;
+      }
+    };
+    for (size_t words : {size_t(3), size_t(4)}) {
+      std::vector<float> ref_norm, ref_blank;
+      const bool expected_retry = reference_two_pass(frames, words, synth, ref_norm, ref_blank);
+      if (expected_retry != (words == 3)) return false;
+
+      std::vector<float> tile(size_t(tile_size) * vocab), norm(frames), blank(frames);
+      uint32_t proj_calls = 0;
+      const bool got_retry = mobile::ctc::prepare_if_needed(
+          frames, tile_size, vocab, words, [] {},
+          [&](uint32_t offset, float* dst, uint32_t width) {
+            ++proj_calls;
+            synth(offset, dst, width);
+          },
+          tile.data(), norm.data(), blank.data());
+      if (got_retry != expected_retry || proj_calls != expected_tiles) return false;
+      if (!std::equal(ref_norm.begin(), ref_norm.end(), norm.begin())) return false;
+      if (!std::equal(ref_blank.begin(), ref_blank.end(), blank.begin())) return false;
+    }
+  }
+
+  // 3. Zero frames and interrupt cancellation before projecting the second tile.
+  {
+    std::vector<float> tile(size_t(tile_size) * vocab);
+    uint32_t proj_calls = 0, interrupt_calls = 0;
+    if (mobile::ctc::prepare_if_needed(
+            0, tile_size, vocab, 0,
+            [&] { ++interrupt_calls; },
+            [&](uint32_t, float*, uint32_t) { ++proj_calls; },
+            tile.data(), nullptr, nullptr))
+      return false;
+    if (proj_calls != 0 || interrupt_calls != 0) return false;
+
+    std::vector<float> norm(frames), blank(frames);
+    bool caught = false;
+    try {
+      mobile::ctc::prepare_if_needed(
+          frames, tile_size, vocab, 0,
+          [&] {
+            if (++interrupt_calls == 2) throw 1;
+          },
+          [&](uint32_t, float* dst, uint32_t width) {
+            ++proj_calls;
+            std::fill_n(dst, size_t(width) * vocab, 0.f);
+          },
+          tile.data(), norm.data(), blank.data());
+    } catch (int) {
+      caught = true;
+    }
+    if (!caught || proj_calls != 1 || interrupt_calls != 2) return false;
+  }
+
+  return true;
+}
+
 int main() {
+  if (!check_ctc_prepare_if_needed()) {
+    std::fprintf(stderr, "Fused CTC retry/prepare check failed\n");
+    return 1;
+  }
   if (!check_repeat_recovery()) return 1;
   if (!check_english_projection<8>() || !check_english_projection<16>()) return 1;
   if (!check_projection_delta<32>() || !check_projection_delta<5120>()) return 1;

@@ -883,28 +883,16 @@ struct CtcGuide {
     return false;
   }
 
-  bool needs_retry(size_t words, SpeechInterrupt interrupt) {
-    size_t count = 0;
-    return greedy(interrupt,[&](uint32_t) { return 5*words < 4*(++count); });
-  }
-
-  void prepare(SpeechInterrupt interrupt) {
+  bool prepare_if_needed(size_t words, SpeechInterrupt interrupt) {
     normalizers.resize(frames);
     blank.resize(frames);
     Floats tile(TILE*VOCAB);
-    for (uint32_t i=0; i<frames; i+=TILE) {
-      interrupt();
-      const uint32_t width = std::min(frames-i,TILE);
-      projection.apply(scratch,memory+size_t(i)*D,tile.data(),width);
-      for (uint32_t j=0; j<width; ++j) {
-        const auto* row = tile.data()+j*VOCAB;
-        const float peak = *std::max_element(row,row+VOCAB);
-        float sum = 0;
-        for (uint32_t z=0; z<VOCAB; ++z) sum += std::exp(row[z]-peak);
-        normalizers[i+j] = peak + std::log(sum);
-        blank[i+j] = row[0] - normalizers[i+j];
-      }
-    }
+    return ctc::prepare_if_needed(
+        frames, TILE, VOCAB, words, interrupt,
+        [&](uint32_t offset, float* dst, uint32_t width) {
+          projection.apply(scratch, memory + size_t(offset)*D, dst, width);
+        },
+        tile.data(), normalizers.data(), blank.data());
   }
 
   void expand(const Path& parent, uint32_t slot, uint32_t beam, float* scores,
@@ -1604,8 +1592,7 @@ struct sym_aed {
     };
     if (check && path.done && !path.stalled && han_only(path)) {
       songyan::mobile::aed::CtcGuide guide(*recovery,q,memory.data(),n);
-      if (guide.needs_retry(path.tokens.size(),interrupt)) {
-        guide.prepare(interrupt);
+      if (guide.prepare_if_needed(path.tokens.size(),interrupt)) {
         songyan::mobile::aed::Decoder::FinalChoices trial;
         auto longer = active.run<songyan::SpeechQ4G32>(
             q,memory,n,beam,adapt,can_split,interrupt,review ? &trial : nullptr,true,&guide);

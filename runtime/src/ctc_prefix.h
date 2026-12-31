@@ -2,11 +2,45 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <vector>
 
 namespace songyan::mobile::ctc {
+
+// Compute per-frame log normalizers and blank log-probabilities while counting
+// collapsed non-blank greedy tokens in a single tiled projection pass.
+template<class Interrupt, class Project>
+bool prepare_if_needed(uint32_t frames, uint32_t tile_size, uint32_t vocab,
+                       size_t words, Interrupt interrupt, Project project,
+                       float* tile, float* normalizers, float* blank) {
+  uint32_t last = 0;
+  size_t count = 0;
+  bool retry = false;
+  for (uint32_t i = 0; i < frames; i += tile_size) {
+    interrupt();
+    const uint32_t width = std::min(frames - i, tile_size);
+    project(i, tile, width);
+    for (uint32_t j = 0; j < width; ++j) {
+      const auto* row = tile + size_t(j) * vocab;
+      const auto* best = std::max_element(row, row + vocab);
+      const uint32_t word = uint32_t(best - row);
+      const float peak = *best;
+      float sum = 0;
+      for (uint32_t z = 0; z < vocab; ++z) sum += std::exp(row[z] - peak);
+      normalizers[i + j] = peak + std::log(sum);
+      blank[i + j] = row[0] - normalizers[i + j];
+      // Keep the previous label across tiles. A blank allows a repeat.
+      if (!retry) {
+        if (word && word != last && 5 * words < 4 * (++count)) retry = true;
+        last = word;
+      }
+    }
+  }
+  return retry;
+}
 
 // Prefix probability counts all alignments starting with these tokens.
 // Ending a sentence needs the smaller probability of exactly these tokens.
