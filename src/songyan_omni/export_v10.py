@@ -15,7 +15,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
-from typing import Iterable, Optional, Sequence
+from collections.abc import Iterable, Sequence
 import zlib
 
 import numpy as np
@@ -156,7 +156,7 @@ def quantize_group32_int8(tensor: torch.Tensor) -> tuple[np.ndarray, np.ndarray]
 
 def quantize_quest_linear(
     linear: QuESTLinear,
-    bits_override: Optional[int] = None,
+    bits_override: int | None = None,
 ) -> tuple[int, int, np.ndarray, np.ndarray]:
     """Quantize a QuESTLinear identically to QuESTLinear._compute_fake_quant_weight().
 
@@ -278,7 +278,7 @@ class _TensorBuilder:
         else:
             raise ValueError(f"Unsupported matrix dtype_mode: {dtype_mode}")
 
-    def add_quest(self, name: str, linear: QuESTLinear, bits_override: Optional[int] = None) -> None:
+    def add_quest(self, name: str, linear: QuESTLinear, bits_override: int | None = None) -> None:
         dtype, tflags, packed, scales = quantize_quest_linear(linear, bits_override=bits_override)
         rows, cols = linear.weight.shape
         self.add_raw(name, dtype, tflags, rows, cols, packed.tobytes(), scales.tobytes())
@@ -301,7 +301,7 @@ class _TensorBuilder:
         )
         self.add_fp32(f"{prefix}.alphas", alphas)
 
-    def add_swiglu(self, prefix: str, ffn: SwiGLUFFN, bits_override: Optional[int] = None) -> None:
+    def add_swiglu(self, prefix: str, ffn: SwiGLUFFN, bits_override: int | None = None) -> None:
         self.add_quest(f"{prefix}.w_gate", ffn.w_gate, bits_override=bits_override)
         self.add_quest(f"{prefix}.w_up", ffn.w_up, bits_override=bits_override)
         self.add_quest(f"{prefix}.w_down", ffn.w_down, bits_override=bits_override)
@@ -381,7 +381,7 @@ def _pack_pack_tensors(
     prefix: str,
     engram_table_dtype: str = "q8_row",
     engram_proj_dtype: str = "f16",
-    bits_override: Optional[int] = None,
+    bits_override: int | None = None,
 ) -> None:
     cfg = model.cfg
     for l_idx, layer in enumerate(model.layers):
@@ -430,7 +430,7 @@ def export_sybase(
     embed_dtype: str = "q8_row",
     engram_table_dtype: str = "q8_row",
     engram_proj_dtype: str = "f16",
-    bits_override: Optional[int] = None,
+    bits_override: int | None = None,
     arch_salt: bytes = b"",
 ) -> dict[str, object]:
     """Export frozen SongyanOmniV10 base backbone (+ optional embedded packs + tokenizer) to .sybase."""
@@ -570,10 +570,10 @@ def export_sypack(
     pack_name: str,
     out_path: str | Path,
     *,
-    base_arch_hash: Optional[bytes] = None,
+    base_arch_hash: bytes | None = None,
     engram_table_dtype: str = "q8_row",
     engram_proj_dtype: str = "f16",
-    bits_override: Optional[int] = None,
+    bits_override: int | None = None,
     sygr_blob: bytes = b"",
     arch_salt: bytes = b"",
 ) -> dict[str, object]:
@@ -670,9 +670,9 @@ def export_syasr(
     model: SongyanOmniV10,
     out_path: str | Path,
     *,
-    base_arch_hash: Optional[bytes] = None,
+    base_arch_hash: bytes | None = None,
     projector_dtype: str = "f16",
-    bits_override: Optional[int] = None,
+    bits_override: int | None = None,
     arch_salt: bytes = b"",
 ) -> dict[str, object]:
     """Export Speech Adapter (Multi-Layer Fusion + MoE Projector + 25Hz Aux-CTC) & per-layer speech_ffn to .syasr."""
@@ -825,13 +825,13 @@ def export_v10_bundle(
     out_dir: str | Path,
     *,
     embedded_packs: Sequence[str] = (),
-    standalone_packs: Optional[Sequence[str]] = None,
+    standalone_packs: Sequence[str] | None = None,
     export_speech: bool = True,
     embed_dtype: str = "q8_row",
     engram_table_dtype: str = "q8_row",
     engram_proj_dtype: str = "f16",
     projector_dtype: str = "f16",
-    bits_override: Optional[int] = None,
+    bits_override: int | None = None,
 ) -> dict[str, object]:
     """Export a complete v10 artifact bundle (.sybase + .sypack files + optional .syasr)."""
     out = Path(out_dir)

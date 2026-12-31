@@ -14,7 +14,7 @@ import re
 import shutil
 import subprocess
 import unicodedata
-from typing import Sequence
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -443,7 +443,7 @@ class VerifiedPhoneticViterbi:
         self.max_word_len = max_word_len
 
     @classmethod
-    def from_tsv(cls, path: str | Path, valid_syllables: frozenset[str]) -> "VerifiedPhoneticViterbi":
+    def from_tsv(cls, path: str | Path, valid_syllables: frozenset[str]) -> VerifiedPhoneticViterbi:
         word_syls: dict[str, tuple[tuple[str, ...], float]] = {}
         max_len = 1
         p = Path(path)

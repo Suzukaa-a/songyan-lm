@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-from typing import Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
 # Exact fixed vocabulary boundaries (Day-1 locked)
 VOCAB_SIZE = 24_576
@@ -675,7 +675,7 @@ class SongyanUnifiedTokenizer:
         p.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "SongyanUnifiedTokenizer":
+    def load(cls, path: str | Path) -> SongyanUnifiedTokenizer:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         id_to_bytes = [bytes.fromhex(h) for h in data["tokens_hex"]]
         return cls(id_to_bytes, piece_costs=data.get("piece_costs"), mixed_text=data.get("version") == 12,
