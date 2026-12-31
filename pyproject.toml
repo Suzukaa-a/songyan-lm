@@ -21,6 +21,13 @@ train = [
     "tqdm>=4.66",
     "pypinyin>=0.51",
 ]
+test = [
+    "pytest>=8.0",
+    "soundfile>=0.12",
+    "pyarrow>=15.0",
+    "pypinyin>=0.51",
+    "requests>=2.31",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -30,3 +37,6 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E9", "F", "B033"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src", "scripts"]

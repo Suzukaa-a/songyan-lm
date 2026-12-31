@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 import torch
 
 from songyan_omni.aligned import speech_answer, supported_text_rows
@@ -12,6 +13,10 @@ from songyan_omni.tokenizer import BYTE_OFFSET, EOS_ID, SongyanUnifiedTokenizer
 from songyan_omni.unified_batches import collate_text, keyboard_prompt
 
 TOKENIZER = Path(__file__).parents[1] / "artifacts" / "v10" / "tokenizer_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
 
 
 def test_offset_overlap_and_unlicensed_cantonese():
@@ -41,6 +46,7 @@ def test_speech_metrics_distinguish_split_utterance_and_token_weighting():
     assert cmn["pooled_token_mer_pct"] == 100/6
 
 
+@requires_tokenizer_v10
 def test_keystrokes_have_no_clean_hint_or_prompt_loss():
     tok = SongyanUnifiedTokenizer.load(TOKENIZER)
     prompts = [keyboard_prompt(tok, layout, "nhao") for layout in ("full_pinyin", "flypy")]
@@ -54,6 +60,7 @@ def test_keystrokes_have_no_clean_hint_or_prompt_loss():
     assert tok.decode(speech_answer(tok, "yue", "買嘢")) == "買嘢"
 
 
+@requires_tokenizer_v10
 def test_pruning_preserves_invalid_utf8_fragments_as_distinct_byte_tokens():
     tok = SongyanUnifiedTokenizer.load(TOKENIZER)
 
@@ -146,6 +153,7 @@ def test_balancing_and_distillation_ignore_padding():
     assert s.grad[1].count_nonzero() == 0
 
 
+@requires_tokenizer_v10
 def test_pronunciation_targets_share_ime_units_keep_latin_and_train_on_silence(tmp_path):
     import gzip
 
@@ -225,6 +233,7 @@ def test_correction_prefers_nearby_keys_and_receives_no_typo_hint(monkeypatch):
 
 
 
+@requires_tokenizer_v10
 def test_beam_reuses_the_correct_prefix_with_mixed_lengths_and_audio():
     from songyan_omni.beam import CachedBeam, beam_search
     from songyan_omni.mobile import MobileModel
@@ -267,6 +276,7 @@ def test_ctc_keeps_repeated_syllables_separated_by_blanks(monkeypatch):
 
 
 
+@requires_tokenizer_v10
 def test_independent_spelling_head_learns_without_updating_the_keyboard():
     from songyan_omni.mobile import MobileModel
 
@@ -288,6 +298,7 @@ def test_independent_spelling_head_learns_without_updating_the_keyboard():
 
 
 
+@requires_tokenizer_v10
 def test_fixed_cache_reuses_storage_across_recordings_and_different_batch_sizes():
     from songyan_omni.greedy import CachedGreedy
     from songyan_omni.mobile import MobileModel
@@ -418,6 +429,7 @@ def test_spelling_cost_can_restore_a_second_ranked_candidate_without_a_language_
     assert rescore(beam, [float("inf"), float("inf")], .1) == "开"
 
 
+@requires_tokenizer_v10
 def test_reference_alignment_distinguishes_recurrence_and_keeps_ctc_blank_rule():
     import itertools
     from songyan_omni.acoustic_alignment import align_frames, symbol_ranges
@@ -449,6 +461,7 @@ def test_reference_alignment_distinguishes_recurrence_and_keeps_ctc_blank_rule()
         torch.testing.assert_close(centers[i], pos/denom, rtol=1.e-4, atol=1.e-4)
 
 
+@requires_tokenizer_v10
 def test_shared_wordpieces_keep_typed_keys_and_speech_lossless(tmp_path):
     from songyan_omni.tokenizer import CHAR_START, PHONETIC_START
     from songyan_omni.unified_batches import recode_example
@@ -516,6 +529,7 @@ def test_sparse_upcycling_preserves_dense_start_and_selected_experts():
     torch.testing.assert_close(moe.eval()(x), sparse)
 
 
+@requires_tokenizer_v10
 def test_missing_speech_piece_recovers_boundaries_without_changing_transcript():
     from songyan_omni.resegmentation import PieceRecovery
     from songyan_omni.tokenizer import CHAR_START, PHONETIC_START
@@ -614,6 +628,7 @@ def test_spelling_learns_omitted_pieces_without_training_on_speech_headers():
     torch.testing.assert_close(loss, spelling_loss(scores, labels, scales, weights, valid))
 
 
+@requires_tokenizer_v10
 def test_repeated_prefix_is_context_only_and_keeps_utf8_and_the_next_label():
     import random
     from songyan_omni.resegmentation import PieceRecovery
@@ -631,6 +646,7 @@ def test_repeated_prefix_is_context_only_and_keeps_utf8_and_the_next_label():
 
 
 
+@requires_tokenizer_v10
 def test_retiring_pieces_preserves_transcripts_and_reaches_the_static_tokenizer():
     from types import SimpleNamespace
 
@@ -752,6 +768,7 @@ def test_wrong_teacher_and_nonmatching_positions_keep_the_label_gradient():
 
 
 
+@requires_tokenizer_v10
 def test_language_routing_uses_both_sides_of_a_switch_and_never_crosses_rows():
     from songyan_omni.language_routing import language_targets, token_languages
 
@@ -765,6 +782,7 @@ def test_language_routing_uses_both_sides_of_a_switch_and_never_crosses_rows():
     assert soft.tolist() == [[1., 0., 0.], [0., 0., 0.], [.5, .5, 0.], [0., 0., 1.], [0., 0., 0.]]
 
 
+@requires_tokenizer_v10
 def test_specialized_pairs_learn_without_exposing_the_next_token_to_inference():
     from songyan_omni.language_routing import LanguageRouting, assign_pairs
     from songyan_omni.unified_moe import FineGrainedMoE
@@ -786,6 +804,7 @@ def test_specialized_pairs_learn_without_exposing_the_next_token_to_inference():
 
 
 
+@requires_tokenizer_v10
 def test_shared_sound_forecast_handles_word_boundaries_and_contextual_pronunciation():
     from songyan_omni.forecast import PronunciationForecast
     from songyan_omni.pronunciation import Pronunciation
@@ -877,6 +896,7 @@ def test_joint_expert_balance_matches_a_single_batch_in_both_orders():
     torch.testing.assert_close(train_step([typing, speech]), expected)
 
 
+@requires_tokenizer_v10
 def test_adaptive_gate_is_neutral_at_insertion_and_uses_no_reference_when_decoding():
     from songyan_omni.language_routing import LanguageSupervision
 
@@ -1043,6 +1063,7 @@ def test_acoustic_experts_start_neutral_and_do_not_change_standalone_keyboard():
     torch.testing.assert_close(net(ids)["logits"], text)
 
 
+@requires_tokenizer_v10
 def test_shared_homophones_follow_the_input_language_and_skip_ambiguous_readings(tmp_path):
     import gzip
     from songyan_omni.pronunciation import HomophoneLoss, Pronunciation
@@ -1149,6 +1170,7 @@ def test_speech_competitors_drop_equivalent_and_duplicate_spellings():
     assert competitors(record, paths) == [("帮我试一下 APP！", 1/6)]
 
 
+@requires_tokenizer_v10
 def test_paired_keyboard_keeps_whole_transcripts_and_covers_final_and_double_typos():
     from scripts.build_typo_benchmark import QWERTY_NEIGHBORS, syllable_to_flypy
     from songyan_omni.paired_keys import PairedKeys
@@ -1241,6 +1263,7 @@ def test_attention_updates_fold_into_the_same_keyboard_and_audio_predictions():
         torch.testing.assert_close(read(exported), after, rtol=1e-4, atol=1e-5)
 
 
+@requires_tokenizer_v10
 def test_unfinished_byte_sequences_do_not_displace_real_keyboard_candidates(tmp_path):
     import gzip
     from scripts.eval_unified_correction import add_proposals, assemble
@@ -1259,6 +1282,7 @@ def test_unfinished_byte_sequences_do_not_displace_real_keyboard_candidates(tmp_
     assert [p["text"] for p in row["proposals"]] == ["快递", "会计"]
 
 
+@requires_tokenizer_v10
 def test_acoustic_word_does_not_change_how_ime_keys_are_split(tmp_path):
     from songyan_omni.acoustic_vocabulary import collapse_path, fit_vocabulary, readout_rows, source_pieces
 
@@ -1280,6 +1304,7 @@ def test_acoustic_word_does_not_change_how_ime_keys_are_split(tmp_path):
     assert new.decode(new.encode("改改 review")) == "改改 review"
 
 
+@requires_tokenizer_v10
 def test_speech_refinement_keeps_original_logits_until_trained_and_learns_a_switch():
     from songyan_omni.ctc_refinement import SpeechRefiner, correction_loss, frame_targets
     from songyan_omni.mobile import MobileModel
@@ -1460,6 +1485,7 @@ def test_ctc_duplicate_paths_can_change_which_word_needs_correction():
     assert [(word, cost) for word, _, cost in pairs[0]] == [("小 me", 1), ("小米", 0)]
 
 
+@requires_tokenizer_v10
 def test_ctc_shared_update_matches_folded_keyboard_without_audio():
     from songyan_omni.ctc_ranking import merge_keyboard, shared_updates
     from songyan_omni.mobile import MobileModel
@@ -1507,6 +1533,7 @@ def test_calibration_excludes_sentences_too_long_for_the_recording():
     assert not usable_duration("周末如果不下雨我们一起去看看家附近新开的那家书店吧", "cmn", 1.8)
 
 
+@requires_tokenizer_v10
 def test_audio_verifier_starts_at_keyboard_score_and_does_not_learn_from_wrong_teacher():
     import numpy as np
     from eval_unified_typing import rank
@@ -1534,6 +1561,7 @@ def test_audio_verifier_starts_at_keyboard_score_and_does_not_learn_from_wrong_t
     assert scores.grad[0] < 0 < scores.grad[1]
 
 
+@requires_tokenizer_v10
 def test_segment_boundaries_match_repeated_words_and_blank_paths():
     from songyan_omni.segment_choices import spans
 
@@ -1847,6 +1875,7 @@ def test_restore_training_narration_keeps_the_original_validation_set(tmp_path):
         "en": .2, "cmn": .3, "narrated_en": .2, "narrated_cmn": .3}
 
 
+@requires_tokenizer_v10
 def test_speech_alphabet_preserves_word_boundaries_and_key_ids(tmp_path):
     import numpy as np
     from songyan_omni.aed_transfer import printable_symbols, union_table
@@ -1865,6 +1894,7 @@ def test_speech_alphabet_preserves_word_boundaries_and_key_ids(tmp_path):
     assert tok.encode_keys("zhongoutputnew") == original.encode_keys("zhongoutputnew")
 
 
+@requires_tokenizer_v10
 def test_acoustic_transfer_reads_the_past_without_a_teacher_at_inference():
     from songyan_omni.aed_transfer import AedStudent, Timing, time_distribution
     from songyan_omni.mobile import MobileModel
@@ -1905,6 +1935,7 @@ def test_acoustic_transfer_reads_the_past_without_a_teacher_at_inference():
 
 
 
+@requires_tokenizer_v10
 def test_projected_speech_preserves_typed_output_and_incremental_audio_logits():
     from songyan_omni.mobile import MobileModel
     from songyan_omni.speech_projection import ReducedDecoder
@@ -2045,6 +2076,7 @@ def test_audiobooks_preserve_samples_and_break_at_excluded_sentences(tmp_path):
         np.testing.assert_array_equal(read_record(tmp_path,record),expected/32768.)
 
 
+@requires_tokenizer_v10
 def test_intermediate_reading_marks_switches_without_changing_keyboard_labels(tmp_path):
     import gzip
     from songyan_omni.depth_training import SwitchPronunciation
@@ -2074,6 +2106,7 @@ def test_intermediate_reading_marks_switches_without_changing_keyboard_labels(tm
 
 
 
+@requires_tokenizer_v10
 def test_acoustic_replay_decodes_the_original_target_before_selecting_donors(tmp_path):
     import json
     import numpy as np

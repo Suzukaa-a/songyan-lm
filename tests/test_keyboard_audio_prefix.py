@@ -1,6 +1,7 @@
 """Keep the acoustic prefix aligned between training and incremental speech recognition."""
 from pathlib import Path
 
+import pytest
 import torch
 
 from songyan_omni.ctc_ranking import shared_updates
@@ -9,7 +10,14 @@ from songyan_omni.tokenizer import SongyanUnifiedTokenizer
 from songyan_omni.unified_moe import UnifiedMoEConfig
 from train_keyboard_audio_prefix import SpeechPrefix, embed_audio
 
+TOKENIZER_V10 = Path(__file__).resolve().parents[1] / "artifacts" / "v10" / "tokenizer_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER_V10.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
 
+
+@requires_tokenizer_v10
 def test_first_word_uses_only_the_live_audio_and_matches_training():
     torch.manual_seed(723)
     tok = SongyanUnifiedTokenizer.load(Path(__file__).resolve().parents[1]/"artifacts/v10/tokenizer_v10.json")

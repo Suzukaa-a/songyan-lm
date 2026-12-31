@@ -1,8 +1,17 @@
 """Exercise unequal speech clocks, spike shifts and unreliable transcripts."""
 
+from pathlib import Path
+
+import pytest
 import torch
 
 from songyan_omni.english_distillation import aligned_states, posterior_loss
+
+TOKENIZER_V10 = Path(__file__).parents[1] / "artifacts" / "v10" / "tokenizer_v10.json"
+requires_tokenizer_v10 = pytest.mark.skipif(
+    not TOKENIZER_V10.exists(),
+    reason="requires gitignored artifacts/v10/tokenizer_v10.json",
+)
 
 
 def test_english_transfer_matches_time_without_stretching_padded_items():
@@ -146,6 +155,7 @@ def test_english_frozen_speech_matches_the_exported_nibbles_and_row_scales():
     torch.testing.assert_close(mobile_weight(x,4),unpacked.view_as(x),atol=0.,rtol=0.)
 
 
+@requires_tokenizer_v10
 def test_rare_speech_pieces_reach_the_keyboard_without_a_second_text_vocabulary():
     from collections import Counter
     from pathlib import Path
