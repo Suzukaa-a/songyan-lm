@@ -9,7 +9,7 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 import contextlib
-from dataclasses import asdict, replace
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -21,14 +21,12 @@ import shutil
 import sys
 import tarfile
 import threading
-import time
 from typing import Any
 from collections.abc import Callable, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from songyan_omni.config import SongyanOmniConfig
 from songyan_omni.data_utils import (
@@ -44,7 +42,6 @@ from songyan_omni.eval_isolator import (
     uses_qwen_asr_transcript,
 )
 from songyan_omni.model import QuESTLinear, SongyanOmniV10
-from songyan_omni.tokenizer import VOCAB_SIZE
 
 # ---------------------------------------------------------------------------
 # 1. LR Schedule, FP32 Parameter Hygiene, Atomic Checkpointing & Overfit Guard

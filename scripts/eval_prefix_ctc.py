@@ -15,7 +15,6 @@ import torch
 
 from eval_ctc_refinement import write_predictions
 from songyan_omni.acoustic_vocabulary import collapse_path
-from songyan_omni.frame_route import reweight
 from songyan_omni.golden import load_clips, load_switch_panel
 from songyan_omni.spoken_prefix import SpeechSequence, greedy_path
 from train_deliberation import load_models

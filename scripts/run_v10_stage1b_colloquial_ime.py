@@ -62,7 +62,6 @@ from run_v10_stage1_pretrain import (
     make_stage1_config,
     start_prefetch_stream,
 )
-from songyan_omni.config import SongyanOmniConfig
 from songyan_omni.data_utils import (
     VerifiedPhoneticViterbi,
     cjk_char_ratio,

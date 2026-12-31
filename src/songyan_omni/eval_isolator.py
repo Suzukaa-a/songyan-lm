@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 
 # Upstream license penetration audit blacklist (NEVER allowed in any training or distillation split)
 TRAINING_BLACKLIST_SUBSTRINGS: tuple[str, ...] = (

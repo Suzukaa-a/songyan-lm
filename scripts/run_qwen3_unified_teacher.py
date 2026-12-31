@@ -71,7 +71,6 @@ from songyan_omni.train_utils import (
     cosine_warmup_lr_scale,
     extract_encoder_taps,
     load_causal_aut_encoder,
-    set_encoder_trainable,
 )
 
 _IME_PROBES: tuple[tuple[str, str, str], ...] = (

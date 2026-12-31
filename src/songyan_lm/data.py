@@ -175,16 +175,6 @@ def _extract_lccc(r: dict) -> str:
     return str(dlg or "").replace(" ", "")
 
 
-def _extract_cwt2(r: dict) -> str:
-    q = r.get("quality_score")
-    if isinstance(q, (int, float)) and q < 0.6:
-        return ""
-    tox = r.get("toxicity")
-    if isinstance(tox, (int, float)) and tox > 0.3:
-        return ""
-    return str(r.get("text", "") or "")[:2000]
-
-
 def _extract_wildchat(r: dict) -> str:
     lang = r.get("language")
     if lang and lang != "Chinese":

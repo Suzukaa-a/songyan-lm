@@ -40,7 +40,6 @@ from pathlib import Path
 import queue
 import random
 import re
-import shutil
 import sys
 import threading
 import time
@@ -76,7 +75,6 @@ from songyan_omni.tokenizer import (
     ASCII_START,
     BOS_ID,
     CHAR_START,
-    EOS_ID,
     IME_HZ_ID,
     IME_JP_ID,
     PAD_ID,

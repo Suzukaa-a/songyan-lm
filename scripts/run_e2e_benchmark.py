@@ -16,7 +16,6 @@ Usage:
 Release builds, which this script always uses.
 """
 import argparse
-import shutil
 import subprocess
 import sys
 from pathlib import Path

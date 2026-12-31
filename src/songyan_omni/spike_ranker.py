@@ -44,7 +44,6 @@ def aligned_supervision(speech, raw, lengths, seq, data, languages):
     values = speech.equivalent.merge(raw)
     post, gather, positions = pronunciation_posterior(values, lengths, seq)
     row, t = data["row"], data["time"]
-    classes = speech.equivalent
     ids = data["groups"]
     matched = (ids[:, :, None] == gather[row, None, :])
     matched[:, :, 0] = False

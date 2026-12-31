@@ -29,7 +29,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from .config import SongyanOmniConfig
-from .tokenizer import AUDIO_END_ID, AUDIO_START_ID, BOS_ID, BYTE_OFFSET, CTC_BLANK_ID, PHONETIC_START
+from .tokenizer import AUDIO_END_ID, AUDIO_START_ID, BOS_ID, BYTE_OFFSET, PHONETIC_START
 
 
 _CE_Z_CHUNK_COMPILED = None

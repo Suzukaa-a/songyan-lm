@@ -30,7 +30,6 @@ import argparse
 from collections import defaultdict
 from dataclasses import asdict
 import json
-import math
 from pathlib import Path
 import queue
 import random
@@ -48,14 +47,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from run_v10_stage1_pretrain import infer_token_lang_targets, make_stage1_config
+from run_v10_stage1_pretrain import make_stage1_config
 from run_v10_stage1b_colloquial_ime import (
-    STAGE1B_HELD_OUT_VAL,
     _raw_stage1b_stream,
     build_stage1b_val_blocker,
     run_stage1b_validation,
 )
-from songyan_omni.config import SongyanOmniConfig
 from songyan_omni.data_utils import VerifiedPhoneticViterbi, resolve_lexicon_path
 from songyan_omni.eval_isolator import EvalIsolator, normalize_for_isolation
 from songyan_omni.model import GlobalBatchBalanceAccumulator, SongyanOmniV10
@@ -67,9 +64,7 @@ from songyan_omni.tokenizer import (
     EOS_ID,
     IME_CTX_ID,
     IME_HZ_ID,
-    IME_PY_ID,
     PAD_ID,
-    VOCAB_SIZE,
     SongyanUnifiedTokenizer,
 )
 from songyan_omni.train_utils import (
