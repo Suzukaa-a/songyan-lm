@@ -12,6 +12,8 @@
 #include <cstddef>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
 #endif
 #include <chrono>
 #include <limits>
@@ -195,25 +197,71 @@ struct Frontend {
 
   static void convolve(const float* src, uint32_t time, uint32_t width, uint32_t channels,
                        const float* kernel, const float* bias, float* dst) {
-    const uint32_t height = (time-1)/2, bands = (width-1)/2;
+    const uint32_t height = (time - 1) / 2, bands = (width - 1) / 2;
+    const uint32_t rows = 3 * channels, even_stride = bands + 1;
+    // Deinterleave all 3 * channels input rows once per output slice so the
+    // channel loop uses contiguous unit-stride SIMD loads.
+    float even[3 * CHANNELS * (MELS / 2)];
+    float odd[3 * CHANNELS * (MELS / 2)];
     for (uint32_t t = 0; t < height; ++t) {
-      for (uint32_t c = 0; c < CHANNELS; ++c) {
-        auto* row = dst+(t*CHANNELS+c)*bands;
-        std::fill_n(row, bands, bias[c]);
-        for (uint32_t ch = 0; ch < channels; ++ch) {
-          for (uint32_t j = 0; j < 3; ++j) {
-            auto* w = kernel+((c*channels+ch)*3+j)*3;
-            auto* x = src+((2*t+j)*channels+ch)*width;
-            for (uint32_t b = 0; b < bands; ++b)
-              row[b] += w[0]*x[2*b] + w[1]*x[2*b+1] + w[2]*x[2*b+2];
+      for (uint32_t ch = 0; ch < channels; ++ch) {
+        for (uint32_t j = 0; j < 3; ++j) {
+          const auto* x = src + ((2 * t + j) * channels + ch) * width;
+          auto* e = even + (ch * 3 + j) * even_stride;
+          auto* o = odd + (ch * 3 + j) * bands;
+          for (uint32_t b = 0; b < bands; ++b) {
+            e[b] = x[2 * b];
+            o[b] = x[2 * b + 1];
           }
+          e[bands] = x[2 * bands];
+        }
+      }
+      for (uint32_t c = 0; c < CHANNELS; ++c) {
+        auto* row = dst + (t * CHANNELS + c) * bands;
+        std::fill_n(row, bands, bias[c]);
+        for (uint32_t k = 0; k < rows; ++k) {
+          const auto* w = kernel + (c * rows + k) * 3;
+          const auto* e = even + k * even_stride;
+          const auto* o = odd + k * bands;
+          const float w0 = w[0], w1 = w[1], w2 = w[2];
+          uint32_t b = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+          for (; b + 4 <= bands; b += 4) {
+            float32x4_t acc = vld1q_f32(row + b);
+            acc = vfmaq_n_f32(acc, vld1q_f32(e + b), w0);
+            acc = vfmaq_n_f32(acc, vld1q_f32(o + b), w1);
+            acc = vfmaq_n_f32(acc, vld1q_f32(e + b + 1), w2);
+            vst1q_f32(row + b, acc);
+          }
+#elif defined(__AVX2__)
+          const __m256 vw0 = _mm256_set1_ps(w0);
+          const __m256 vw1 = _mm256_set1_ps(w1);
+          const __m256 vw2 = _mm256_set1_ps(w2);
+          for (; b + 8 <= bands; b += 8) {
+            __m256 acc = _mm256_loadu_ps(row + b);
+#if defined(__FMA__) || defined(_MSC_VER)
+            acc = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(e + b), acc);
+            acc = _mm256_fmadd_ps(vw1, _mm256_loadu_ps(o + b), acc);
+            acc = _mm256_fmadd_ps(vw2, _mm256_loadu_ps(e + b + 1), acc);
+#else
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(vw0, _mm256_loadu_ps(e + b)));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(vw1, _mm256_loadu_ps(o + b)));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(vw2, _mm256_loadu_ps(e + b + 1)));
+#endif
+            _mm256_storeu_ps(row + b, acc);
+          }
+#endif
+          for (; b < bands; ++b) row[b] += w0 * e[b] + w1 * o[b] + w2 * e[b + 1];
         }
         for (uint32_t b = 0; b < bands; ++b) row[b] = std::max(0.f, row[b]);
       }
     }
   }
 
-  uint32_t encode(QuantScratch& q, const float* pcm, uint32_t samples, Floats& x) const {
+  static uint32_t features(const float* pcm, uint32_t samples, const float* mean,
+                           const float* isigma, const float* filters, const float* first,
+                           const float* first_bias, const float* second,
+                           const float* second_bias, float* conv) {
     static const auto spectrum = [] {
       features::Spectrum result(true);
       for (auto& value : result.window) value = std::pow(value, .85f);
@@ -221,18 +269,37 @@ struct Frontend {
     }();
     const uint32_t time = 1+(samples-400)/160;
     const uint32_t n = (time+3)/4;
-    // A seven-frame receptive field starts at 4*t. Three first-stage
-    // time slices suffice, independent of the input duration.
-    Floats bands((time+6)*MELS), buffer(3*CHANNELS*39), conv(n*WIDTH*CHANNELS);
-    for (uint32_t t = 0; t < time; ++t) {
-      auto* frame = bands.data()+t*MELS;
-      spectrum.mel(pcm+t*160, filters, frame);
-      for (uint32_t i = 0; i < MELS; ++i) frame[i] = (frame[i]-mean[i])*isigma[i];
-    }
-    for (uint32_t t = 0; t < n; ++t) {
-      convolve(bands.data()+4*t*MELS, 7, MELS, 1, first, first_bias, buffer.data());
-      convolve(buffer.data(), 3, 39, CHANNELS, second, second_bias, conv.data()+t*WIDTH*CHANNELS);
-    }
+    // A seven-frame receptive field starts at 4*t. Each worker keeps a
+    // three-slice rolling buffer and reuses slice 2 as slice 0 on t + 1.
+    Floats bands((time+6)*MELS);
+    parallel_chunks(time, 32, [&](uint32_t begin, uint32_t end) {
+      for (uint32_t t = begin; t < end; ++t) {
+        auto* frame = bands.data()+t*MELS;
+        spectrum.mel(pcm+t*160, filters, frame);
+        for (uint32_t i = 0; i < MELS; ++i) frame[i] = (frame[i]-mean[i])*isigma[i];
+      }
+    });
+    parallel_chunks(n, 16, [&](uint32_t begin, uint32_t end) {
+      constexpr uint32_t SLICE = CHANNELS * 39;
+      float buffer[3 * SLICE];
+      for (uint32_t t = begin; t < end; ++t) {
+        if (t == begin) {
+          convolve(bands.data() + 4 * t * MELS, 7, MELS, 1, first, first_bias, buffer);
+        } else {
+          std::memcpy(buffer, buffer + 2 * SLICE, SLICE * sizeof(float));
+          convolve(bands.data() + (4 * t + 2) * MELS, 5, MELS, 1, first, first_bias, buffer + SLICE);
+        }
+        convolve(buffer, 3, 39, CHANNELS, second, second_bias, conv + t * WIDTH * CHANNELS);
+      }
+    });
+    return n;
+  }
+
+  uint32_t encode(QuantScratch& q, const float* pcm, uint32_t samples, Floats& x) const {
+    const uint32_t time = 1+(samples-400)/160;
+    const uint32_t n = (time+3)/4;
+    Floats conv(n*WIDTH*CHANNELS);
+    features(pcm, samples, mean, isigma, filters, first, first_bias, second, second_bias, conv.data());
     x.resize(n*D);
     projection.apply(q, conv.data(), x.data(), n);
     return n;
@@ -1322,6 +1389,23 @@ struct English {
 };
 
 }  // namespace songyan::mobile::aed
+
+namespace songyan::mobile {
+
+void aed_convolve(const float* src, uint32_t time, uint32_t width, uint32_t channels,
+                  const float* kernel, const float* bias, float* dst) {
+  aed::Frontend::convolve(src, time, width, channels, kernel, bias, dst);
+}
+
+uint32_t aed_frontend_features(const float* pcm, uint32_t samples, const float* mean,
+                               const float* isigma, const float* filters, const float* first,
+                               const float* first_bias, const float* second,
+                               const float* second_bias, float* conv) {
+  return aed::Frontend::features(pcm, samples, mean, isigma, filters, first, first_bias,
+                                 second, second_bias, conv);
+}
+
+}  // namespace songyan::mobile
 
 struct sym_speech_router {
   songyan::mobile::aed::SpeechGate gate;
