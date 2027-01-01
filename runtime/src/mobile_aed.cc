@@ -12,8 +12,6 @@
 #include <cstddef>
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
-#elif defined(__AVX2__)
-#include <immintrin.h>
 #endif
 #include <chrono>
 #include <limits>
@@ -197,61 +195,18 @@ struct Frontend {
 
   static void convolve(const float* src, uint32_t time, uint32_t width, uint32_t channels,
                        const float* kernel, const float* bias, float* dst) {
-    const uint32_t height = (time - 1) / 2, bands = (width - 1) / 2;
-    const uint32_t rows = 3 * channels, even_stride = bands + 1;
-    // Deinterleave all 3 * channels input rows once per output slice so the
-    // channel loop uses contiguous unit-stride SIMD loads.
-    float even[3 * CHANNELS * (MELS / 2)];
-    float odd[3 * CHANNELS * (MELS / 2)];
+    const uint32_t height = (time-1)/2, bands = (width-1)/2;
     for (uint32_t t = 0; t < height; ++t) {
-      for (uint32_t ch = 0; ch < channels; ++ch) {
-        for (uint32_t j = 0; j < 3; ++j) {
-          const auto* x = src + ((2 * t + j) * channels + ch) * width;
-          auto* e = even + (ch * 3 + j) * even_stride;
-          auto* o = odd + (ch * 3 + j) * bands;
-          for (uint32_t b = 0; b < bands; ++b) {
-            e[b] = x[2 * b];
-            o[b] = x[2 * b + 1];
-          }
-          e[bands] = x[2 * bands];
-        }
-      }
       for (uint32_t c = 0; c < CHANNELS; ++c) {
-        auto* row = dst + (t * CHANNELS + c) * bands;
+        auto* row = dst+(t*CHANNELS+c)*bands;
         std::fill_n(row, bands, bias[c]);
-        for (uint32_t k = 0; k < rows; ++k) {
-          const auto* w = kernel + (c * rows + k) * 3;
-          const auto* e = even + k * even_stride;
-          const auto* o = odd + k * bands;
-          const float w0 = w[0], w1 = w[1], w2 = w[2];
-          uint32_t b = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-          for (; b + 4 <= bands; b += 4) {
-            float32x4_t acc = vld1q_f32(row + b);
-            acc = vfmaq_n_f32(acc, vld1q_f32(e + b), w0);
-            acc = vfmaq_n_f32(acc, vld1q_f32(o + b), w1);
-            acc = vfmaq_n_f32(acc, vld1q_f32(e + b + 1), w2);
-            vst1q_f32(row + b, acc);
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+          for (uint32_t j = 0; j < 3; ++j) {
+            auto* w = kernel+((c*channels+ch)*3+j)*3;
+            auto* x = src+((2*t+j)*channels+ch)*width;
+            for (uint32_t b = 0; b < bands; ++b)
+              row[b] += w[0]*x[2*b] + w[1]*x[2*b+1] + w[2]*x[2*b+2];
           }
-#elif defined(__AVX2__)
-          const __m256 vw0 = _mm256_set1_ps(w0);
-          const __m256 vw1 = _mm256_set1_ps(w1);
-          const __m256 vw2 = _mm256_set1_ps(w2);
-          for (; b + 8 <= bands; b += 8) {
-            __m256 acc = _mm256_loadu_ps(row + b);
-#if defined(__FMA__) || defined(_MSC_VER)
-            acc = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(e + b), acc);
-            acc = _mm256_fmadd_ps(vw1, _mm256_loadu_ps(o + b), acc);
-            acc = _mm256_fmadd_ps(vw2, _mm256_loadu_ps(e + b + 1), acc);
-#else
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(vw0, _mm256_loadu_ps(e + b)));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(vw1, _mm256_loadu_ps(o + b)));
-            acc = _mm256_add_ps(acc, _mm256_mul_ps(vw2, _mm256_loadu_ps(e + b + 1)));
-#endif
-            _mm256_storeu_ps(row + b, acc);
-          }
-#endif
-          for (; b < bands; ++b) row[b] += w0 * e[b] + w1 * o[b] + w2 * e[b + 1];
         }
         for (uint32_t b = 0; b < bands; ++b) row[b] = std::max(0.f, row[b]);
       }
