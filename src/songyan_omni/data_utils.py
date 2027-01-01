@@ -11,7 +11,6 @@ import io
 import math
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import unicodedata
 from collections.abc import Sequence
@@ -405,24 +404,6 @@ def encode_opus_16k(wav_16k: np.ndarray, *, bitrate_kbps: int = 24) -> bytes:
         timeout=20,
     )
     return p.stdout
-
-
-def mirror_file_atomic(local_path: Path, local_root: Path, drive_root: Path) -> bool:
-    """Atomically mirror a completed local artifact/shard to Google Drive when mounted."""
-    if not drive_root.parent.parent.is_dir():
-        return False
-    try:
-        rel = local_path.relative_to(local_root)
-    except ValueError:
-        return False
-    if local_root.resolve() == drive_root.resolve():
-        return False
-    dst = drive_root / rel
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    shutil.copy2(local_path, tmp)
-    tmp.replace(dst)
-    return True
 
 
 class VerifiedPhoneticViterbi:
