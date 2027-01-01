@@ -1,5 +1,6 @@
 #include "../src/quantized.h"
 #include "../src/mobile_internal.h"
+#include "../src/mobile_features.h"
 #include "../src/speech_utf8.h"
 #include "../src/english_numerals.h"
 #include "../src/speech_routing.h"
@@ -590,7 +591,88 @@ static bool check_speech_route() {
          !RecordingChoice().accept(2,2,SYM_EOS,"");
 }
 
+static bool check_aed_frontend() {
+  constexpr uint32_t MELS = 80, CHANNELS = 32, WIDTH = 19;
+
+  std::mt19937 gen(42);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::uniform_real_distribution<float> pos_dist(0.01f, 0.5f);
+
+  std::vector<float> mean(MELS), isigma(MELS), filters(MELS * 256);
+  std::vector<float> first(CHANNELS * 9), first_bias(CHANNELS);
+  std::vector<float> second(CHANNELS * CHANNELS * 9), second_bias(CHANNELS);
+  for (auto& v : mean) v = dist(gen);
+  for (auto& v : isigma) v = 0.5f + pos_dist(gen);
+  for (auto& v : filters) v = pos_dist(gen);
+  for (auto& v : first) v = dist(gen);
+  for (auto& v : first_bias) v = 0.25f + dist(gen) * 0.5f;
+  for (auto& v : second) v = dist(gen) * 0.25f;
+  for (auto& v : second_bias) v = 0.25f + dist(gen) * 0.5f;
+
+  // Verify parallel Mel + chunked Conv2D with stage-1 slice reuse against
+  // the serial reference across chunk boundaries and durations.
+  mobile::features::Spectrum spectrum(true);
+  for (auto& value : spectrum.window) value = std::pow(value, .85f);
+
+  // 1-frame (n=1), grain boundaries (n=31,32,33), 3s (n=75), 10s (n=250), 35s (n=875).
+  const uint32_t sample_counts[] = {
+      400u,
+      400u + 123u * 160u,
+      400u + 127u * 160u,
+      400u + 131u * 160u,
+      48000u,
+      160000u,
+      560000u,
+  };
+  std::vector<float> pcm(560000u);
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const float t = float(i) / 16000.f;
+    pcm[i] = 0.2f * std::sin(2.f * 3.14159265f * 440.f * t) +
+             0.1f * std::cos(2.f * 3.14159265f * 1320.f * t) +
+             0.05f * dist(gen);
+  }
+  for (uint32_t samples : sample_counts) {
+    const uint32_t time = 1 + (samples - 400) / 160;
+    const uint32_t n = (time + 3) / 4;
+    std::vector<float> got(n * WIDTH * CHANNELS);
+    const uint32_t got_n = mobile::aed_frontend_features(
+        pcm.data(), samples, mean.data(), isigma.data(), filters.data(),
+        first.data(), first_bias.data(), second.data(), second_bias.data(), got.data());
+    if (got_n != n) return false;
+
+    std::vector<float> bands((time + 6) * MELS, 0.f);
+    for (uint32_t t = 0; t < time; ++t) {
+      auto* frame = bands.data() + t * MELS;
+      spectrum.mel(pcm.data() + t * 160, filters.data(), frame);
+      for (uint32_t i = 0; i < MELS; ++i) frame[i] = (frame[i] - mean[i]) * isigma[i];
+    }
+    std::vector<float> buffer(3 * CHANNELS * 39), ref(n * WIDTH * CHANNELS);
+    for (uint32_t t = 0; t < n; ++t) {
+      mobile::aed_convolve(bands.data() + 4 * t * MELS, 7, MELS, 1, first.data(), first_bias.data(), buffer.data());
+      mobile::aed_convolve(buffer.data(), 3, 39, CHANNELS, second.data(), second_bias.data(),
+                           ref.data() + t * WIDTH * CHANNELS);
+    }
+
+    float max_diff = 0.f, peak = 0.f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      if (!std::isfinite(got[i])) return false;
+      max_diff = std::max(max_diff, std::abs(got[i] - ref[i]));
+      peak = std::max(peak, std::abs(ref[i]));
+    }
+    if (peak <= 0.f || max_diff > 1e-5f) {
+      std::fprintf(stderr, "AED frontend (samples=%u, n=%u) max_diff=%.6g, peak=%.6g\n",
+                   samples, n, max_diff, peak);
+      return false;
+    }
+  }
+  return true;
+}
+
 int main() {
+  if (!check_aed_frontend()) {
+    std::fprintf(stderr, "AED frontend parallel Mel or chunked Conv2D diverged from reference\n");
+    return 1;
+  }
   if (!check_repeat_recovery()) return 1;
   if (!check_english_projection<8>() || !check_english_projection<16>()) return 1;
   if (!check_projection_delta<32>() || !check_projection_delta<5120>()) return 1;

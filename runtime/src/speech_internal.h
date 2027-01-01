@@ -267,6 +267,12 @@ struct SpeechResult {
 
 void acoustic_attention(const float* queries, const float* kv, float* context, float* probs,
                         uint32_t n, uint32_t count);
+void aed_convolve(const float* src, uint32_t time, uint32_t width, uint32_t channels,
+                  const float* kernel, const float* bias, float* dst);
+uint32_t aed_frontend_features(const float* pcm, uint32_t samples, const float* mean,
+                               const float* isigma, const float* filters, const float* first,
+                               const float* first_bias, const float* second,
+                               const float* second_bias, float* conv);
 
 struct FrameDecoder;
 struct Acoustic {
