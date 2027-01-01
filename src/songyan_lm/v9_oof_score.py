@@ -1,6 +1,5 @@
 """Precompute calibrated Teacher candidate scores (Tier 1 plain LM & Tier 2 pinyin-conditioned)
-over K-fold OOF hard-negative JSONL for Stage 2 Teacher->Student rerank distillation,
-plus Tier-3 beam-search pinyin-to-Hanzi generation helper for dev-only R&D evaluation.
+over K-fold OOF hard-negative JSONL for Stage 2 Teacher->Student rerank distillation.
 """
 
 from __future__ import annotations
@@ -84,68 +83,6 @@ def score_candidates_batch(
                     s += float(lp[torch.arange(len(cids) - 1, device=device), t_idx].sum().item())
                 out_scores.append(round(s, 4))
     return out_scores
-
-
-@torch.no_grad()
-def generate_pinyin_beam(
-    model: SongyanLM,
-    tok: SongyanTokenizer,
-    ctx_str: str,
-    syllables: list[str],
-    valid_char_ids_by_syl: dict[str, list[int]],
-    device: torch.device,
-    dtype: torch.dtype,
-    beam_width: int = 4,
-) -> list[tuple[str, float]]:
-    """Tier-3 R&D: constrained syllable-by-syllable beam search from <PY> syl_1..syl_n <HZ>."""
-    if not syllables or not tok.is_pinyin_aware:
-        return []
-    prompt = tok.format_pinyin_prompt(ctx_str, syllables)
-    ctx_ids = tok.encode(prompt, add_bos=True)
-    if len(ctx_ids) + len(syllables) + 2 >= model.cfg.max_seq_len:
-        return []
-
-    emb_w = (model.tok_emb.weight if model.lm_head is None else model.lm_head.weight).float()
-    ctx_t = torch.tensor([ctx_ids], dtype=torch.long, device=device)
-    with torch.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
-        ctx_h, base_cache, base_conv = model.forward_hidden(ctx_t, start_pos=0)
-
-    # Maintain beam states: (token_ids_list, cumulative_logp, kv_cache, conv_state, last_hidden)
-    beams = [([], 0.0, base_cache, base_conv, ctx_h[:, -1, :].float())]
-    base_pos = len(ctx_ids)
-
-    for step_idx, syl in enumerate(syllables):
-        allowed = valid_char_ids_by_syl.get(syl)
-        if not allowed:
-            return []
-        allowed_t = torch.tensor(allowed, dtype=torch.long, device=device)
-        allowed_emb = emb_w[allowed_t]  # [M, D]
-
-        next_candidates = []
-        for seq_ids, cum_lp, kv_c, conv_c, h_last in beams:
-            logits = F.linear(h_last[0], allowed_emb)  # [M]
-            logp = F.log_softmax(logits, dim=-1)
-            k = min(beam_width, len(allowed))
-            top_v, top_i = torch.topk(logp, k)
-            for v_sc, idx_m in zip(top_v.tolist(), top_i.tolist()):
-                tid = allowed[idx_m]
-                next_candidates.append((cum_lp + v_sc, seq_ids + [tid], tid, kv_c, conv_c))
-
-        next_candidates.sort(key=lambda x: -x[0])
-        top_next = next_candidates[:beam_width]
-        if step_idx == len(syllables) - 1:
-            return [(tok.decode(seq), round(sc, 4)) for sc, seq, *_ in top_next]
-
-        new_beams = []
-        pos = base_pos + step_idx
-        for sc, seq, tid, kv_c, conv_c in top_next:
-            t_in = torch.tensor([[tid]], dtype=torch.long, device=device)
-            with torch.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
-                h_n, kv_n, conv_n = model.forward_hidden(t_in, kv_caches=kv_c, conv_states=conv_c, start_pos=pos)
-            new_beams.append((seq, sc, kv_n, conv_n, h_n[:, -1, :].float()))
-        beams = new_beams
-
-    return []
 
 
 def prescore_oof_jsonl(args: argparse.Namespace) -> None:
