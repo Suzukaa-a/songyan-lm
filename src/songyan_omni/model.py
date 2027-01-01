@@ -28,36 +28,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from ._primitives import (
+    RMSNorm,
+    apply_rope,
+    fused_chunked_ce_and_z_loss as _fused_chunked_ce_and_z_loss,
+    precompute_rope_freqs,
+)
 from .config import SongyanOmniConfig
 from .tokenizer import AUDIO_END_ID, AUDIO_START_ID, BOS_ID, BYTE_OFFSET, PHONETIC_START
-
-
-_CE_Z_CHUNK_COMPILED = None
-
-
-def _ce_z_chunk_eager(
-    h_c: torch.Tensor,
-    t_c: torch.Tensor,
-    w_e: torch.Tensor,
-    b_s: torch.Tensor,
-    ignore_index: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    logits_c = F.linear(h_c, w_e.to(h_c.dtype)).float() + b_s.float()
-    lse = torch.logsumexp(logits_c, dim=-1)
-    m_c = t_c != ignore_index
-    safe_t = torch.where(m_c, t_c, torch.zeros_like(t_c))
-    tgt_logit = logits_c.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
-    mf = m_c.float()
-    return ((lse - tgt_logit) * mf).sum(), (lse.pow(2) * mf).sum()
-
-
-def _get_ce_z_chunk_fn(is_cuda: bool):
-    global _CE_Z_CHUNK_COMPILED
-    if is_cuda and hasattr(torch, "compile"):
-        if _CE_Z_CHUNK_COMPILED is None:
-            _CE_Z_CHUNK_COMPILED = torch.compile(_ce_z_chunk_eager, dynamic=True)
-        return _CE_Z_CHUNK_COMPILED
-    return _ce_z_chunk_eager
 
 
 def _make_hadamard_matrix(n: int = 32) -> torch.Tensor:
@@ -66,19 +44,6 @@ def _make_hadamard_matrix(n: int = 32) -> torch.Tensor:
     while h.size(0) < n:
         h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
     return h / math.sqrt(float(n))
-
-
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-5) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if hasattr(F, "rms_norm"):
-            return F.rms_norm(x, (x.size(-1),), self.weight.to(x.dtype), self.eps)
-        norm = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x.float() * norm).type_as(x) * self.weight
 
 
 class QuESTLinear(nn.Module):
@@ -192,29 +157,6 @@ class QuESTLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.fake_quant_weight())
-
-
-def precompute_rope_freqs(
-    head_dim: int, max_seq_len: int, theta: float = 10000.0, device: torch.device | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
-    t = torch.arange(max_seq_len, device=device).float()
-    angles = torch.outer(t, freqs)
-    return torch.cos(angles), torch.sin(angles)
-
-
-def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    x_even = x[..., 0::2]
-    x_odd = x[..., 1::2]
-    if cos.ndim == 2:
-        cos = cos.unsqueeze(0).unsqueeze(0).type_as(x)
-        sin = sin.unsqueeze(0).unsqueeze(0).type_as(x)
-    else:
-        cos = cos.unsqueeze(1).type_as(x)
-        sin = sin.unsqueeze(1).type_as(x)
-    out_even = x_even * cos - x_odd * sin
-    out_odd = x_even * sin + x_odd * cos
-    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
 
 
 def _sinkhorn_knopp_eager(logits: torch.Tensor, iters: int = 20) -> torch.Tensor:
@@ -1723,33 +1665,17 @@ class SongyanOmniV10(nn.Module):
         from ~9 GB -> <0.8 GB and computes both CE and log(Z)^2 from a single logsumexp).
         Mathematically bit-equivalent to separate `F.cross_entropy` + `compute_z_loss`.
         """
-        from torch.utils.checkpoint import checkpoint as _ckpt
-
-        flat_h = hidden.reshape(-1, hidden.size(-1))
-        flat_t = targets.reshape(-1)
-        valid_mask = flat_t != ignore_index
-        denom = valid_mask.float().sum().clamp(min=1.0)
-        w_embed = self.embed_tokens.weight
-        bias = self.lm_head_bias
-
-        chunk_fn_impl = _get_ce_z_chunk_fn(hidden.is_cuda)
-
-        def _chunk_fn(h_c: torch.Tensor, t_c: torch.Tensor, w_e: torch.Tensor, b_s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            return chunk_fn_impl(h_c, t_c, w_e, b_s, ignore_index)
-
-        ce_total = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        z_total = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        n = flat_h.size(0)
-        for s0 in range(0, n, chunk_size):
-            h_c = flat_h[s0 : s0 + chunk_size]
-            t_c = flat_t[s0 : s0 + chunk_size]
-            if self.training and torch.is_grad_enabled():
-                ce_c, z_c = _ckpt(_chunk_fn, h_c, t_c, w_embed, bias, use_reentrant=False)
-            else:
-                ce_c, z_c = _chunk_fn(h_c, t_c, w_embed, bias)
-            ce_total = ce_total + ce_c
-            z_total = z_total + z_c
-        return ce_total / denom, z_total / denom
+        return _fused_chunked_ce_and_z_loss(
+            hidden,
+            targets,
+            self.embed_tokens.weight,
+            self.lm_head_bias,
+            ignore_index=ignore_index,
+            chunk_size=chunk_size,
+            branchless=True,
+            checkpoint=self.training,
+            compile_cuda=True,
+        )
 
     def compile_blocks(self, *, mode: str = "default") -> bool:
         """In-place torch.compile of every SongyanOmniBlock (preserves exact state_dict keys!)."""

@@ -13,18 +13,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from songyan_omni._primitives import (
+    RMSNorm as _BaseRMSNorm,
+    apply_rope,
+    precompute_rope_freqs,
+)
+
 from .config import ModelConfig
 
 
-class RMSNorm(nn.Module):
+class RMSNorm(_BaseRMSNorm):
     def __init__(self, dim: int, eps: float = 1e-5) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x.float() * norm).type_as(x) * self.weight
+        super().__init__(dim, eps=eps, use_fused=False, cast_weight=False)
 
 
 class QATInt4Linear(nn.Module):
@@ -60,25 +60,6 @@ class QATInt4Linear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.fake_quant_weight())
-
-
-def precompute_rope_freqs(
-    head_dim: int, max_seq_len: int, theta: float = 10000.0, device: torch.device | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
-    t = torch.arange(max_seq_len, device=device).float()
-    angles = torch.outer(t, freqs)
-    return torch.cos(angles), torch.sin(angles)
-
-
-def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    x_even = x[..., 0::2]
-    x_odd = x[..., 1::2]
-    cos = cos.unsqueeze(0).unsqueeze(0).type_as(x)
-    sin = sin.unsqueeze(0).unsqueeze(0).type_as(x)
-    out_even = x_even * cos - x_odd * sin
-    out_odd = x_even * sin + x_odd * cos
-    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
 
 
 class CausalDepthwiseConv1d(nn.Module):

@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from songyan_omni._primitives import fused_chunked_ce_and_z_loss as _fused_chunked_ce_and_z_loss
 from songyan_omni.tokenizer import (
     AUDIO_END_ID, BOS_ID, BYTE_OFFSET, EOS_ID, PHONETIC_START, VOCAB_SIZE,
     SongyanUnifiedTokenizer, _gpt2_unicode_to_bytes,
@@ -271,27 +272,14 @@ class SongyanQwen3UnifiedTeacher(nn.Module):
         ignore_index: int = -100,
         chunk_size: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        h_flat = hidden.reshape(-1, hidden.size(-1))
-        t_flat = targets.reshape(-1)
-        valid = t_flat != ignore_index
-        if not valid.any():
-            z0 = torch.zeros((), device=hidden.device, dtype=torch.float32)
-            return z0, z0
-        h_v = h_flat[valid]
-        t_v = t_flat[valid]
-        w_emb = self.embed_tokens.weight
-        bias = self.lm_head_bias.float()
-
-        ce_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        z_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        for s in range(0, h_v.size(0), chunk_size):
-            hc = h_v[s : s + chunk_size]
-            tc = t_v[s : s + chunk_size]
-            lc = F.linear(hc.type_as(w_emb), w_emb).float() + bias
-            ce_sum = ce_sum + F.cross_entropy(lc, tc, reduction="sum")
-            z_sum = z_sum + torch.logsumexp(lc, dim=-1).pow(2).sum()
-        denom = float(max(1, h_v.size(0)))
-        return ce_sum / denom, z_sum / denom
+        return _fused_chunked_ce_and_z_loss(
+            hidden,
+            targets,
+            self.embed_tokens.weight,
+            self.lm_head_bias,
+            ignore_index=ignore_index,
+            chunk_size=chunk_size,
+        )
 
     @torch.no_grad()
     def generate_asr_greedy(

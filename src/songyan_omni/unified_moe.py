@@ -10,6 +10,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
+from songyan_omni._primitives import (
+    RMSNorm as _BaseRMSNorm,
+    fused_chunked_ce_and_z_loss as _fused_chunked_ce_and_z_loss,
+)
 from songyan_omni.language_routing import LanguageGate, NextLanguage, RoutingLabels
 from songyan_omni.tokenizer import VOCAB_SIZE
 
@@ -84,16 +88,9 @@ UNIFIED_MOE_PRESETS: dict[str, UnifiedMoEConfig] = {
 }
 
 
-class RMSNorm(nn.Module):
+class RMSNorm(_BaseRMSNorm):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return y.type_as(x) * self.weight.type_as(x)
+        super().__init__(dim, eps=eps, use_fused=False, cast_weight=True)
 
 
 def _build_rope_cache(seq_len: int, head_dim: int, theta: float, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -582,29 +579,14 @@ class SongyanUnifiedMoE(nn.Module):
         chunk_size: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Memory-efficient chunked CE + log(Z)^2 self-normalization loss over [B, T, D]."""
-        h_flat = hidden.reshape(-1, hidden.size(-1))
-        t_flat = targets.reshape(-1)
-        valid = t_flat != ignore_index
-        if not valid.any():
-            z0 = torch.zeros((), device=hidden.device, dtype=torch.float32)
-            return z0, z0
-        h_v = h_flat[valid]
-        t_v = t_flat[valid]
-        n_tot = h_v.size(0)
-        w_emb = self.embed_tokens.weight
-        bias = self.lm_head_bias.float()
-
-        ce_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        z_sum = torch.zeros((), device=hidden.device, dtype=torch.float32)
-        for s in range(0, n_tot, chunk_size):
-            hc = h_v[s : s + chunk_size]
-            tc = t_v[s : s + chunk_size]
-            lc = F.linear(hc.type_as(w_emb), w_emb).float() + bias
-            ce_sum = ce_sum + F.cross_entropy(lc, tc, reduction="sum")
-            lse = torch.logsumexp(lc, dim=-1)
-            z_sum = z_sum + lse.pow(2).sum()
-        denom = float(max(1, n_tot))
-        return ce_sum / denom, z_sum / denom
+        return _fused_chunked_ce_and_z_loss(
+            hidden,
+            targets,
+            self.embed_tokens.weight,
+            self.lm_head_bias,
+            ignore_index=ignore_index,
+            chunk_size=chunk_size,
+        )
 
     @torch.no_grad()
     def update_moe_balance_biases(self, *, update=True) -> None:
