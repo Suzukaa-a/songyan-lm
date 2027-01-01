@@ -267,6 +267,8 @@ struct SpeechResult {
 
 void acoustic_attention(const float* queries, const float* kv, float* context, float* probs,
                         uint32_t n, uint32_t count);
+void gelu_block(float* dst, const float* bias, uint32_t rows, uint32_t cols);
+const float* subsample_positions();
 
 struct FrameDecoder;
 struct Acoustic {

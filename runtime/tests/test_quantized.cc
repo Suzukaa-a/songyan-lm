@@ -590,7 +590,53 @@ static bool check_speech_route() {
          !RecordingChoice().accept(2,2,SYM_EOS,"");
 }
 
+static bool check_mobile_audio() {
+  auto scalar_gelu = [](float x) {
+    return .5f * x * (1.f + std::erf(.7071067811865475f * x));
+  };
+  std::vector<float> input;
+  input.reserve(24015);
+  for (int i = -12000; i <= 12000; ++i) input.push_back(i * 0.001f);
+  for (float v : {-100.f, -20.f, -0.0f, 0.0f, 20.f, 100.f, 1e-7f, -1e-7f}) input.push_back(v);
+  std::vector<float> out = input;
+  mobile::gelu_block(out.data(), nullptr, 1, static_cast<uint32_t>(out.size()));
+  for (size_t i = 0; i < input.size(); ++i) {
+    if (!std::isfinite(out[i]) || std::abs(out[i] - scalar_gelu(input[i])) >= 1e-5f) return false;
+  }
+  constexpr uint32_t rows = 37, cols = 485;
+  std::vector<float> mat(rows * cols), bias(cols);
+  for (uint32_t j = 0; j < cols; ++j) bias[j] = (int(j % 29) - 14) * 0.07f;
+  for (uint32_t i = 0; i < rows; ++i)
+    for (uint32_t j = 0; j < cols; ++j)
+      mat[i * cols + j] = (int((i * 131 + j * 17) % 2001) - 1000) * 0.01f;
+  std::vector<float> mat_out = mat;
+  mobile::gelu_block(mat_out.data(), bias.data(), rows, cols);
+  for (uint32_t i = 0; i < rows; ++i)
+    for (uint32_t j = 0; j < cols; ++j)
+      if (!std::isfinite(mat_out[i * cols + j]) ||
+          std::abs(mat_out[i * cols + j] - scalar_gelu(mat[i * cols + j] + bias[j])) >= 1e-5f)
+        return false;
+
+  constexpr uint32_t TOKENS = 13, D = 896;
+  const float* p1 = mobile::subsample_positions();
+  const float* p2 = mobile::subsample_positions();
+  if (!p1 || p1 != p2) return false;
+  for (uint32_t i = 0; i < D / 2; ++i) {
+    const float inv = std::exp((-std::log(10000.f) / (D / 2 - 1)) * i);
+    for (uint32_t t = 0; t < TOKENS; ++t) {
+      if (std::abs(p1[t * D + i] - std::sin(t * inv)) > 1e-6f ||
+          std::abs(p1[t * D + D / 2 + i] - std::cos(t * inv)) > 1e-6f)
+        return false;
+    }
+  }
+  return true;
+}
+
 int main() {
+  if (!check_mobile_audio()) {
+    std::fprintf(stderr, "Mobile audio GELU or positional encoding cache failed\n");
+    return 1;
+  }
   if (!check_repeat_recovery()) return 1;
   if (!check_english_projection<8>() || !check_english_projection<16>()) return 1;
   if (!check_projection_delta<32>() || !check_projection_delta<5120>()) return 1;
