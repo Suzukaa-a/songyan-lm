@@ -87,7 +87,7 @@ cmake --build build/rime-plugin -j
 ctest --test-dir build/rime-plugin --output-on-failure
 ```
 
-`SONGYAN_LM_LIBRIME_PREFIX` 可以是安装前缀（`include/rime_api.h`、`lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}`）或 `songyan-ios` 的 `.local/engine` 目录；未自动找到时可通过 `SONGYAN_LM_LIBRIME_SOURCE`、`SONGYAN_LM_LIBRIME_GEN_DIR` 与 `SONGYAN_LM_BOOST_ROOT` 指定。
+`SONGYAN_LM_LIBRIME_PREFIX` 可以是安装前缀（`include/rime_api.h`、`lib/lib{rime,leveldb,marisa,opencc,yaml-cpp}`）或 `songyan-ios` 的 `.local/engine` 目录；未自动找到时可通过 `SONGYAN_LM_LIBRIME_SOURCE`、`SONGYAN_LM_LIBRIME_GEN_DIR` 与 `SONGYAN_LM_BOOST_ROOT` 指定。
 
 ### 错键基准
 

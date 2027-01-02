@@ -87,7 +87,7 @@ cmake --build build/rime-plugin -j
 ctest --test-dir build/rime-plugin --output-on-failure
 ```
 
-`SONGYAN_LM_LIBRIME_PREFIX` can be an install prefix (`include/rime_api.h`, `lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}`) or a `songyan-ios` `.local/engine` tree. Set `SONGYAN_LM_LIBRIME_SOURCE`, `SONGYAN_LM_LIBRIME_GEN_DIR`, and `SONGYAN_LM_BOOST_ROOT` if not auto-detected.
+`SONGYAN_LM_LIBRIME_PREFIX` can be an install prefix (`include/rime_api.h`, `lib/lib{rime,leveldb,marisa,opencc,yaml-cpp}`) or a `songyan-ios` `.local/engine` tree. Set `SONGYAN_LM_LIBRIME_SOURCE`, `SONGYAN_LM_LIBRIME_GEN_DIR`, and `SONGYAN_LM_BOOST_ROOT` if not auto-detected.
 
 ### Python lint and tests
 

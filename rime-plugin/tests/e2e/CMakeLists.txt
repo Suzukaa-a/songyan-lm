@@ -6,7 +6,7 @@
 #     another checkout so the same harness can be built against older runtime/plugin sources.
 #
 # Required: -DSONGYAN_LM_LIBRIME_PREFIX=<dir>. Either an install prefix (include/rime_api.h and
-# lib/lib{rime,glog,leveldb,marisa,opencc,yaml-cpp}.[a|so|dylib]), or a songyan-ios engine tree
+# lib/lib{rime,leveldb,marisa,opencc,yaml-cpp}.[a|so|dylib]), or a songyan-ios engine tree
 # that contains prefix/, src/librime, src/boost-* and build/librime-static*.
 # The plugin also includes librime's internal headers, so the librime source tree, its generated
 # rime/build_config.h and Boost headers must be findable; override with
@@ -69,7 +69,7 @@ if(NOT EXISTS "${_gen}/rime/build_config.h")
   message(FATAL_ERROR "rime/build_config.h not found under ${_gen}; set SONGYAN_LM_LIBRIME_GEN_DIR")
 endif()
 
-set(_libs rime glog leveldb marisa opencc yaml-cpp)
+set(_libs rime leveldb marisa opencc yaml-cpp)
 set(_lib_files)
 foreach(_name IN LISTS _libs)
   find_library(_lib_${_name} NAMES ${_name} HINTS "${_lib_prefix}/lib" NO_DEFAULT_PATH)
@@ -110,8 +110,7 @@ endif()
 set(_rime_defs BOOST_DLL_USE_STD_FS "RIME_VERSION=\"${SONGYAN_LM_RIME_VERSION}\"")
 if(_lib_rime MATCHES "\\.a$|\\.lib$")
   # Static librime builds expect these to be defined by consumers.
-  list(APPEND _rime_defs "GLOG_DEPRECATED=__attribute__((deprecated))" GLOG_EXPORT= GLOG_NO_EXPORT=
-       Opencc_BUILT_AS_STATIC YAML_CPP_STATIC_DEFINE)
+  list(APPEND _rime_defs Opencc_BUILT_AS_STATIC YAML_CPP_STATIC_DEFINE)
 endif()
 
 # Checkouts older than the shared spelling index have no songyan_ime directory.
