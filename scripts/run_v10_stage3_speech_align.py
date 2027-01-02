@@ -921,31 +921,23 @@ def greedy_decode_utterance(
 
 
 @torch.inference_mode()
-def greedy_decode_batch(
+def _batched_asr_decode(
     model: SongyanOmniV10,
     audio_embeds_list: Sequence[torch.Tensor],
     prefix_ids_list: Sequence[list[int]],
     max_new_list: Sequence[int],
     *,
+    min_seq_budget: int = 0,
+    do_sample: bool = False,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
     router_prior_bias: dict[str, float] | None = None,
     loop_guard: bool = True,
-) -> list[list[int]]:
-    """Left-padded batched KV-cached greedy ASR decode (bit-equivalent to greedy_decode_utterance, ~10x faster)."""
+) -> list[tuple[list[int], bool]]:
+    """Shared left-padded batched KV-cached ASR decode supporting greedy or top-p sampling."""
     B = len(audio_embeds_list)
     if B == 0:
         return []
-    if B == 1:
-        pref_t = torch.tensor([prefix_ids_list[0]], dtype=torch.long, device=audio_embeds_list[0].device)
-        return [
-            greedy_decode_utterance(
-                model,
-                audio_embeds_list[0].unsqueeze(0) if audio_embeds_list[0].ndim == 2 else audio_embeds_list[0],
-                pref_t,
-                max_new_tokens=max_new_list[0],
-                router_prior_bias=router_prior_bias,
-                loop_guard=loop_guard,
-            )
-        ]
 
     device = audio_embeds_list[0].device
     amp_dtype = audio_embeds_list[0].dtype
@@ -969,7 +961,7 @@ def greedy_decode_batch(
         if ae.size(0) > max_aud:
             ae = ae[:max_aud]
         T_a = ae.size(0)
-        eff_max_new_list.append(min(int(max_new_list[i]), max(0, model.cfg.max_seq_len - P_len - T_a - 2)))
+        eff_max_new_list.append(min(int(max_new_list[i]), max(min_seq_budget, model.cfg.max_seq_len - P_len - T_a - 2)))
         pref_t = torch.tensor([pref], dtype=torch.long, device=device)
         p_emb = model.embed_tokens_for_asr(pref_t).to(amp_dtype)[0]  # [P_len, D]
 
@@ -1024,8 +1016,12 @@ def greedy_decode_batch(
         key_padding_mask=kpm,
     )
     kvs, convs, eng_prev = out["kv_caches"], out["conv_states"], out["engram_prev_ids"]
-    next_toks = out["logits"][:, -1].float().argmax(dim=-1)  # [B]
+    if do_sample:
+        next_toks = _safe_sample_top_p(out["logits"][:, -1, :], temperature=temperature, top_p=top_p).squeeze(-1)
+    else:
+        next_toks = out["logits"][:, -1].float().argmax(dim=-1)  # [B]
     gens: list[list[int]] = [[] for _ in range(B)]
+    reached_eos = [False] * B
     finished = [eff_max_new_list[i] <= 0 for i in range(B)]
     max_steps = max(eff_max_new_list) if eff_max_new_list else 0
     cur_pos = real_lens.clone()  # [B]
@@ -1036,10 +1032,15 @@ def greedy_decode_batch(
         for i in range(B):
             if finished[i]:
                 continue
-            if step_idx >= eff_max_new_list[i] or nxt_cpu[i] == EOS_ID:
+            if step_idx >= eff_max_new_list[i]:
                 finished[i] = True
                 continue
-            gens[i].append(int(nxt_cpu[i]))
+            tid = int(nxt_cpu[i])
+            if tid == EOS_ID:
+                reached_eos[i] = True
+                finished[i] = True
+                continue
+            gens[i].append(tid)
             if loop_guard and _check_and_trim_loop(gens[i]):
                 finished[i] = True
                 continue
@@ -1064,9 +1065,53 @@ def greedy_decode_batch(
             key_padding_mask=kpm,
         )
         kvs, convs, eng_prev = out["kv_caches"], out["conv_states"], out["engram_prev_ids"]
-        next_toks = out["logits"][:, -1].float().argmax(dim=-1)
+        if do_sample:
+            next_toks = _safe_sample_top_p(out["logits"][:, -1, :], temperature=temperature, top_p=top_p).squeeze(-1)
+        else:
+            next_toks = out["logits"][:, -1].float().argmax(dim=-1)
         cur_pos = cur_pos + 1
-    return gens
+
+    return [(gens[i], reached_eos[i]) for i in range(B)]
+
+
+@torch.inference_mode()
+def greedy_decode_batch(
+    model: SongyanOmniV10,
+    audio_embeds_list: Sequence[torch.Tensor],
+    prefix_ids_list: Sequence[list[int]],
+    max_new_list: Sequence[int],
+    *,
+    router_prior_bias: dict[str, float] | None = None,
+    loop_guard: bool = True,
+) -> list[list[int]]:
+    """Left-padded batched KV-cached greedy ASR decode (bit-equivalent to greedy_decode_utterance, ~10x faster)."""
+    B = len(audio_embeds_list)
+    if B == 0:
+        return []
+    if B == 1:
+        pref_t = torch.tensor([prefix_ids_list[0]], dtype=torch.long, device=audio_embeds_list[0].device)
+        return [
+            greedy_decode_utterance(
+                model,
+                audio_embeds_list[0].unsqueeze(0) if audio_embeds_list[0].ndim == 2 else audio_embeds_list[0],
+                pref_t,
+                max_new_tokens=max_new_list[0],
+                router_prior_bias=router_prior_bias,
+                loop_guard=loop_guard,
+            )
+        ]
+
+    decoded = _batched_asr_decode(
+        model,
+        audio_embeds_list,
+        prefix_ids_list,
+        max_new_list,
+        min_seq_budget=0,
+        do_sample=False,
+        router_prior_bias=router_prior_bias,
+        loop_guard=loop_guard,
+    )
+    return [toks for toks, _ in decoded]
 
 
 @torch.inference_mode()

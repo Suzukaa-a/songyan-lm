@@ -82,8 +82,7 @@ from run_v10_stage2_yue_pack import (
 from run_v10_stage3_speech_align import (
     FrozenSpeechReference,
     _assert_zero_typing_drift,
-    _check_and_trim_loop,
-    _safe_sample_top_p,
+    _batched_asr_decode,
     assemble_multimodal_sft_batch,
     build_speech_prefix_ids,
     evaluate_speech_validation,
@@ -105,7 +104,6 @@ from songyan_omni.model import GlobalBatchBalanceAccumulator, SongyanOmniV10
 from songyan_omni.optim import PartitionedMuonAdamW
 from songyan_omni.tokenizer import (
     ASCII_START,
-    AUDIO_END_ID,
     BOS_ID,
     CHAR_START,
     CTC_BLANK_ID,
@@ -765,130 +763,18 @@ def sample_rollouts_opd_batch(
     B = len(audio_embeds_list)
     if B == 0:
         return []
-    device = audio_embeds_list[0].device
-    amp_dtype = audio_embeds_list[0].dtype
-    D = model.cfg.d_model
-    end_t = torch.tensor([[AUDIO_END_ID]], dtype=torch.long, device=device)
-    end_emb = model.embed_tokens_for_asr(end_t).to(amp_dtype)[0]  # [1, D]
-
-    prompt_embs: list[torch.Tensor] = []
-    prompt_amasks: list[torch.Tensor] = []
-    prompt_eids: list[torch.Tensor] = []
-    prompt_rmasks: list[torch.Tensor] = []
-    eff_max_new_list: list[int] = []
-
-    for i in range(B):
-        ae = audio_embeds_list[i]
-        if ae.ndim == 3:
-            ae = ae[0]
-        pref = prefix_ids_list[i]
-        P_len = len(pref)
-        max_aud = max(1, model.cfg.max_seq_len - P_len - 2)
-        if ae.size(0) > max_aud:
-            ae = ae[:max_aud]
-        T_a = ae.size(0)
-        eff_max_new_list.append(min(int(max_new_tokens), max(1, model.cfg.max_seq_len - P_len - T_a - 2)))
-        pref_t = torch.tensor([pref], dtype=torch.long, device=device)
-        p_emb = model.embed_tokens_for_asr(pref_t).to(amp_dtype)[0]
-
-        seq_emb = torch.cat([p_emb, ae, end_emb], dim=0)
-        seq_am = torch.cat(
-            [
-                torch.zeros(P_len, dtype=torch.bool, device=device),
-                torch.ones(T_a, dtype=torch.bool, device=device),
-                torch.zeros(1, dtype=torch.bool, device=device),
-            ],
-            dim=0,
-        )
-        seq_eid = torch.cat([pref_t[0], torch.zeros(T_a, dtype=torch.long, device=device), end_t[0]], dim=0)
-        seq_rm = torch.zeros(P_len + T_a + 1, dtype=torch.bool, device=device)
-        seq_rm[0] = True
-        seq_rm[P_len - 1] = True
-        seq_rm[P_len + T_a] = True
-
-        prompt_embs.append(seq_emb)
-        prompt_amasks.append(seq_am)
-        prompt_eids.append(seq_eid)
-        prompt_rmasks.append(seq_rm)
-
-    L_max = max(e.size(0) for e in prompt_embs)
-    full_in = torch.zeros((B, L_max, D), dtype=amp_dtype, device=device)
-    amask = torch.zeros((B, L_max), dtype=torch.bool, device=device)
-    eids = torch.zeros((B, L_max), dtype=torch.long, device=device)
-    rmask = torch.zeros((B, L_max), dtype=torch.bool, device=device)
-    kpm = torch.zeros((B, L_max), dtype=torch.bool, device=device)
-    pos_ids = torch.zeros((B, L_max), dtype=torch.long, device=device)
-    real_lens = torch.zeros(B, dtype=torch.long, device=device)
-
-    for i in range(B):
-        Li = prompt_embs[i].size(0)
-        pad = L_max - Li
-        full_in[i, pad:] = prompt_embs[i]
-        amask[i, pad:] = prompt_amasks[i]
-        eids[i, pad:] = prompt_eids[i]
-        rmask[i, pad:] = prompt_rmasks[i]
-        kpm[i, pad:] = True
-        pos_ids[i, pad:] = torch.arange(Li, device=device, dtype=torch.long)
-        real_lens[i] = Li
-
-    out = model(
-        inputs_embeds=full_in,
-        token_ids_for_engram=eids,
-        boundary_reset_mask=rmask,
-        audio_frame_mask=amask,
+    return _batched_asr_decode(
+        model,
+        audio_embeds_list,
+        prefix_ids_list,
+        [max_new_tokens] * B,
+        min_seq_budget=1,
+        do_sample=True,
+        temperature=temperature,
+        top_p=top_p,
         router_prior_bias=router_prior_bias,
-        asr_mode=True,
-        position_ids=pos_ids,
-        key_padding_mask=kpm,
+        loop_guard=loop_guard,
     )
-    kvs, convs, eng_prev = out["kv_caches"], out["conv_states"], out["engram_prev_ids"]
-    next_toks = _safe_sample_top_p(out["logits"][:, -1, :], temperature=temperature, top_p=top_p).squeeze(-1)
-    gens: list[list[int]] = [[] for _ in range(B)]
-    reached_eos = [False] * B
-    finished = [eff_max_new_list[i] <= 0 for i in range(B)]
-    max_steps = max(eff_max_new_list) if eff_max_new_list else 0
-    cur_pos = real_lens.clone()
-
-    for step_idx in range(max_steps):
-        nxt_cpu = next_toks.tolist()
-        all_done = True
-        for i in range(B):
-            if finished[i]:
-                continue
-            tid = int(nxt_cpu[i])
-            if tid == EOS_ID:
-                reached_eos[i] = True
-                finished[i] = True
-                continue
-            gens[i].append(tid)
-            if loop_guard and _check_and_trim_loop(gens[i]):
-                finished[i] = True
-                continue
-            if step_idx + 1 >= eff_max_new_list[i]:
-                finished[i] = True
-            else:
-                all_done = False
-        if all_done:
-            break
-
-        kpm = torch.cat([kpm, torch.ones((B, 1), dtype=torch.bool, device=device)], dim=1)
-        step_in = next_toks.unsqueeze(1)
-        step_pos = cur_pos.unsqueeze(1)
-        out = model(
-            input_ids=step_in,
-            kv_caches=kvs,
-            conv_states=convs,
-            engram_prev_ids=eng_prev,
-            router_prior_bias=router_prior_bias,
-            asr_mode=True,
-            position_ids=step_pos,
-            key_padding_mask=kpm,
-        )
-        kvs, convs, eng_prev = out["kv_caches"], out["conv_states"], out["engram_prev_ids"]
-        next_toks = _safe_sample_top_p(out["logits"][:, -1, :], temperature=temperature, top_p=top_p).squeeze(-1)
-        cur_pos = cur_pos + 1
-
-    return [(gens[i], reached_eos[i]) for i in range(B)]
 
 
 def run_phase_4b(args: argparse.Namespace, tok: SongyanUnifiedTokenizer, isolator: EvalIsolator) -> None:
