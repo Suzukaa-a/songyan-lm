@@ -385,32 +385,6 @@ class SongyanUnifiedTokenizer:
                 self.ascii_trie[b] = tid
                 self.max_ascii_len = max(self.max_ascii_len, len(b))
 
-    @staticmethod
-    def is_control_token(tid: int) -> bool:
-        return CTRL_START <= tid < CTRL_START + CTRL_COUNT
-
-    @staticmethod
-    def is_phonetic_token(tid: int) -> bool:
-        return PHONETIC_START <= tid < PHONETIC_START + PHONETIC_COUNT
-
-    @staticmethod
-    def is_reserved_token(tid: int) -> bool:
-        return RESERVED_START <= tid < VOCAB_SIZE
-
-    @staticmethod
-    def is_audio_boundary_token(tid: int) -> bool:
-        return tid in (BOS_ID, AUDIO_START_ID, AUDIO_END_ID)
-
-    @staticmethod
-    def is_engram_reset_token(tid: int) -> bool:
-        """Tokens that reset Engram n-gram rolling context (prevents phonetic/audio leakage)."""
-        return (tid < BYTE_OFFSET) or (PHONETIC_START <= tid < VOCAB_SIZE)
-
-    @staticmethod
-    def is_bad_ime_output_token(tid: int) -> bool:
-        """Tokens permanently masked out during IME next-word prediction."""
-        return (tid < BYTE_OFFSET) or (PHONETIC_START <= tid < VOCAB_SIZE)
-
     def encode_bytes(self, raw: bytes) -> list[int]:
         """Find the least-cost lossless segmentation using only the shipped wordpieces."""
         if self.piece_costs is None:
@@ -613,27 +587,3 @@ class SongyanUnifiedTokenizer:
         id_to_bytes = [bytes.fromhex(h) for h in data["tokens_hex"]]
         return cls(id_to_bytes, piece_costs=data.get("piece_costs"), mixed_text=data.get("version") == 12,
                    text_only_ascii=data.get("text_only_ascii", ()))
-
-    def audit_coverage(self, sample_texts: dict[str, Sequence[str]]) -> dict[str, dict[str, float]]:
-        """Measure lossless round-trip, byte-fallback rate, and compression ratio per language."""
-        report: dict[str, dict[str, float]] = {}
-        for name, texts in sample_texts.items():
-            total_chars = 0
-            total_tokens = 0
-            byte_fallback_tokens = 0
-            exact_rt = 0
-            for t in texts:
-                ids = self.encode(t)
-                rt = self.decode(ids, skip_special=True)
-                if rt == t:
-                    exact_rt += 1
-                total_chars += len(t)
-                total_tokens += len(ids)
-                byte_fallback_tokens += sum(1 for x in ids if BYTE_OFFSET <= x < BYTE_OFFSET + BYTE_COUNT)
-            report[name] = {
-                "samples": len(texts),
-                "roundtrip_acc": exact_rt / max(len(texts), 1),
-                "tokens_per_char": round(total_tokens / max(total_chars, 1), 4),
-                "byte_fallback_rate": round(byte_fallback_tokens / max(total_tokens, 1), 5),
-            }
-        return report
