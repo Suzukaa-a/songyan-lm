@@ -173,31 +173,3 @@ class EvalIsolator:
             audio_ids=d.get("audio_ids", ()),
             metadata=d.get("metadata", {}),
         )
-
-    def scrub_jsonl_manifest(self, src_path: str | Path, dst_path: str | Path) -> dict[str, int]:
-        """Scrub a legacy JSONL manifest, stripping all blacklisted sources and eval overlaps."""
-        src_p = Path(src_path)
-        dst_p = Path(dst_path)
-        dst_p.parent.mkdir(parents=True, exist_ok=True)
-        counts: dict[str, int] = {"total": 0, "kept": 0, "dropped": 0}
-        with src_p.open("r", encoding="utf-8") as fin, dst_p.open("w", encoding="utf-8") as fout:
-            for line in fin:
-                s = line.strip()
-                if not s:
-                    continue
-                counts["total"] += 1
-                row = json.loads(s)
-                source = str(row.get("source", row.get("dataset", "")))
-                text = str(row.get("text", row.get("transcript", row.get("verbatim", ""))))
-                aid = str(row.get("id", row.get("audio_id", "")))
-                leaked, reason = self.is_leaked(text, source_tag=source, audio_id=aid)
-                if uses_qwen_asr_transcript(row):
-                    leaked, reason = True, "prior_asr_relabel"
-                if leaked:
-                    counts["dropped"] += 1
-                    key = f"drop_{reason.split(':', 1)[0]}"
-                    counts[key] = counts.get(key, 0) + 1
-                else:
-                    counts["kept"] += 1
-                    fout.write(s + "\n")
-        return counts

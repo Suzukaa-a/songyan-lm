@@ -396,21 +396,6 @@ def compute_teacher_forced_token_logprobs(
     return seq_lp, tok_lp, valid
 
 
-def compute_teacher_forced_seq_logprobs(
-    model: SongyanOmniV10,
-    audio_embeds: torch.Tensor,
-    prefix_ids: torch.Tensor,
-    seqs: Sequence[list[int]],
-    *,
-    router_prior_bias: dict[str, float] | None = None,
-) -> torch.Tensor:
-    """Compute length-normalized teacher-forced sequence log-probs `[G]` for sampled rollouts."""
-    seq_lp, _, _ = compute_teacher_forced_token_logprobs(
-        model, audio_embeds, prefix_ids, seqs, router_prior_bias=router_prior_bias
-    )
-    return seq_lp
-
-
 def _safe_sample_top_p(logits: torch.Tensor, temperature: float, top_p: float = 0.98) -> torch.Tensor:
     """Numerically safe temperature + nucleus top-p sampling `[G, V] -> [G, 1]`."""
     scaled = torch.nan_to_num(logits.float() / max(temperature, 1e-4), nan=-1e4, posinf=1e4, neginf=-1e4)
@@ -504,34 +489,6 @@ def sample_rollouts_no_grad(
         nxt = _safe_sample_top_p(out["logits"][:, -1, :], temperature=temperature, top_p=top_p)
         nxt[0, 0] = out["logits"][0, -1, :].float().argmax()
     return seqs
-
-
-def sample_rollouts_and_logprobs(
-    model: SongyanOmniV10,
-    audio_embeds: torch.Tensor,
-    prefix_ids: torch.Tensor,
-    *,
-    num_groups: int = 4,
-    max_new_tokens: int = 48,
-    temperature: float = 0.85,
-    top_p: float = 0.98,
-    router_prior_bias: dict[str, float] | None = None,
-) -> tuple[list[list[int]], torch.Tensor]:
-    """Sample G online rollouts from audio_embeds and return `(token_lists, length_normalized_seq_lp [G])`."""
-    seqs = sample_rollouts_no_grad(
-        model,
-        audio_embeds.detach(),
-        prefix_ids,
-        num_groups=num_groups,
-        max_new_tokens=max_new_tokens,
-        temperature=temperature,
-        top_p=top_p,
-        router_prior_bias=router_prior_bias,
-    )
-    seq_lp, _, _ = compute_teacher_forced_token_logprobs(
-        model, audio_embeds, prefix_ids, seqs, router_prior_bias=router_prior_bias
-    )
-    return seqs, seq_lp
 
 
 class FrozenSpeechReference:
@@ -1932,7 +1889,6 @@ def main() -> None:
     parser.add_argument("--max-audio-sec", type=float, default=26.0)
     parser.add_argument("--long-concat-prob", type=float, default=0.20, help="Probability of concatenating multi-utterance long clips up to max_audio_sec")
     parser.add_argument("--grpo-lr", type=float, default=1.5e-5, help="Pure AdamW learning rate for Phase 3B GRPO (NO Muon)")
-    parser.add_argument("--grpo-lr-scale", type=float, default=0.15, help="Legacy unused fallback retained for CLI compatibility")
     parser.add_argument("--grpo-num-groups", type=int, default=6)
     parser.add_argument("--grpo-temp", type=float, default=0.65)
     parser.add_argument("--grpo-kill-step", type=int, default=200, help="Abort GRPO and roll back to SFT best if guard score has not improved by this step (0=disable)")

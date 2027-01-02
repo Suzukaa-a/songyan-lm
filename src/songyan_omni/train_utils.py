@@ -560,21 +560,6 @@ class MelExtractor:
         )
         self.hann_win = torch.hann_window(n_fft, device=device, dtype=torch.float32)
 
-    @torch.no_grad()
-    def wav_to_mel(self, wav_16k: np.ndarray) -> torch.Tensor:
-        """Convert 1D 16 kHz float32 waveform -> [128, T_frames] float32 log-Mel."""
-        if len(wav_16k) < self.n_fft:
-            wav_16k = np.pad(wav_16k, (0, self.n_fft - len(wav_16k)))
-        w = torch.from_numpy(np.ascontiguousarray(wav_16k, dtype=np.float32)).to(self.device)
-        stft = torch.stft(
-            w, n_fft=self.n_fft, hop_length=self.hop_length, win_length=self.n_fft,
-            window=self.hann_win, return_complex=True,
-        )
-        mag2 = stft[..., :-1].abs().pow(2)
-        mel = torch.matmul(self.mel_fb, mag2).clamp(min=1e-10).log10()
-        mel = torch.maximum(mel, mel.max() - 8.0)
-        return (mel + 4.0) / 4.0
-
     def post_cnn_len_from_num_samples(self, num_samples: int) -> int:
         """Pure-CPU post-subsampler token count (matches AuTConvSubsampler's 100-frame chunked 3x stride-2)."""
         n_samp = max(int(num_samples), self.n_fft)
@@ -597,7 +582,7 @@ class MelExtractor:
     def batch_wavs_to_mels(
         self, wavs: Sequence[np.ndarray], dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Vectorized batched log-Mel: single H2D + batched STFT + per-item masked max clamp (< 1e-5 vs wav_to_mel)."""
+        """Vectorized batched log-Mel: single H2D + batched STFT + per-item masked max clamp."""
         B = len(wavs)
         pad = self.n_fft // 2
         prepped: list[np.ndarray] = []

@@ -480,12 +480,6 @@ def corrupt_english_asr_candidates(
     return (primary + secondary)[:max_rivals]
 
 
-def corrupt_english_asr_word(word: str, rng: random.Random) -> str | None:
-    """Backwards-compatible single-corruption wrapper over `corrupt_english_asr_candidates`."""
-    cands = corrupt_english_asr_candidates(word, rng, max_rivals=3)
-    return cands[0] if cands else None
-
-
 def perturb_pinyin_seq(
     syls: list[str],
     noise_tbl: dict[str, list[str]],
@@ -609,21 +603,6 @@ def mine_cjk_homophone_rivals(
     return ctx, good, rivals
 
 
-def mine_cjk_homophone_pair(
-    text: str,
-    py_vit: VerifiedPhoneticViterbi,
-    exact_idx: dict[tuple[str, ...], list[tuple[str, float]]],
-    fuzzy_idx: dict[tuple[str, ...], list[tuple[str, float]]],
-    rng: random.Random,
-    single_idx: dict[tuple[str, ...], list[tuple[str, float]]] | None = None,
-) -> tuple[str, str, str] | None:
-    """Backwards-compatible single-pair wrapper over `mine_cjk_homophone_rivals`."""
-    res = mine_cjk_homophone_rivals(text, py_vit, exact_idx, fuzzy_idx, single_idx or {}, rng, max_rivals=3)
-    if res is None:
-        return None
-    return res[0], res[1], res[2][0]
-
-
 def mine_csw_asr_rivals(
     text: str,
     rng: random.Random,
@@ -645,14 +624,6 @@ def mine_csw_asr_rivals(
         ctx = text[max(0, m.start() - 64) : m.start()]
         return ctx, w, rivals
     return None
-
-
-def mine_csw_asr_pair(text: str, rng: random.Random) -> tuple[str, str, str] | None:
-    """Backwards-compatible single-pair wrapper over `mine_csw_asr_rivals`."""
-    res = mine_csw_asr_rivals(text, rng, max_rivals=3)
-    if res is None:
-        return None
-    return res[0], res[1], res[2][0]
 
 
 def make_whole_sentence_ime_seqs(
