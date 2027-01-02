@@ -14,6 +14,11 @@ struct Decoder {
 };
 
 std::unique_ptr<Decoder> read_transcription(Reader& r, const Header& h);
+void encoder_rotary_tables(uint32_t n, float* rope_cos, float* rope_sin);
+void encoder_rotary_apply(float* x, uint32_t count, const float* cs, const float* sn, const float* gain);
+void encoder_self_attention(const float* queries, const float* keys, const float* values,
+                            float* context, uint32_t n, uint32_t m);
+void bridge_self_attention(const float* qkv, float* rows, uint32_t n);
 
 struct Kernel {
   const float *weights, *bias;

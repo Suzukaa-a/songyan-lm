@@ -31,12 +31,16 @@ struct Rotary {
     for (uint32_t j = 0; j < N/2; ++j) freq[j] = std::pow(10000.f, -float(2*j)/N);
   }
 
-  void apply(float* x, uint32_t n, uint32_t pos, const float* gain) const {
-    float cs[N/2], sn[N/2];
-    for (uint32_t j = 0; j < N/2; ++j) {
-      cs[j] = std::cos(pos*freq[j]);
-      sn[j] = std::sin(pos*freq[j]);
+  void fill(uint32_t n, float* cs, float* sn) const {
+    for (uint32_t pos = 0; pos < n; ++pos) {
+      for (uint32_t j = 0; j < N/2; ++j) {
+        cs[pos*(N/2)+j] = std::cos(pos*freq[j]);
+        sn[pos*(N/2)+j] = std::sin(pos*freq[j]);
+      }
     }
+  }
+
+  static void apply(float* x, uint32_t n, const float* cs, const float* sn, const float* gain) {
     for (uint32_t i = 0; i < n; ++i, x += N) {
       norm(x, gain, x, N, EPS);
       for (uint32_t j = 0; j < N/2; ++j) {
@@ -45,6 +49,15 @@ struct Rotary {
         x[j+N/2] = sn[j]*a+cs[j]*b;
       }
     }
+  }
+
+  void apply(float* x, uint32_t n, uint32_t pos, const float* gain) const {
+    float cs[N/2], sn[N/2];
+    for (uint32_t j = 0; j < N/2; ++j) {
+      cs[j] = std::cos(pos*freq[j]);
+      sn[j] = std::sin(pos*freq[j]);
+    }
+    apply(x, n, cs, sn, gain);
   }
 };
 
@@ -127,39 +140,34 @@ struct AcousticAttention {
     output.read(r, D, D);
   }
 
-  void apply(QuantScratch& q, float* x, uint32_t n, float* kv, float* tmp, float* work,
-             float* context, float* scores, bool long_form) const {
-    static const Rotary<HEAD> rope;
+  void apply(QuantScratch& q, float* x, uint32_t n, float* kv, float* normed, float* tmp,
+             float* work, float* context, const float* rope_cos, const float* rope_sin,
+             bool long_form) const {
+    constexpr uint32_t HALF = HEAD/2;
     const bool adapt = long_form && update.q.down.data;
     auto* v = kv+n*D;
+    rms.apply(x, normed, n);
     for (uint32_t t = 0; t < n; t += TILE) {
       const auto m = std::min(TILE, n-t);
-      rms.apply(x+t*D, tmp, m);
-      q.multiply(key, tmp, kv+t*D, m);
-      q.multiply(value, tmp, v+t*D, m);
+      const auto* src = normed+t*D;
+      q.multiply(key, src, kv+t*D, m);
+      q.multiply(value, src, v+t*D, m);
       if (adapt) {
-        update.k.apply(q, tmp, kv+t*D, m);
-        update.v.apply(q, tmp, v+t*D, m);
+        update.k.apply(q, src, kv+t*D, m);
+        update.v.apply(q, src, v+t*D, m);
       }
-      for (uint32_t i = t; i < t+m; ++i) rope.apply(kv+i*D, 8, i, kn);
+      for (uint32_t i = t; i < t+m; ++i)
+        Rotary<HEAD>::apply(kv+i*D, 8, rope_cos+i*HALF, rope_sin+i*HALF, kn);
     }
-    // Generate queries in tiles so the encoder needs only two sequence-length buffers.
+    // Generate queries in tiles so SpeechDelta stays within TILE*rank and quantization matches baseline.
     for (uint32_t t = 0; t < n; t += TILE) {
       const auto m = std::min(TILE, n-t);
-      rms.apply(x+t*D, tmp, m);
-      q.multiply(query, tmp, work, m);
-      if (adapt) update.q.apply(q, tmp, work, m);
-      std::fill_n(context, m*D, 0.f);
-      for (uint32_t i = 0; i < m; ++i) {
-        rope.apply(work+i*D, 8, t+i, qn);
-        for (uint32_t h = 0; h < D; h += HEAD) {
-          for (uint32_t j = 0; j < n; ++j)
-            scores[j] = dot(work+i*D+h, kv+j*D+h, HEAD)/std::sqrt(float(HEAD));
-          softmax(scores, n);
-          for (uint32_t j = 0; j < n; ++j)
-            add(context+i*D+h, v+j*D+h, scores[j], HEAD);
-        }
-      }
+      const auto* src = normed+t*D;
+      q.multiply(query, src, work, m);
+      if (adapt) update.q.apply(q, src, work, m);
+      for (uint32_t i = 0; i < m; ++i)
+        Rotary<HEAD>::apply(work+i*D, 8, rope_cos+(t+i)*HALF, rope_sin+(t+i)*HALF, qn);
+      encoder_self_attention(work, kv, v, context, n, m);
       output.apply(q, context, tmp, m);
       if (adapt) update.o.apply(q, context, tmp, m);
       add(x+t*D, tmp, 1.f, m*D);
@@ -221,7 +229,7 @@ struct SpeechBridge {
     }
 
     void apply(QuantScratch& q, float* x, uint32_t n, float* rows, float* qkv,
-               float* tmp, float* scores) const {
+               float* tmp) const {
       local.apply(x, rows, n);
       for (uint32_t t = 0; t < n; ++t) {
         auto* y = x+t*W;
@@ -234,16 +242,7 @@ struct SpeechBridge {
       }
       for (uint32_t t = 0; t < n; t += TILE)
         queries.apply(q, x+t*W, std::min(TILE, n-t), tmp, qkv+t*3*W);
-      std::fill_n(rows, n*W, 0.f);
-      for (uint32_t t = 0; t < n; ++t) {
-        for (uint32_t h = 0; h < W; h += HEAD) {
-          for (uint32_t j = 0; j < n; ++j)
-            scores[j] = dot(qkv+t*3*W+h, qkv+j*3*W+W+h, HEAD)/std::sqrt(float(HEAD));
-          softmax(scores, n);
-          for (uint32_t j = 0; j < n; ++j)
-            add(rows+t*W+h, qkv+j*3*W+2*W+h, scores[j], HEAD);
-        }
-      }
+      bridge_self_attention(qkv, rows, n);
       for (uint32_t t = 0; t < n; t += TILE) {
         const uint32_t m = std::min(TILE, n-t);
         auto* y = x+t*W;
@@ -283,7 +282,7 @@ struct SpeechBridge {
       }
     }
     // The first 60 ms and 80 ms frames share an origin. Clamp only at the trailing edge.
-    Floats x(n*W), scores(n);
+    Floats x(n*W);
     for (uint32_t t = 0; t < n; ++t) {
       const auto left = std::min(4*t/3, frames-1), right = std::min(left+1, frames-1);
       const float alpha = float(4*t%3)/3.f;
@@ -293,7 +292,7 @@ struct SpeechBridge {
       }
     }
     for (const auto& block : body)
-      block.apply(q, x.data(), n, rows.data(), qkv.data(), tmp.data(), scores.data());
+      block.apply(q, x.data(), n, rows.data(), qkv.data(), tmp.data());
     Floats encoded(n*D);
     for (uint32_t t = 0; t < n; t += TILE) {
       const auto m = std::min(TILE, n-t);
@@ -339,12 +338,15 @@ struct SpeechEncoder {
     Floats tmp(TILE*D);
     // Retire attention buffers before materializing the decoder's memory.
     {
-      Floats kv(2*n*D), scores(n), context(TILE*D);
+      constexpr uint32_t HALF = AcousticAttention::HEAD/2;
+      Floats kv(2*n*D), normed(n*D), context(TILE*D), rope_cos(n*HALF), rope_sin(n*HALF);
+      encoder_rotary_tables(n, rope_cos.data(), rope_sin.data());
       const uint32_t width = layers.front().first.gate.w.rows;
       Floats work(2*TILE*std::max(width, D));
       for (const auto& layer : layers) {
         layer.first.apply(q, x.data(), n, tmp.data(), work.data());
-        layer.attention.apply(q, x.data(), n, kv.data(), tmp.data(), work.data(), context.data(), scores.data(), long_form);
+        layer.attention.apply(q, x.data(), n, kv.data(), normed.data(), tmp.data(), work.data(),
+                              context.data(), rope_cos.data(), rope_sin.data(), long_form);
         layer.conv.apply(q, x.data(), n, kv.data(), tmp.data(), work.data());
         layer.last.apply(q, x.data(), n, tmp.data(), work.data());
       }
@@ -598,6 +600,75 @@ struct Transcription final : Decoder {
   }
 };
 }  // namespace
+
+void encoder_rotary_tables(uint32_t n, float* rope_cos, float* rope_sin) {
+  static const Rotary<AcousticAttention::HEAD> rope;
+  rope.fill(n, rope_cos, rope_sin);
+}
+
+void encoder_rotary_apply(float* x, uint32_t count, const float* cs, const float* sn, const float* gain) {
+  Rotary<AcousticAttention::HEAD>::apply(x, count, cs, sn, gain);
+}
+
+void encoder_self_attention(const float* queries, const float* keys, const float* values,
+                            float* context, uint32_t n, uint32_t m) {
+  if (n == 0 || m == 0) return;
+  constexpr uint32_t HEAD = AcousticAttention::HEAD;
+  constexpr uint32_t HEADS = D/HEAD;
+  const float denom = std::sqrt(float(HEAD));
+  parallel_chunks(HEADS*m, 8, [&](uint32_t first, uint32_t end) {
+    float stack_scores[LIMIT];
+    Floats heap_scores;
+    float* scores = stack_scores;
+    if (n > LIMIT) {
+      heap_scores.resize(n);
+      scores = heap_scores.data();
+    }
+    for (uint32_t idx = first; idx < end; ++idx) {
+      const uint32_t head = idx / m;
+      const uint32_t i = idx % m;
+      const uint32_t h = head * HEAD;
+      const float* qrow = queries + i*D + h;
+      float* out = context + i*D + h;
+      std::fill_n(out, HEAD, 0.f);
+      for (uint32_t j = 0; j < n; ++j)
+        scores[j] = dot(qrow, keys + j*D + h, HEAD) / denom;
+      softmax(scores, n);
+      for (uint32_t j = 0; j < n; ++j)
+        add(out, values + j*D + h, scores[j], HEAD);
+    }
+  });
+}
+
+void bridge_self_attention(const float* qkv, float* rows, uint32_t n) {
+  if (n == 0) return;
+  constexpr uint32_t W = SpeechBridge::W;
+  constexpr uint32_t HEAD = SpeechBridge::HEAD;
+  constexpr uint32_t HEADS = W/HEAD;
+  const float denom = std::sqrt(float(HEAD));
+  parallel_chunks(HEADS*n, 16, [&](uint32_t first, uint32_t end) {
+    float stack_scores[LIMIT];
+    Floats heap_scores;
+    float* scores = stack_scores;
+    if (n > LIMIT) {
+      heap_scores.resize(n);
+      scores = heap_scores.data();
+    }
+    for (uint32_t idx = first; idx < end; ++idx) {
+      const uint32_t head = idx / n;
+      const uint32_t t = idx % n;
+      const uint32_t h = head * HEAD;
+      const float* qrow = qkv + t*3*W + h;
+      float* out = rows + t*W + h;
+      std::fill_n(out, HEAD, 0.f);
+      for (uint32_t j = 0; j < n; ++j)
+        scores[j] = dot(qrow, qkv + j*3*W + W + h, HEAD) / denom;
+      softmax(scores, n);
+      for (uint32_t j = 0; j < n; ++j)
+        add(out, qkv + j*3*W + 2*W + h, scores[j], HEAD);
+    }
+  });
+}
 
 std::unique_ptr<Decoder> read_transcription(Reader& r, const Header& h) {
   auto model = std::make_unique<Transcription>();

@@ -1,6 +1,7 @@
 #include "../src/quantized.h"
 #include "../src/mobile_internal.h"
 #include "../src/mobile_features.h"
+#include "../src/mobile_conformer.h"
 #include "../src/speech_utf8.h"
 #include "../src/english_numerals.h"
 #include "../src/speech_routing.h"
@@ -668,7 +669,118 @@ static bool check_aed_frontend() {
   return true;
 }
 
+static bool check_conformer_attention() {
+  constexpr uint32_t D = 768, EHEAD = 96, HALF = EHEAD / 2;
+  constexpr uint32_t W = 320, BHEAD = 80;
+  constexpr float EPS = 2.44140625e-10f;
+  std::mt19937 gen(4242);
+  std::uniform_real_distribution<float> dist(-1.f, 1.f);
+
+  auto check_close = [](const std::vector<float>& got, const std::vector<float>& ref,
+                        const char* label) -> bool {
+    float max_diff = 0.f, peak = 0.f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      if (!std::isfinite(got[i])) return false;
+      max_diff = std::max(max_diff, std::abs(got[i] - ref[i]));
+      peak = std::max(peak, std::abs(ref[i]));
+    }
+    if (peak <= 0.f || max_diff > 1e-5f) {
+      std::fprintf(stderr, "%s max_diff=%.6g, peak=%.6g\n", label, max_diff, peak);
+      return false;
+    }
+    return true;
+  };
+
+  // 1. Verify hoisted rotary tables match per-position cos/sin within FMA rounding.
+  constexpr uint32_t rope_n = 67;
+  std::vector<float> rope_cos(rope_n * HALF), rope_sin(rope_n * HALF), gain(EHEAD);
+  for (auto& g : gain) g = 0.5f + 0.5f * dist(gen);
+  mobile::conformer::encoder_rotary_tables(rope_n, rope_cos.data(), rope_sin.data());
+  std::vector<float> freq(HALF);
+  for (uint32_t j = 0; j < HALF; ++j) freq[j] = std::pow(10000.f, -float(2 * j) / EHEAD);
+  for (uint32_t pos : {0u, 1u, 15u, 16u, 66u}) {
+    std::vector<float> got(D), ref(D);
+    for (auto& v : got) v = dist(gen);
+    ref = got;
+    mobile::conformer::encoder_rotary_apply(got.data(), 8, rope_cos.data() + pos * HALF,
+                                            rope_sin.data() + pos * HALF, gain.data());
+    float cs[HALF], sn[HALF];
+    for (uint32_t j = 0; j < HALF; ++j) {
+      cs[j] = std::cos(pos * freq[j]);
+      sn[j] = std::sin(pos * freq[j]);
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+      float* x = ref.data() + i * EHEAD;
+      mobile::norm(x, gain.data(), x, EHEAD, EPS);
+      for (uint32_t j = 0; j < HALF; ++j) {
+        const float a = x[j], b = x[j + HALF];
+        x[j] = cs[j] * a - sn[j] * b;
+        x[j + HALF] = sn[j] * a + cs[j] * b;
+      }
+    }
+    if (!check_close(got, ref, "Conformer rotary")) return false;
+  }
+
+  // 2. Verify parallel encoder self-attention (inline short, multi-tile, and n > 512 heap fallback).
+  const struct { uint32_t n; uint32_t m; } enc_cases[] = {
+      {5, 1}, {5, 5}, {67, 16}, {67, 3}, {438, 16}, {530, 16},
+  };
+  for (const auto& c : enc_cases) {
+    std::vector<float> queries(c.m * D), keys(c.n * D), values(c.n * D);
+    for (auto& v : queries) v = dist(gen);
+    for (auto& v : keys) v = dist(gen);
+    for (auto& v : values) v = dist(gen);
+    std::vector<float> got(c.m * D, -99.f), ref(c.m * D, 0.f), single(D), scores(c.n);
+    mobile::conformer::encoder_self_attention(queries.data(), keys.data(), values.data(),
+                                              got.data(), c.n, c.m);
+    // Bit-identical parity between multi-core batch and inline single-row execution.
+    for (uint32_t i = 0; i < c.m; ++i) {
+      mobile::conformer::encoder_self_attention(queries.data() + i * D, keys.data(), values.data(),
+                                                single.data(), c.n, 1);
+      if (!std::equal(single.begin(), single.end(), got.begin() + i * D)) {
+        std::fprintf(stderr, "Conformer encoder_self_attention parallel vs inline mismatch (n=%u, m=%u)\n", c.n, c.m);
+        return false;
+      }
+    }
+    for (uint32_t i = 0; i < c.m; ++i) {
+      for (uint32_t h = 0; h < D; h += EHEAD) {
+        for (uint32_t j = 0; j < c.n; ++j)
+          scores[j] = mobile::dot(queries.data() + i * D + h, keys.data() + j * D + h, EHEAD) /
+                      std::sqrt(float(EHEAD));
+        mobile::softmax(scores.data(), c.n);
+        for (uint32_t j = 0; j < c.n; ++j)
+          mobile::add(ref.data() + i * D + h, values.data() + j * D + h, scores[j], EHEAD);
+      }
+    }
+    if (!check_close(got, ref, "Conformer encoder_self_attention")) return false;
+  }
+
+  // 3. Verify parallel bridge self-attention (inline short, multi-core, and n > 512 heap fallback).
+  for (uint32_t n : {5u, 67u, 438u, 530u}) {
+    std::vector<float> qkv(n * 3 * W);
+    for (auto& v : qkv) v = dist(gen);
+    std::vector<float> got(n * W, -99.f), ref(n * W, 0.f), scores(n);
+    mobile::conformer::bridge_self_attention(qkv.data(), got.data(), n);
+    for (uint32_t t = 0; t < n; ++t) {
+      for (uint32_t h = 0; h < W; h += BHEAD) {
+        for (uint32_t j = 0; j < n; ++j)
+          scores[j] = mobile::dot(qkv.data() + t * 3 * W + h, qkv.data() + j * 3 * W + W + h, BHEAD) /
+                      std::sqrt(float(BHEAD));
+        mobile::softmax(scores.data(), n);
+        for (uint32_t j = 0; j < n; ++j)
+          mobile::add(ref.data() + t * W + h, qkv.data() + j * 3 * W + 2 * W + h, scores[j], BHEAD);
+      }
+    }
+    if (!check_close(got, ref, "Conformer bridge_self_attention")) return false;
+  }
+  return true;
+}
+
 int main() {
+  if (!check_conformer_attention()) {
+    std::fprintf(stderr, "Conformer encoder/bridge attention or rotary tables diverged from serial reference\n");
+    return 1;
+  }
   if (!check_aed_frontend()) {
     std::fprintf(stderr, "AED frontend parallel Mel or chunked Conv2D diverged from reference\n");
     return 1;
