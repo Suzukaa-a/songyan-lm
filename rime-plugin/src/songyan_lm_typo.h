@@ -1,18 +1,20 @@
 // Pure keyboard-geometry, pinyin-parsing, touch-trace, and typo-repair helpers used by
 // songyan_lm_rime.cc. Kept free of librime so the logic can be unit tested standalone
-// (rime-plugin/tests/test_typo.cc). Header-only so hosts only copy one more file next to
-// songyan_lm_rime.cc.
+// (rime-plugin/tests/test_typo.cc). Header-only; hosts must keep
+// songyan_ime/songyan_ime_syllables.h alongside src/songyan_lm_typo.h.
 
 #ifndef SONGYAN_LM_TYPO_H_
 #define SONGYAN_LM_TYPO_H_
 
+#include "../songyan_ime/songyan_ime_syllables.h"
+
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -48,242 +50,57 @@ inline size_t CountUtf8Codepoints(const std::string& s) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Keyboard geometry. Staggered mobile QWERTY on an isotropic grid: one unit is one key pitch
-// both horizontally (key width) and vertically (row height).
+// Keyboard geometry (delegated to songyan_ime_syllables.h).
 
-struct KeyCenter {
-  float row;
-  float col;
-};
+using KeyCenter = songyan::ime::QwertyKeyCenter;
 
 inline const std::array<KeyCenter, 26>& QwertyKeyCenters() {
-  static const std::array<KeyCenter, 26> kCenters = []() {
-    std::array<KeyCenter, 26> centers{};
-    const char* rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
-    const float x_off[3] = {0.0f, 0.35f, 0.85f};
-    for (int r = 0; r < 3; ++r) {
-      for (int c = 0; rows[r][c] != '\0'; ++c) {
-        centers[static_cast<size_t>(rows[r][c] - 'a')] = {static_cast<float>(r),
-                                                          static_cast<float>(c) + x_off[r]};
-      }
-    }
-    return centers;
-  }();
-  return kCenters;
+  return songyan::ime::QwertyKeyCenters();
 }
 
 inline bool GetQwertyKeyCenter(char ch, float& out_r, float& out_c) {
   if (ch < 'a' || ch > 'z') return false;
-  const KeyCenter& k = QwertyKeyCenters()[static_cast<size_t>(ch - 'a')];
+  const KeyCenter& k = songyan::ime::QwertyKeyCenters()[static_cast<size_t>(ch - 'a')];
   out_r = k.row;
   out_c = k.col;
   return true;
 }
 
-struct QwertyNeighbor {
-  char key;
-  float dist;  // Euclidean key-centre distance in key pitches.
-};
+using QwertyNeighbor = songyan::ime::QwertyNeighbor;
 
 // Keys within this distance count as physical neighbours (covers the diagonal row-stagger).
-constexpr float kQwertyNeighborMaxDist = 1.25f;
+using songyan::ime::kQwertyNeighborMaxDist;
 
 inline const std::vector<QwertyNeighbor>& GetQwertyNeighbors(char ch) {
-  static const std::vector<QwertyNeighbor> kEmpty;
-  static const std::array<std::vector<QwertyNeighbor>, 26> kTable = []() {
-    std::array<std::vector<QwertyNeighbor>, 26> tbl;
-    const auto& centers = QwertyKeyCenters();
-    for (int a = 0; a < 26; ++a) {
-      for (int b = 0; b < 26; ++b) {
-        if (a == b) continue;
-        const float dr = centers[a].row - centers[b].row;
-        const float dc = centers[a].col - centers[b].col;
-        const float d = std::hypot(dr, dc);
-        if (d <= kQwertyNeighborMaxDist) {
-          tbl[static_cast<size_t>(a)].push_back({static_cast<char>('a' + b), d});
-        }
-      }
-      std::sort(tbl[static_cast<size_t>(a)].begin(), tbl[static_cast<size_t>(a)].end(),
-                [](const QwertyNeighbor& x, const QwertyNeighbor& y) {
-                  return x.dist != y.dist ? x.dist < y.dist : x.key < y.key;
-                });
-    }
-    return tbl;
-  }();
-  if (ch < 'a' || ch > 'z') return kEmpty;
-  return kTable[static_cast<size_t>(ch - 'a')];
+  return songyan::ime::GetQwertyNeighbors(ch);
 }
 
 // Host touch offsets are clamped to this many key pitches from the tapped key centre.
-constexpr float kTouchOffsetClamp = 0.75f;
+using songyan::ime::kTouchOffsetClamp;
 
 // Noisy-channel cost of reading a tap on `typed` as a mistyped `neighbor`, in squared key
-// pitches: |touch - neighbor|^2 - |touch - typed|^2. Under an isotropic Gaussian touch model this
-// is 2*sigma^2 * (log p(touch | typed) - log p(touch | neighbor)). With no offset (dx = dy = 0)
-// it is base_dist^2, so a horizontal neighbour costs exactly 1.0 with or without touch data.
-// dx is right-positive in key widths, dy is down-positive in row heights.
+// pitches: |touch - neighbor|^2 - |touch - typed|^2. Delegated to songyan_ime_syllables.h.
 inline float TouchAdjustedNeighborDist(char typed, char neighbor, float base_dist, float dx,
                                        float dy) {
-  float r0 = 0.0f, c0 = 0.0f, r1 = 0.0f, c1 = 0.0f;
-  if (!GetQwertyKeyCenter(typed, r0, c0) || !GetQwertyKeyCenter(neighbor, r1, c1)) {
-    return base_dist * base_dist;
-  }
-  const float tr = r0 + dy;
-  const float tc = c0 + dx;
-  const float d_nb_sq = (r1 - tr) * (r1 - tr) + (c1 - tc) * (c1 - tc);
-  const float d_self_sq = dx * dx + dy * dy;
-  return std::clamp(d_nb_sq - d_self_sq, 0.25f, 2.0f);
+  return songyan::ime::TouchAdjustedNeighborCost(typed, neighbor, base_dist, dx, dy);
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pinyin syllables.
+// Pinyin syllables (delegated to songyan_ime_syllables.h).
 
 // Exact Xiaohe Double Pinyin (songyan_flypy) encoder matching songyan_algebra.yaml.
 inline std::string CanonicalSyllableToFlypy(const std::string& syl) {
-  if (syl.empty()) return {};
-  // Zero-initial syllables: a->aa, e->ee, o->oo, ai->ai, ang->ah, eng->eg, etc.
-  if (syl == "a" || syl == "e" || syl == "o") return syl + syl;
-  if (syl == "ai" || syl == "ei" || syl == "ao" || syl == "ou" || syl == "an" || syl == "en" ||
-      syl == "er") {
-    return syl;
-  }
-  if (syl == "ang") return "ah";
-  if (syl == "eng") return "eg";
-
-  char init = syl[0];
-  size_t fin_pos = 1;
-  if (syl.size() >= 2 && syl[1] == 'h') {
-    if (syl[0] == 's') { init = 'u'; fin_pos = 2; }
-    else if (syl[0] == 'c') { init = 'i'; fin_pos = 2; }
-    else if (syl[0] == 'z') { init = 'v'; fin_pos = 2; }
-  }
-  std::string fin = syl.substr(fin_pos);
-  char f = '\0';
-  if (fin == "a" || fin == "o" || fin == "e" || fin == "i" || fin == "u" || fin == "v") f = fin[0];
-  else if (fin == "iu") f = 'q';
-  else if (fin == "ei") f = 'w';
-  else if (fin == "uan") f = 'r';
-  else if (fin == "ue" || fin == "ve") f = 't';
-  else if (fin == "un") f = 'y';
-  else if (fin == "uo") f = 'o';
-  else if (fin == "ie") f = 'p';
-  else if (fin == "ong" || fin == "iong") f = 's';
-  else if (fin == "ing" || fin == "uai") f = 'k';
-  else if (fin == "ai") f = 'd';
-  else if (fin == "en") f = 'f';
-  else if (fin == "eng") f = 'g';
-  else if (fin == "iang" || fin == "uang") f = 'l';
-  else if (fin == "ang") f = 'h';
-  else if (fin == "ian") f = 'm';
-  else if (fin == "an") f = 'j';
-  else if (fin == "ou") f = 'z';
-  else if (fin == "ia" || fin == "ua") f = 'x';
-  else if (fin == "iao") f = 'n';
-  else if (fin == "ao") f = 'c';
-  else if (fin == "ui") f = 'v';
-  else if (fin == "in") f = 'b';
-  if (f == '\0') return {};
-  return std::string{init, f};
+  return songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kXiaohe);
 }
 
 // Exact Ziranma Double Pinyin (songyan_double_pinyin) encoder matching songyan_algebra.yaml.
 inline std::string CanonicalSyllableToZiranma(const std::string& syl) {
-  if (syl.empty()) return {};
-  if (syl == "a" || syl == "e" || syl == "o") return syl + syl;
-  if (syl == "ai" || syl == "ei" || syl == "ao" || syl == "ou" || syl == "an" || syl == "en" ||
-      syl == "er") {
-    return syl;
-  }
-  if (syl == "ang") return "ah";
-  if (syl == "eng") return "eg";
-
-  char init = syl[0];
-  size_t fin_pos = 1;
-  if (syl.size() >= 2 && syl[1] == 'h') {
-    if (syl[0] == 's') { init = 'u'; fin_pos = 2; }
-    else if (syl[0] == 'c') { init = 'i'; fin_pos = 2; }
-    else if (syl[0] == 'z') { init = 'v'; fin_pos = 2; }
-  }
-  std::string fin = syl.substr(fin_pos);
-  char f = '\0';
-  if (fin == "a" || fin == "o" || fin == "e" || fin == "i" || fin == "u" || fin == "v") f = fin[0];
-  else if (fin == "iu") f = 'q';
-  else if (fin == "ia" || fin == "ua") f = 'w';
-  else if (fin == "uan" || fin == "van") f = 'r';
-  else if (fin == "ue" || fin == "ve") f = 't';
-  else if (fin == "ing" || fin == "uai") f = 'y';
-  else if (fin == "uo") f = 'o';
-  else if (fin == "un" || fin == "vn") f = 'p';
-  else if (fin == "ong" || fin == "iong") f = 's';
-  else if (fin == "iang" || fin == "uang") f = 'd';
-  else if (fin == "en") f = 'f';
-  else if (fin == "eng") f = 'g';
-  else if (fin == "ang") f = 'h';
-  else if (fin == "ian") f = 'm';
-  else if (fin == "an") f = 'j';
-  else if (fin == "iao") f = 'c';
-  else if (fin == "ao") f = 'k';
-  else if (fin == "ai") f = 'l';
-  else if (fin == "ei") f = 'z';
-  else if (fin == "ie") f = 'x';
-  else if (fin == "ui") f = 'v';
-  else if (fin == "ou") f = 'b';
-  else if (fin == "in") f = 'n';
-  if (f == '\0') return {};
-  return std::string{init, f};
+  return songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kZiranma);
 }
 
 // Exact Microsoft Double Pinyin (songyan_mspy) encoder matching songyan_algebra.yaml.
 inline std::string CanonicalSyllableToMspy(const std::string& syl) {
-  if (syl.empty()) return {};
-  if (syl == "a") return "oa";
-  if (syl == "o") return "oo";
-  if (syl == "e") return "oe";
-  if (syl == "ai") return "ol";
-  if (syl == "ei") return "oz";
-  if (syl == "ao") return "ok";
-  if (syl == "ou") return "ob";
-  if (syl == "an") return "oj";
-  if (syl == "en") return "of";
-  if (syl == "ang") return "oh";
-  if (syl == "eng") return "og";
-  if (syl == "er") return "or";
-
-  char init = syl[0];
-  size_t fin_pos = 1;
-  if (syl.size() >= 2 && syl[1] == 'h') {
-    if (syl[0] == 's') { init = 'u'; fin_pos = 2; }
-    else if (syl[0] == 'c') { init = 'i'; fin_pos = 2; }
-    else if (syl[0] == 'z') { init = 'v'; fin_pos = 2; }
-  }
-  std::string fin = syl.substr(fin_pos);
-  char f = '\0';
-  if (fin == "a" || fin == "o" || fin == "e" || fin == "i" || fin == "u") f = fin[0];
-  else if (fin == "v" || fin == "uai") f = 'y';
-  else if (fin == "iu") f = 'q';
-  else if (fin == "ia" || fin == "ua") f = 'w';
-  else if (fin == "uan") f = 'r';
-  else if (fin == "ue") f = 't';
-  else if (fin == "ve" || fin == "ui") f = 'v';
-  else if (fin == "uo") f = 'o';
-  else if (fin == "un") f = 'p';
-  else if (fin == "ong" || fin == "iong") f = 's';
-  else if (fin == "iang" || fin == "uang") f = 'd';
-  else if (fin == "en") f = 'f';
-  else if (fin == "eng") f = 'g';
-  else if (fin == "ang") f = 'h';
-  else if (fin == "ian") f = 'm';
-  else if (fin == "an") f = 'j';
-  else if (fin == "iao") f = 'c';
-  else if (fin == "ao") f = 'k';
-  else if (fin == "ai") f = 'l';
-  else if (fin == "ing") f = ';';
-  else if (fin == "ei") f = 'z';
-  else if (fin == "ie") f = 'x';
-  else if (fin == "ou") f = 'b';
-  else if (fin == "in") f = 'n';
-  if (f == '\0') return {};
-  return std::string{init, f};
+  return songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kMicrosoft);
 }
 
 enum class Layout { kOther, kFullPinyin, kFlypy, kZiranma, kMspy };
@@ -298,23 +115,27 @@ inline bool IsLayoutKeyChar(char ch, Layout layout) {
 
 inline std::string CanonicalSyllableToDoublePinyin(const std::string& syl, Layout layout) {
   switch (layout) {
-    case Layout::kFlypy: return CanonicalSyllableToFlypy(syl);
-    case Layout::kZiranma: return CanonicalSyllableToZiranma(syl);
-    case Layout::kMspy: return CanonicalSyllableToMspy(syl);
+    case Layout::kFlypy:
+      return songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kXiaohe);
+    case Layout::kZiranma:
+      return songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kZiranma);
+    case Layout::kMspy:
+      return songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kMicrosoft);
     default: return {};
   }
 }
 
 // Secondary derived double-pinyin code for algebra `derive/` rules (e.g. mspy `ve -> t` for nve/lve).
+// Kept restricted to Layout::kMspy so Xiaohe and Ziranma repair tables do not gain j/q/x/y+v codes.
 inline std::string CanonicalSyllableToDoublePinyinAlt(const std::string& syl, Layout layout) {
-  if (layout == Layout::kMspy && syl.size() == 3 && syl[1] == 'v' && syl[2] == 'e') {
-    return std::string{syl[0], 't'};
-  }
-  return {};
+  if (layout != Layout::kMspy) return {};
+  std::string alt;
+  songyan::ime::EncodeDoublePinyin(syl, songyan::ime::DoublePinyinLayout::kMicrosoft, &alt);
+  return alt;
 }
 
 // Longest Mandarin syllable in keys ("zhuang", "chuang", "shuang").
-constexpr size_t kMaxSyllableKeys = 6;
+using songyan::ime::kMaxSyllableKeys;
 
 // Packs 1..6 lowercase keys (plus ';' for mspy `ing`) into a unique non-zero integer so syllable
 // lookups on keystroke paths never build substrings. Returns 0 for anything else.
@@ -357,57 +178,38 @@ struct StaticPinyinTables {
 
 inline const StaticPinyinTables& GetStaticPinyinTables() {
   static const StaticPinyinTables kTables = []() {
-    static const char kSyllables[] =
-        "a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu "
-        "ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou "
-        "chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo "
-        "da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo "
-        "e ei en eng er fa fan fang fei fen feng fiao fo fou fu "
-        "ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo "
-        "ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo "
-        "ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun "
-        "ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo "
-        "la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lue lun luo lv lve "
-        "ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu "
-        "na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nue nun nuo nv nve "
-        "o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu "
-        "qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun "
-        "ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo "
-        "sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou "
-        "shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo "
-        "ta tai tan tang tao te tei teng ti tian tiao tie ting tong tou tu tuan tui tun tuo "
-        "wa wai wan wang wei wen weng wo wu "
-        "xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun "
-        "ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun "
-        "za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi "
-        "zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo";
     StaticPinyinTables t;
     t.full_syls.reserve(512);
     t.full_prefixes.reserve(512);
     t.flypy_codes.reserve(512);
     t.ziranma_codes.reserve(512);
     t.mspy_codes.reserve(512);
-    const char* p = kSyllables;
-    while (*p) {
-      while (*p == ' ') ++p;
-      const char* s = p;
-      while (*p && *p != ' ') ++p;
-      if (p > s) {
-        std::string syl(s, static_cast<size_t>(p - s));
-        t.full_syls.insert(PackKeys(syl));
-        for (size_t l = 1; l < syl.size(); ++l) {
-          t.full_prefixes.insert(PackKeys(syl.data(), l));
-        }
-        std::string fc = CanonicalSyllableToFlypy(syl);
-        if (fc.size() == 2) t.flypy_codes.insert(PackKeys(fc));
-        std::string zc = CanonicalSyllableToZiranma(syl);
-        if (zc.size() == 2) t.ziranma_codes.insert(PackKeys(zc));
-        std::string mc = CanonicalSyllableToMspy(syl);
-        if (mc.size() == 2) t.mspy_codes.insert(PackKeys(mc));
-        std::string mc_alt = CanonicalSyllableToDoublePinyinAlt(syl, Layout::kMspy);
-        if (mc_alt.size() == 2) t.mspy_codes.insert(PackKeys(mc_alt));
+    auto register_full = [&](std::string_view syl) {
+      t.full_syls.insert(PackKeys(syl.data(), syl.size()));
+      for (size_t l = 1; l < syl.size(); ++l) {
+        t.full_prefixes.insert(PackKeys(syl.data(), l));
       }
+    };
+    for (const auto& spec : songyan::ime::kMandarinSyllables) {
+      const std::string_view sv(spec.spelling);
+      // Omit rare interjections (hm, hng, ng) from full-pinyin tables so typos like
+      // "nihng" remain kBroken for repair instead of parsing as "ni" + "hng".
+      if (sv != "hm" && sv != "hng" && sv != "ng") {
+        register_full(sv);
+      }
+      const std::string syl(sv);
+      std::string fc = CanonicalSyllableToFlypy(syl);
+      if (fc.size() == 2) t.flypy_codes.insert(PackKeys(fc));
+      std::string zc = CanonicalSyllableToZiranma(syl);
+      if (zc.size() == 2) t.ziranma_codes.insert(PackKeys(zc));
+      std::string mc = CanonicalSyllableToMspy(syl);
+      if (mc.size() == 2) t.mspy_codes.insert(PackKeys(mc));
+      std::string mc_alt = CanonicalSyllableToDoublePinyinAlt(syl, Layout::kMspy);
+      if (mc_alt.size() == 2) t.mspy_codes.insert(PackKeys(mc_alt));
     }
+    // Retain lue/nue variants matching songyan::ime::LookupSyllableId() normalization.
+    register_full("lue");
+    register_full("nue");
     return t;
   }();
   return kTables;
@@ -462,10 +264,17 @@ inline int StaticFullPinyinMinSyls(const std::string& keys,
 }
 
 inline Layout LayoutForSchema(const std::string& schema_id) {
-  if (schema_id == "songyan_pinyin") return Layout::kFullPinyin;
-  if (schema_id == "songyan_flypy") return Layout::kFlypy;
-  if (schema_id == "songyan_double_pinyin") return Layout::kZiranma;
-  if (schema_id == "songyan_mspy") return Layout::kMspy;
+  const songyan::ime::SchemaRoute route = songyan::ime::RouteSongyanSchema(schema_id);
+  if (!route.handled) return Layout::kOther;
+  if (route.mode == songyan::ime::InputMode::kPinyin26) return Layout::kFullPinyin;
+  if (route.mode == songyan::ime::InputMode::kDoublePinyin) {
+    switch (route.dp_layout) {
+      case songyan::ime::DoublePinyinLayout::kXiaohe: return Layout::kFlypy;
+      case songyan::ime::DoublePinyinLayout::kZiranma: return Layout::kZiranma;
+      case songyan::ime::DoublePinyinLayout::kMicrosoft: return Layout::kMspy;
+      default: return Layout::kOther;
+    }
+  }
   return Layout::kOther;
 }
 

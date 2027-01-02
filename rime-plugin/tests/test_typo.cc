@@ -117,6 +117,7 @@ void TestPackAndParse() {
   CHECK(PackKeys("a") != PackKeys("aa"));
   CHECK(PackKeys("ab") != PackKeys("ba"));
   const auto& t = GetStaticPinyinTables();
+  CHECK(t.full_syls.size() == 415);
   CHECK(StaticFullPinyinMinSyls("xian", t.full_syls) == 1);
   CHECK(StaticFullPinyinMinSyls("nihao", t.full_syls) == 2);
   CHECK(StaticFullPinyinMinSyls("nihx", t.full_syls) == 0);
@@ -125,6 +126,7 @@ void TestPackAndParse() {
   CHECK(ClassifyInputParse("nihao", Layout::kFullPinyin) == InputParseKind::kCleanComplete);
   CHECK(ClassifyInputParse("nihaozh", Layout::kFullPinyin) == InputParseKind::kIncompleteTrailing);
   CHECK(ClassifyInputParse("kuaidkgui", Layout::kFullPinyin) == InputParseKind::kBroken);
+  CHECK(ClassifyInputParse("nihng", Layout::kFullPinyin) == InputParseKind::kBroken);
   CHECK(ClassifyInputParse("nihao", Layout::kOther) == InputParseKind::kOther);
   CHECK(ClassifyInputParse("n", Layout::kFullPinyin) == InputParseKind::kOther);
   CHECK(ClassifyInputParse("ni hao", Layout::kFullPinyin) == InputParseKind::kOther);
@@ -132,6 +134,38 @@ void TestPackAndParse() {
   CHECK(ClassifyInputParse("nihc", Layout::kFlypy) == InputParseKind::kCleanComplete);
   CHECK(ClassifyInputParse("nihcx", Layout::kFlypy) == InputParseKind::kIncompleteTrailing);
   CHECK(ClassifyInputParse("nizqhc", Layout::kFlypy) == InputParseKind::kBroken);  // "zq" invalid.
+
+  // Regression checks: lue/nue remain valid full-pinyin syllables and prefixes.
+  CHECK(t.full_syls.count(PackKeys("lue")) == 1);
+  CHECK(t.full_syls.count(PackKeys("nue")) == 1);
+  CHECK(t.full_prefixes.count(PackKeys("lu")) == 1);
+  CHECK(t.full_prefixes.count(PackKeys("nu")) == 1);
+  CHECK(StaticFullPinyinMinSyls("lue", t.full_syls) == 1);
+  CHECK(StaticFullPinyinMinSyls("nue", t.full_syls) == 1);
+  CHECK(ClassifyInputParse("lue", Layout::kFullPinyin) == InputParseKind::kCleanComplete);
+  CHECK(ClassifyInputParse("nue", Layout::kFullPinyin) == InputParseKind::kCleanComplete);
+  CHECK(ClassifyInputParse("lueduo", Layout::kFullPinyin) == InputParseKind::kCleanComplete);
+  CHECK(ClassifyInputParse("nuedai", Layout::kFullPinyin) == InputParseKind::kCleanComplete);
+
+  // Regression checks: LayoutForSchema() parity across known and unknown schemas.
+  CHECK(LayoutForSchema("songyan_pinyin") == Layout::kFullPinyin);
+  CHECK(LayoutForSchema("songyan_flypy") == Layout::kFlypy);
+  CHECK(LayoutForSchema("songyan_double_pinyin") == Layout::kZiranma);
+  CHECK(LayoutForSchema("songyan_mspy") == Layout::kMspy);
+  CHECK(LayoutForSchema("songyan_abc") == Layout::kOther);
+  CHECK(LayoutForSchema("songyan_sogou") == Layout::kOther);
+  CHECK(LayoutForSchema("songyan_ziguang") == Layout::kOther);
+  CHECK(LayoutForSchema("songyan_jyutping") == Layout::kOther);
+  CHECK(LayoutForSchema("luna_pinyin") == Layout::kOther);
+  CHECK(LayoutForSchema("") == Layout::kOther);
+
+  // Regression checks: DoublePinyinAlt remains restricted to MSPY (no j/q/x/y+v for Xiaohe/Ziranma).
+  CHECK(CanonicalSyllableToDoublePinyinAlt("lve", Layout::kMspy) == "lt");
+  CHECK(CanonicalSyllableToDoublePinyinAlt("nve", Layout::kMspy) == "nt");
+  CHECK(CanonicalSyllableToDoublePinyinAlt("ju", Layout::kFlypy).empty());
+  CHECK(CanonicalSyllableToDoublePinyinAlt("qu", Layout::kZiranma).empty());
+  CHECK(CanonicalSyllableToDoublePinyinAlt("nve", Layout::kFlypy).empty());
+  CHECK(CanonicalSyllableToDoublePinyinAlt("nve", Layout::kZiranma).empty());
 }
 
 void TestTouchTrace() {
