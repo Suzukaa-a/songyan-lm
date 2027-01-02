@@ -283,7 +283,7 @@ struct sym_context {
   bool response = true;
   KVPages<128> compact, dictation;
   std::vector<float> key, value;
-  std::vector<float> x, tmp, z, q, attn, gate, logits, cos, sin;
+  std::vector<float> x, tmp, z, q, attn, gate, logits, period, cos, sin;
   QuantScratch scratch;
 #ifdef SONGYAN_KEYBOARD_ONLY
   static constexpr Acoustic* speech = nullptr;
@@ -322,8 +322,12 @@ struct sym_context {
       : m(model), capacity(cap), history(base),
         states(new float[size_t(cap) * m->h.d]), x(m->h.d), tmp(m->h.d),
         z(std::max(m->h.d, m->h.heads*m->h.head_dim())), q(m->h.heads*m->h.head_dim()),
-        attn(cap), gate(2*std::max({m->h.shared, m->h.expert, m->h.response})), logits(m->h.vocab),
-        cos(m->h.head_dim()/2), sin(m->h.head_dim()/2), prefix(cap), prompt(cap) {
+        attn(size_t(cap)*m->h.kv_heads),
+        gate(2*std::max({m->h.shared, m->h.expert, m->h.response})), logits(m->h.vocab),
+        period(m->h.head_dim()/2), cos(m->h.head_dim()/2), sin(m->h.head_dim()/2),
+        prefix(cap), prompt(cap) {
+    const uint32_t dim = m->h.head_dim();
+    for (uint32_t j = 0; j < dim/2; ++j) period[j] = std::pow(m->h.theta, 2.f*j/dim);
     if (m->h.aligned()) {
       // Only populated positions touch physical memory. Dictation gets its own
       // allocation so its prefix can be released as soon as the microphone closes.
@@ -331,7 +335,7 @@ struct sym_context {
     } else {
       cache.resize(cache_count());
     }
-    key.resize(m->h.kv_heads*m->h.head_dim());
+    key.resize(m->h.kv_heads*dim);
     value.resize(key.size());
     scratch.q.resize(m->h.d);
   }
@@ -363,28 +367,31 @@ struct sym_context {
     std::copy_n(parent.states.get() + index, m->h.d, states.get() + index);
   }
 
-  void heads(float* a, const float* weight, uint32_t n) {
+  void heads(float* a, const float* weight, uint32_t n, const float* c, const float* s) const {
     const uint32_t dim = m->h.head_dim();
     for (uint32_t h = 0; h < n; ++h, a += dim) {
       norm(a, weight, a, dim, m->h.eps);
       for (uint32_t j = 0; j < dim/2; ++j) {
         float u = a[j], v = a[j+dim/2];
-        a[j] = u*cos[j] - v*sin[j];
-        a[j+dim/2] = v*cos[j] + u*sin[j];
+        a[j] = u*c[j] - v*s[j];
+        a[j+dim/2] = v*c[j] + u*s[j];
       }
     }
   }
 
   template<uint32_t Dim>
   void attention(PackedKV<Dim>* past, const Layer& layer, uint32_t i, uint32_t pos,
-                 float* query_row, float* k, const float* v, float* out) {
+                 float* query_row, float* k, const float* v, float* out,
+                 const float* c, const float* s, uint32_t first, uint32_t last) {
     constexpr float scale = Dim == 128 ? .08838834764831845f : .125f;
     const auto& h = m->h;
-    heads(query_row, layer.qn, h.heads);
-    heads(k, layer.kn, h.kv_heads);
     const auto shared = history_size();
     const auto local = pos-shared;
-    for (uint32_t a = 0; a < h.kv_heads; ++a) {
+    const uint32_t group = h.heads/h.kv_heads;
+    float* scores = attn.data() + size_t(first)*capacity;
+    for (uint32_t a = first; a < last; ++a) {
+      heads(k+Dim*a, layer.kn, 1, c, s);
+      heads(query_row+group*a*Dim, layer.qn, group, c, s);
       const size_t head = i*h.kv_heads+a;
       auto* suffix = past + head*stride();
       const PackedKV<Dim>* prompt_kv = nullptr;
@@ -394,19 +401,18 @@ struct sym_context {
       }
       suffix[local].key.store(k+Dim*a);
       suffix[local].value.store(v+Dim*a);
-      const uint32_t group = h.heads/h.kv_heads;
       for (uint32_t b = 0; b < group; ++b) {
         const auto start = (group*a+b)*Dim;
         const songyan::QuantQuery<Dim> query(query_row+start);
         for (uint32_t j = 0; j < shared; ++j)
-          attn[j] = prompt_kv[j].key.dot(query) * scale;
+          scores[j] = prompt_kv[j].key.dot(query) * scale;
         for (uint32_t j = 0; j <= local; ++j)
-          attn[shared+j] = suffix[j].key.dot(query) * scale;
-        softmax(attn.data(), pos+1);
+          scores[shared+j] = suffix[j].key.dot(query) * scale;
+        softmax(scores, pos+1);
         auto* o = out+start;
         std::fill_n(o, Dim, 0.f);
-        for (uint32_t j = 0; j < shared; ++j) prompt_kv[j].value.accumulate(o, attn[j]);
-        for (uint32_t j = 0; j <= local; ++j) suffix[j].value.accumulate(o, attn[shared+j]);
+        for (uint32_t j = 0; j < shared; ++j) prompt_kv[j].value.accumulate(o, scores[j]);
+        for (uint32_t j = 0; j <= local; ++j) suffix[j].value.accumulate(o, scores[shared+j]);
       }
     }
   }
@@ -421,10 +427,16 @@ struct sym_context {
       layer.dq.add(layer.q, layer.rank, z.data(), q.data());
       layer.dv.add(layer.v, layer.rank, z.data(), value.data());
     }
-    if (h.aligned())
-      attention(packed(), layer, i, pos, q.data(), key.data(), value.data(), z.data());
-    else
-      attention(cache.data(), layer, i, pos, q.data(), key.data(), value.data(), z.data());
+    auto run = [&](uint32_t first, uint32_t last) {
+      if (h.aligned())
+        attention(packed(), layer, i, pos, q.data(), key.data(), value.data(), z.data(),
+                  cos.data(), sin.data(), first, last);
+      else
+        attention(cache.data(), layer, i, pos, q.data(), key.data(), value.data(), z.data(),
+                  cos.data(), sin.data(), first, last);
+    };
+    if (pos + 1 < 128) run(0, h.kv_heads);
+    else songyan::parallel_chunks(h.kv_heads, h.kv_heads >= 4 ? 2u : 1u, run);
     scratch.multiply(layer.o, z.data(), tmp.data());
     add(x.data(), tmp.data(), 1.f, h.d);
   }
@@ -447,7 +459,12 @@ struct sym_context {
     if (h.routed) routed(l, z.data(), x.data());
   }
 
-  void routed(const Layer& l, const float* input, float* out) {
+  struct Route {
+    int expert[2];
+    float weight[2];
+  };
+
+  Route route_token(const Layer& l, const float* input) const {
     const auto& h = m->h;
     float p[E];
     for (uint32_t j = 0; j < E; ++j) p[j] = dot(input, l.router + j*h.d, h.d);
@@ -472,11 +489,18 @@ struct sym_context {
       else if (better(i, b)) b = i;
     }
     const float denom = std::max(p[a]+p[b], 1.e-12f);
-    for (int expert : {a, b}) {
-      scratch.multiply(l.expert_gu[expert], input, gate.data());
+    const float scale = h.aligned() ? 2.f : 1.f;
+    return {{a, b}, {scale*p[a]/denom, scale*p[b]/denom}};
+  }
+
+  void routed(const Layer& l, const float* input, float* out) {
+    const auto& h = m->h;
+    const auto r = route_token(l, input);
+    for (int k = 0; k < 2; ++k) {
+      scratch.multiply(l.expert_gu[r.expert[k]], input, gate.data());
       swiglu(gate.data(), gate.data()+h.expert, h.expert);
-      scratch.multiply(l.expert_down[expert], gate.data(), tmp.data());
-      add(out, tmp.data(), (h.aligned() ? 2.f : 1.f)*p[expert]/denom, h.d);
+      scratch.multiply(l.expert_down[r.expert[k]], gate.data(), tmp.data());
+      add(out, tmp.data(), r.weight[k], h.d);
     }
   }
 
@@ -487,15 +511,15 @@ struct sym_context {
     advance(id);
   }
 
-  void angles(uint32_t pos) {
-    const auto& h = m->h;
-    const auto dim = h.head_dim();
-    for (uint32_t j = 0; j < dim/2; ++j) {
-      float phase = pos / std::pow(h.theta, 2.f*j/dim);
-      cos[j] = std::cos(phase);
-      sin[j] = std::sin(phase);
+  void angles(uint32_t pos, float* c, float* s) const {
+    const uint32_t half = m->h.head_dim()/2;
+    for (uint32_t j = 0; j < half; ++j) {
+      const float phase = pos / period[j];
+      c[j] = std::cos(phase);
+      s[j] = std::sin(phase);
     }
   }
+  void angles(uint32_t pos) { angles(pos, cos.data(), sin.data()); }
 
   void advance(uint32_t id) {
     const auto& h = m->h;
@@ -517,10 +541,13 @@ struct sym_context {
     Floats block(tile*d), residual(tile*d), scaled(tile*std::max(d, qdim));
     Floats queries(tile*qdim), keys(tile*kv), values(tile*kv);
     Floats gates(tile*h.shared), ups(tile*h.shared);
+    Floats moe_in(h.routed ? tile*d : 0), moe_gu(h.routed ? tile*2*h.expert : 0);
+    float tile_cos[tile][64], tile_sin[tile][64];
     QuantScratch local;
     for (uint32_t start = 0; start < count; start += tile) {
       const uint32_t n = std::min(tile, count-start);
       std::copy_n(features+start*d, n*d, block.data());
+      for (uint32_t t = 0; t < n; ++t) angles(length+t, tile_cos[t], tile_sin[t]);
       for (uint32_t i = 0; i < h.layers; ++i) {
         const auto& l = m->layers[i];
         for (uint32_t t = 0; t < n; ++t)
@@ -532,11 +559,14 @@ struct sym_context {
           l.dq.add(l.q, l.rank, scaled.data()+t*d, queries.data()+t*qdim);
           l.dv.add(l.v, l.rank, scaled.data()+t*d, values.data()+t*kv);
         }
-        for (uint32_t t = 0; t < n; ++t) {
-          angles(length+t);
-          attention(packed(), l, i, length+t, queries.data()+t*qdim,
-                            keys.data()+t*kv, values.data()+t*kv, scaled.data()+t*qdim);
-        }
+        auto attend = [&](uint32_t first, uint32_t last) {
+          for (uint32_t t = 0; t < n; ++t)
+            attention(packed(), l, i, length+t, queries.data()+t*qdim,
+                      keys.data()+t*kv, values.data()+t*kv, scaled.data()+t*qdim,
+                      tile_cos[t], tile_sin[t], first, last);
+        };
+        if (n*(length+n) < 128) attend(0, h.kv_heads);
+        else songyan::parallel_chunks(h.kv_heads, h.kv_heads >= 4 ? 2u : 1u, attend);
         local.prefill(l.o, scaled.data(), residual.data(), n);
         add(block.data(), residual.data(), 1.f, n*d);
         for (uint32_t t = 0; t < n; ++t)
@@ -546,8 +576,37 @@ struct sym_context {
         swiglu(gates.data(), ups.data(), n*h.shared);
         local.prefill(l.down, gates.data(), residual.data(), n);
         add(block.data(), residual.data(), 1.f, n*d);
-        if (h.routed) for (uint32_t t = 0; t < n; ++t)
-          routed(l, scaled.data()+t*d, block.data()+t*d);
+        if (h.routed) {
+          uint8_t expert_tokens[E][tile];
+          float expert_weights[E][tile];
+          uint32_t expert_counts[E]{};
+          for (uint32_t t = 0; t < n; ++t) {
+            const auto r = route_token(l, scaled.data()+size_t(t)*d);
+            for (int k = 0; k < 2; ++k) {
+              const int e = r.expert[k];
+              const uint32_t idx = expert_counts[e]++;
+              expert_tokens[e][idx] = uint8_t(t);
+              expert_weights[e][idx] = r.weight[k];
+            }
+          }
+          for (uint32_t e = 0; e < E; ++e) {
+            const uint32_t m_count = expert_counts[e];
+            if (!m_count) continue;
+            for (uint32_t k = 0; k < m_count; ++k)
+              std::copy_n(scaled.data()+size_t(expert_tokens[e][k])*d, d,
+                          moe_in.data()+size_t(k)*d);
+            local.prefill(l.expert_gu[e], moe_in.data(), moe_gu.data(), m_count);
+            for (uint32_t k = 0; k < m_count; ++k) {
+              float* row = moe_gu.data()+size_t(k)*2*h.expert;
+              swiglu(row, row+h.expert, h.expert);
+              if (k) std::copy_n(row, h.expert, moe_gu.data()+size_t(k)*h.expert);
+            }
+            local.prefill(l.expert_down[e], moe_gu.data(), residual.data(), m_count);
+            for (uint32_t k = 0; k < m_count; ++k)
+              add(block.data()+size_t(expert_tokens[e][k])*d,
+                  residual.data()+size_t(k)*d, expert_weights[e][k], d);
+          }
+        }
       }
       for (uint32_t t = 0; t < n; ++t) {
         norm(block.data()+t*d, m->final_norm, states.get()+length*d, d, h.eps);
