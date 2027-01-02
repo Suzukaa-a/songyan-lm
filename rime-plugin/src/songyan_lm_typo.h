@@ -191,8 +191,13 @@ inline const StaticPinyinTables& GetStaticPinyinTables() {
       }
     };
     for (const auto& spec : songyan::ime::kMandarinSyllables) {
-      const std::string syl(spec.spelling);
-      register_full(syl);
+      const std::string_view sv(spec.spelling);
+      // Omit rare interjections (hm, hng, ng) from full-pinyin tables so typos like
+      // "nihng" remain kBroken for repair instead of parsing as "ni" + "hng".
+      if (sv != "hm" && sv != "hng" && sv != "ng") {
+        register_full(sv);
+      }
+      const std::string syl(sv);
       std::string fc = CanonicalSyllableToFlypy(syl);
       if (fc.size() == 2) t.flypy_codes.insert(PackKeys(fc));
       std::string zc = CanonicalSyllableToZiranma(syl);

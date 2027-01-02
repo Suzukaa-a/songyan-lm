@@ -117,6 +117,7 @@ void TestPackAndParse() {
   CHECK(PackKeys("a") != PackKeys("aa"));
   CHECK(PackKeys("ab") != PackKeys("ba"));
   const auto& t = GetStaticPinyinTables();
+  CHECK(t.full_syls.size() == 415);
   CHECK(StaticFullPinyinMinSyls("xian", t.full_syls) == 1);
   CHECK(StaticFullPinyinMinSyls("nihao", t.full_syls) == 2);
   CHECK(StaticFullPinyinMinSyls("nihx", t.full_syls) == 0);
@@ -125,6 +126,7 @@ void TestPackAndParse() {
   CHECK(ClassifyInputParse("nihao", Layout::kFullPinyin) == InputParseKind::kCleanComplete);
   CHECK(ClassifyInputParse("nihaozh", Layout::kFullPinyin) == InputParseKind::kIncompleteTrailing);
   CHECK(ClassifyInputParse("kuaidkgui", Layout::kFullPinyin) == InputParseKind::kBroken);
+  CHECK(ClassifyInputParse("nihng", Layout::kFullPinyin) == InputParseKind::kBroken);
   CHECK(ClassifyInputParse("nihao", Layout::kOther) == InputParseKind::kOther);
   CHECK(ClassifyInputParse("n", Layout::kFullPinyin) == InputParseKind::kOther);
   CHECK(ClassifyInputParse("ni hao", Layout::kFullPinyin) == InputParseKind::kOther);
