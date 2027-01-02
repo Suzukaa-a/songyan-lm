@@ -15,6 +15,12 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -201,9 +207,69 @@ struct Reader {
 };
 
 inline float dot(const float* x, const float* y, uint32_t n) {
+#if defined(__ARM_NEON)
+  float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+  uint32_t j = 0;
+  for (; j + 8 <= n; j += 8) {
+#if defined(__aarch64__)
+    s0 = vfmaq_f32(s0, vld1q_f32(x + j), vld1q_f32(y + j));
+    s1 = vfmaq_f32(s1, vld1q_f32(x + j + 4), vld1q_f32(y + j + 4));
+#else
+    s0 = vmlaq_f32(s0, vld1q_f32(x + j), vld1q_f32(y + j));
+    s1 = vmlaq_f32(s1, vld1q_f32(x + j + 4), vld1q_f32(y + j + 4));
+#endif
+  }
+  for (; j + 4 <= n; j += 4) {
+#if defined(__aarch64__)
+    s0 = vfmaq_f32(s0, vld1q_f32(x + j), vld1q_f32(y + j));
+#else
+    s0 = vmlaq_f32(s0, vld1q_f32(x + j), vld1q_f32(y + j));
+#endif
+  }
+  s0 = vaddq_f32(s0, s1);
+#if defined(__aarch64__)
+  float sum = vaddvq_f32(s0);
+#else
+  float32x2_t p = vadd_f32(vget_low_f32(s0), vget_high_f32(s0));
+  p = vpadd_f32(p, p);
+  float sum = vget_lane_f32(p, 0);
+#endif
+  for (; j < n; ++j) sum += x[j] * y[j];
+  return sum;
+#elif defined(__AVX2__)
+  __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+  uint32_t j = 0;
+  for (; j + 16 <= n; j += 16) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j + 8), _mm256_loadu_ps(y + j + 8), s1);
+#else
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j)));
+    s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(x + j + 8), _mm256_loadu_ps(y + j + 8)));
+#endif
+  }
+  for (; j + 8 <= n; j += 8) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j), s0);
+#else
+    s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(y + j)));
+#endif
+  }
+  s0 = _mm256_add_ps(s0, s1);
+  __m128 lo = _mm256_castps256_ps128(s0);
+  __m128 hi = _mm256_extractf128_ps(s0, 1);
+  __m128 sum4 = _mm_add_ps(lo, hi);
+  __m128 shuf = _mm_movehdup_ps(sum4);
+  __m128 sum2 = _mm_add_ps(sum4, shuf);
+  shuf = _mm_movehl_ps(shuf, sum2);
+  float sum = _mm_cvtss_f32(_mm_add_ss(sum2, shuf));
+  for (; j < n; ++j) sum += x[j] * y[j];
+  return sum;
+#else
   float sum = 0;
   for (uint32_t j = 0; j < n; ++j) sum += x[j] * y[j];
   return sum;
+#endif
 }
 inline uint32_t quiet_cut(const float* pcm, uint32_t center, uint32_t radius) {
   constexpr uint32_t hop = 160;
@@ -243,7 +309,49 @@ inline void swiglu(float* a, const float* b, uint32_t n) {
   for (uint32_t j = 0; j < n; ++j) a[j] = (a[j] / (1.f + std::exp(-a[j]))) * b[j];
 }
 inline void add(float* dst, const float* x, float scale, uint32_t n) {
+#if defined(__ARM_NEON)
+  const float32x4_t vs = vdupq_n_f32(scale);
+  uint32_t j = 0;
+  for (; j + 8 <= n; j += 8) {
+#if defined(__aarch64__)
+    vst1q_f32(dst + j, vfmaq_f32(vld1q_f32(dst + j), vld1q_f32(x + j), vs));
+    vst1q_f32(dst + j + 4, vfmaq_f32(vld1q_f32(dst + j + 4), vld1q_f32(x + j + 4), vs));
+#else
+    vst1q_f32(dst + j, vmlaq_f32(vld1q_f32(dst + j), vld1q_f32(x + j), vs));
+    vst1q_f32(dst + j + 4, vmlaq_f32(vld1q_f32(dst + j + 4), vld1q_f32(x + j + 4), vs));
+#endif
+  }
+  for (; j + 4 <= n; j += 4) {
+#if defined(__aarch64__)
+    vst1q_f32(dst + j, vfmaq_f32(vld1q_f32(dst + j), vld1q_f32(x + j), vs));
+#else
+    vst1q_f32(dst + j, vmlaq_f32(vld1q_f32(dst + j), vld1q_f32(x + j), vs));
+#endif
+  }
+  for (; j < n; ++j) dst[j] += scale * x[j];
+#elif defined(__AVX2__)
+  const __m256 vs = _mm256_set1_ps(scale);
+  uint32_t j = 0;
+  for (; j + 16 <= n; j += 16) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    _mm256_storeu_ps(dst + j, _mm256_fmadd_ps(_mm256_loadu_ps(x + j), vs, _mm256_loadu_ps(dst + j)));
+    _mm256_storeu_ps(dst + j + 8, _mm256_fmadd_ps(_mm256_loadu_ps(x + j + 8), vs, _mm256_loadu_ps(dst + j + 8)));
+#else
+    _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_mul_ps(_mm256_loadu_ps(x + j), vs)));
+    _mm256_storeu_ps(dst + j + 8, _mm256_add_ps(_mm256_loadu_ps(dst + j + 8), _mm256_mul_ps(_mm256_loadu_ps(x + j + 8), vs)));
+#endif
+  }
+  for (; j + 8 <= n; j += 8) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    _mm256_storeu_ps(dst + j, _mm256_fmadd_ps(_mm256_loadu_ps(x + j), vs, _mm256_loadu_ps(dst + j)));
+#else
+    _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_mul_ps(_mm256_loadu_ps(x + j), vs)));
+#endif
+  }
+  for (; j < n; ++j) dst[j] += scale * x[j];
+#else
   for (uint32_t j = 0; j < n; ++j) dst[j] += scale * x[j];
+#endif
 }
 
 using SpeechViews = std::array<std::span<const float>, 4>;

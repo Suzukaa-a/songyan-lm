@@ -8,6 +8,50 @@ constexpr uint32_t C = 256, TILE = 16;
 
 inline float silu(float x) { return x / (1.f + std::exp(-x)); }
 
+inline void fmadd(float* dst, const float* src, const float* w, uint32_t n) {
+#if defined(__ARM_NEON)
+  uint32_t k = 0;
+  for (; k + 8 <= n; k += 8) {
+#if defined(__aarch64__)
+    vst1q_f32(dst + k, vfmaq_f32(vld1q_f32(dst + k), vld1q_f32(src + k), vld1q_f32(w + k)));
+    vst1q_f32(dst + k + 4, vfmaq_f32(vld1q_f32(dst + k + 4), vld1q_f32(src + k + 4), vld1q_f32(w + k + 4)));
+#else
+    vst1q_f32(dst + k, vmlaq_f32(vld1q_f32(dst + k), vld1q_f32(src + k), vld1q_f32(w + k)));
+    vst1q_f32(dst + k + 4, vmlaq_f32(vld1q_f32(dst + k + 4), vld1q_f32(src + k + 4), vld1q_f32(w + k + 4)));
+#endif
+  }
+  for (; k + 4 <= n; k += 4) {
+#if defined(__aarch64__)
+    vst1q_f32(dst + k, vfmaq_f32(vld1q_f32(dst + k), vld1q_f32(src + k), vld1q_f32(w + k)));
+#else
+    vst1q_f32(dst + k, vmlaq_f32(vld1q_f32(dst + k), vld1q_f32(src + k), vld1q_f32(w + k)));
+#endif
+  }
+  for (; k < n; ++k) dst[k] += src[k] * w[k];
+#elif defined(__AVX2__)
+  uint32_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    _mm256_storeu_ps(dst + k, _mm256_fmadd_ps(_mm256_loadu_ps(src + k), _mm256_loadu_ps(w + k), _mm256_loadu_ps(dst + k)));
+    _mm256_storeu_ps(dst + k + 8, _mm256_fmadd_ps(_mm256_loadu_ps(src + k + 8), _mm256_loadu_ps(w + k + 8), _mm256_loadu_ps(dst + k + 8)));
+#else
+    _mm256_storeu_ps(dst + k, _mm256_add_ps(_mm256_loadu_ps(dst + k), _mm256_mul_ps(_mm256_loadu_ps(src + k), _mm256_loadu_ps(w + k))));
+    _mm256_storeu_ps(dst + k + 8, _mm256_add_ps(_mm256_loadu_ps(dst + k + 8), _mm256_mul_ps(_mm256_loadu_ps(src + k + 8), _mm256_loadu_ps(w + k + 8))));
+#endif
+  }
+  for (; k + 8 <= n; k += 8) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    _mm256_storeu_ps(dst + k, _mm256_fmadd_ps(_mm256_loadu_ps(src + k), _mm256_loadu_ps(w + k), _mm256_loadu_ps(dst + k)));
+#else
+    _mm256_storeu_ps(dst + k, _mm256_add_ps(_mm256_loadu_ps(dst + k), _mm256_mul_ps(_mm256_loadu_ps(src + k), _mm256_loadu_ps(w + k))));
+#endif
+  }
+  for (; k < n; ++k) dst[k] += src[k] * w[k];
+#else
+  for (uint32_t k = 0; k < n; ++k) dst[k] += src[k] * w[k];
+#endif
+}
+
 struct Decoder {
   virtual ~Decoder() = default;
   virtual SpeechResult recognize(const float* pcm, uint32_t samples, const SpeechReader& read) const = 0;
@@ -56,29 +100,33 @@ struct Frontend {
     static const features::Spectrum spec(true);
     const uint32_t n = samples/160;
     Floats out(n*MEL);
-    for (uint32_t t = 0; t < n; ++t) {
-      float fft[FFT]{}, power[BINS];
-      for (uint32_t j = 0; j < 400; ++j) {
-        const int index = int(160*t+j)-200;
-        if (index < 0 || index >= int(samples)) continue;
-        const float x = pcm[index] - (index ? .97f*pcm[index-1] : 0.f);
-        fft[spec.reverse[j+56]] = x*spec.window[j];
+    parallel_chunks(n, 32, [&](uint32_t begin, uint32_t end) {
+      for (uint32_t t = begin; t < end; ++t) {
+        float fft[FFT]{}, power[BINS];
+        for (uint32_t j = 0; j < 400; ++j) {
+          const int index = int(160*t+j)-200;
+          if (index < 0 || index >= int(samples)) continue;
+          const float x = pcm[index] - (index ? .97f*pcm[index-1] : 0.f);
+          fft[spec.reverse[j+56]] = x*spec.window[j];
+        }
+        spec.transform(fft, power, BINS);
+        for (uint32_t b = 0; b < MEL; ++b)
+          out[t*MEL+b] = std::log(dot(power, filters+b*BINS, BINS)+0x1p-24f);
       }
-      spec.transform(fft, power, BINS);
-      for (uint32_t b = 0; b < MEL; ++b)
-        out[t*MEL+b] = std::log(dot(power, filters+b*BINS, BINS)+0x1p-24f);
-    }
-    for (uint32_t b = 0; b < MEL; ++b) {
-      double mean = 0, sum = 0;
-      for (uint32_t t = 0; t < n; ++t) mean += out[t*MEL+b];
-      mean /= n;
-      for (uint32_t t = 0; t < n; ++t) {
-        const double d = out[t*MEL+b]-mean;
-        sum += d*d;
+    });
+    parallel_chunks(MEL, 16, [&](uint32_t begin, uint32_t end) {
+      for (uint32_t b = begin; b < end; ++b) {
+        double mean = 0, sum = 0;
+        for (uint32_t t = 0; t < n; ++t) mean += out[t*MEL+b];
+        mean /= n;
+        for (uint32_t t = 0; t < n; ++t) {
+          const double d = out[t*MEL+b]-mean;
+          sum += d*d;
+        }
+        const float scale = float(1./(std::sqrt(sum/(n-1))+1.e-5));
+        for (uint32_t t = 0; t < n; ++t) out[t*MEL+b] = (out[t*MEL+b]-float(mean))*scale;
       }
-      const float scale = float(1./(std::sqrt(sum/(n-1))+1.e-5));
-      for (uint32_t t = 0; t < n; ++t) out[t*MEL+b] = (out[t*MEL+b]-float(mean))*scale;
-    }
+    });
     return out;
   }
 
@@ -110,7 +158,7 @@ struct Frontend {
           if (2*x+j == 0 || 2*x+j-1 >= columns*2) continue;
           const float* src = line+(2*x+j-1)*C;
           const float* w = stage.kernel.weights+(3*i+j)*C;
-          for (uint32_t k = 0; k < C; ++k) tmp[x*C+k] += src[k]*w[k];
+          fmadd(tmp+x*C, src, w, C);
         }
       }
     }
@@ -121,37 +169,50 @@ struct Frontend {
   Floats encode(const float* pcm, uint32_t samples, QuantScratch& q, bool scale_input) const {
     const auto input = mel(pcm, samples);
     const uint32_t n1 = (samples/160+1)/2, n2 = (n1+1)/2, n3 = (n2+1)/2;
-    // Streaming the three convolution rows avoids materializing the full
-    // 256-channel activation for a single 35 second recording.
-    Floats a(3*4*WIDTH*C), b(3*2*WIDTH*C), temp1(2*WIDTH*C), temp2(WIDTH*C), row(WIDTH*C), flat(TILE*WIDTH*C);
     Floats encoded(n3*D);
-    uint32_t a_pos = 0, b_pos = 0;
-    auto row1 = [&](uint32_t t) {
-      auto* dest = a.data()+(t%3)*4*WIDTH*C;
-      if (t >= a_pos) {
-        first_row(input, t, start, dest);
-        a_pos = t+1;
+    const uint32_t tiles = (n3 + TILE - 1) / TILE;
+    const float input_scale = std::sqrt(float(D));
+    // Streaming the three convolution rows per worker avoids materializing the
+    // full 256-channel activation for a single 35 second recording.
+    parallel_chunks(tiles, 1, [&](uint32_t tile_begin, uint32_t tile_end) {
+      const uint32_t begin = tile_begin * TILE;
+      const uint32_t end = std::min(tile_end * TILE, n3);
+      if (begin >= end) return;
+      Floats a(3*4*WIDTH*C), b(3*2*WIDTH*C), temp1(2*WIDTH*C), temp2(WIDTH*C), row(WIDTH*C), flat(TILE*WIDTH*C);
+      QuantScratch local_q;
+      QuantScratch& scratch = (tiles < 2) ? q : local_q;
+      uint32_t b_pos = begin ? 2*begin - 1 : 0;
+      uint32_t a_pos = b_pos ? 2*b_pos - 1 : 0;
+      auto row1 = [&](uint32_t t) {
+        auto* dest = a.data()+(t%3)*4*WIDTH*C;
+        if (t >= a_pos) {
+          first_row(input, t, start, dest);
+          a_pos = t+1;
+        }
+        return dest;
+      };
+      auto row2 = [&](uint32_t t) {
+        auto* dest = b.data()+(t%3)*2*WIDTH*C;
+        if (t >= b_pos) {
+          reduce(first, 2*WIDTH, n1, t, row1, temp1.data(), dest, scratch);
+          b_pos = t+1;
+        }
+        return dest;
+      };
+      for (uint32_t t = begin; t < end; t += TILE) {
+        const auto count = std::min(TILE, end-t);
+        for (uint32_t i = 0; i < count; ++i) {
+          reduce(second, WIDTH, n2, t+i, row2, temp2.data(), row.data(), scratch);
+          for (uint32_t k = 0; k < C; ++k)
+            for (uint32_t x = 0; x < WIDTH; ++x) flat[(i*C+k)*WIDTH+x] = row[x*C+k];
+        }
+        float* dst = encoded.data()+t*D;
+        projection.apply(scratch, flat.data(), dst, count);
+        if (scale_input) {
+          for (uint32_t i = 0; i < count*D; ++i) dst[i] *= input_scale;
+        }
       }
-      return dest;
-    };
-    auto row2 = [&](uint32_t t) {
-      auto* dest = b.data()+(t%3)*2*WIDTH*C;
-      if (t >= b_pos) {
-        reduce(first, 2*WIDTH, n1, t, row1, temp1.data(), dest, q);
-        b_pos = t+1;
-      }
-      return dest;
-    };
-    for (uint32_t t = 0; t < n3; t += TILE) {
-      auto count = std::min(TILE, n3-t);
-      for (uint32_t i = 0; i < count; ++i) {
-        reduce(second, WIDTH, n2, t+i, row2, temp2.data(), row.data(), q);
-        for (uint32_t k = 0; k < C; ++k)
-          for (uint32_t x = 0; x < WIDTH; ++x) flat[(i*C+k)*WIDTH+x] = row[x*C+k];
-      }
-      projection.apply(q, flat.data(), encoded.data()+t*D, count);
-    }
-    if (scale_input) for (float& x : encoded) x *= std::sqrt(float(D));
+    });
     return encoded;
   }
 };
